@@ -9,18 +9,20 @@ import tempfile
 import threading
 import time
 import unittest
-from collections.abc import AsyncIterator, Callable
 from contextlib import closing, redirect_stderr
 from pathlib import Path
-from typing import BinaryIO, cast, final, override
+from typing import TYPE_CHECKING, BinaryIO, cast, final, override
 from unittest.mock import patch
 
 from httpx import ASGITransport, AsyncClient, Client, Response
 from starlette.testclient import TestClient
 
-import app
-from profiles import Profile
-from scribe_provider import NotSubmitted, ScribeError
+from bazarr_scribe_adapter import app
+from bazarr_scribe_adapter.profiles import Profile
+from bazarr_scribe_adapter.scribe_provider import NotSubmitted, ScribeError
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Callable
 
 VIDEO = "/tv/Türkçe/episode.mkv"
 PCM = bytes(16_000) + b"\x05\x00" * 24_000
@@ -121,7 +123,7 @@ class GatewayTests(unittest.TestCase):
             pending = target / f".{fingerprint}.json.pending"
             pending.touch(mode=mode)
             app.arm(VIDEO, 2, profile)
-            with self.assertLogs("app", level="WARNING") as logs:
+            with self.assertLogs("bazarr_scribe_adapter.app", level="WARNING") as logs:
                 self.assertEqual(self.asr(language=profile.language).status_code, 502)
             self.assertIn(reason, logs.output[0])
             self.assertNotIn("provider detail", logs.output[0])
@@ -138,10 +140,45 @@ class GatewayTests(unittest.TestCase):
         response = self.client.post("/detect-language")
         self.assertEqual((response.status_code, response.content), (422, b""))
         self.assertEqual(self.client.get("/healthz").status_code, 200)
-        status = cast(object, self.client.get("/status").json())
+        status = cast("object", self.client.get("/status").json())
         self.assertIsInstance(status, dict)
-        self.assertIn("version", cast(dict[object, object], status))
+        self.assertIn("version", cast("dict[object, object]", status))
         self.assertEqual(self.provider.calls, [])
+
+    def test_invalid_output_and_captions_are_rejected(self) -> None:
+        params = dict(
+            video_file=VIDEO, task="transcribe", language="tr", encode="false", output="srt"
+        )
+        app.arm(VIDEO, 2)
+        for overrides in ({"output": "json"}, {"captions": "yes"}):
+            with self.subTest(**overrides):
+                response = self.asr(**overrides)
+                self.assertEqual((response.status_code, response.content), (400, b""))
+        response = self.client.post(
+            "/asr",
+            params=[*params.items(), ("captions", "false"), ("captions", "false")],
+            files={"audio_file": PCM},
+        )
+        self.assertEqual((response.status_code, response.content), (400, b""))
+        self.assertEqual(self.provider.calls, [])
+        self.assertEqual(self.asr().text, SRT)
+
+    def test_malformed_configuration_fails_closed(self) -> None:
+        app.arm(VIDEO, 2)
+        for name, value in (("SCRIBE_LANGUAGES", "tr"), ("SCRIBE_CAPTIONS", "flase")):
+            with self.subTest(name=name), patch.dict(os.environ, {name: value}):
+                self.assertEqual(self.client.get("/healthz").status_code, 503)
+                response = self.asr()
+                self.assertEqual((response.status_code, response.content), (400, b""))
+        self.assertEqual(self.provider.calls, [])
+
+    def test_explicit_captions_override_bypasses_malformed_default(self) -> None:
+        app.arm(VIDEO, 2)
+        with patch.dict(os.environ, {"SCRIBE_CAPTIONS": "flase"}):
+            self.assertEqual(self.client.get("/healthz").status_code, 503)
+            response = self.asr(captions="false")
+        self.assertEqual((response.status_code, response.text), (200, SRT))
+        self.assertEqual(self.provider.calls, [TURKISH])
 
     def test_duplicate_parameters_and_incomplete_form_leave_permit_available(self) -> None:
         params = dict(

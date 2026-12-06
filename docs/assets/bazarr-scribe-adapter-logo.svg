@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="title desc">
+  <title id="title">bazarr-scribe-adapter logo</title>
+  <desc id="desc">A speech bubble containing an audio waveform pointing down to cinema subtitle lines.</desc>
+  <rect x="12" y="12" width="232" height="232" rx="48" fill="#172638" stroke="#74869b" stroke-width="2"/>
+  <path d="M68 44h120a24 24 0 0 1 24 24v40a24 24 0 0 1-24 24h-44l-13 18q-3 4-6 0l-13-18H68a24 24 0 0 1-24-24V68a24 24 0 0 1 24-24Z" fill="#61d7de"/>
+  <path d="M80 80v16m24-26v36m24-41v46m24-38v30m24-22v14" fill="none" stroke="#172638" stroke-width="14" stroke-linecap="round"/>
+  <g fill="#f3f6fa">
+    <rect x="54" y="168" width="94" height="16" rx="8"/>
+    <rect x="162" y="168" width="40" height="16" rx="8"/>
+    <rect x="80" y="200" width="96" height="16" rx="8"/>
+  </g>
+</svg>

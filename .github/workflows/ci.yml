@@ -1,0 +1,89 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copy as .github/workflows/ci.yml; adapt commands, directories and runners to the repo.
+# Give each repo its own weekly minute. Every added PR job belongs in ci-ok. No paths: filter:
+# a skipped workflow leaves the required checks pending.
+name: CI
+on:
+  pull_request:
+  push: { branches: [main] }
+  workflow_dispatch:
+  schedule: [{ cron: "37 4 * * 0" }]   # weekly audit + main revalidation/redeploy; minute unique per repo
+permissions: {}
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha) || format('ci-{0}', github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions: { contents: read }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Read Python version
+        id: python
+        run: |
+          version="$(cat .python-version)"
+          test -n "$version"
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with: { python-version: "${{ steps.python.outputs.version }}" }
+      - run: uv sync --locked
+      - uses: j178/prek-action@ffc18817213fd6a7359ef0c4a8f3bcbc1590bee2 # v3.1.2
+        with: { extra-args: "--all-files --hook-stage manual" }
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions: { contents: read }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Read Python version
+        id: python
+        run: |
+          version="$(cat .python-version)"
+          test -n "$version"
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with: { python-version: "${{ steps.python.outputs.version }}" }
+      - run: uv sync --locked
+      - run: uv build
+      - run: uv run --locked python scripts/smoke.py
+  ci-ok:
+    if: always()
+    needs: [checks, smoke]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+          ALLOWED_SKIPS: ""
+        run: |
+          jq -e --arg skips "$ALLOWED_SKIPS" '
+            ($skips | split(",") | map(select(. != ""))) as $allowed
+            | length > 0 and all(to_entries[]; .value.result == "success"
+                or (.value.result == "skipped" and (.key | IN($allowed[]))))
+          ' <<<"$NEEDS" >/dev/null || { echo "::error::ci-ok failed: $(jq -c 'map_values(.result)' <<<"$NEEDS")"; exit 1; }
+  audit:
+    if: github.event_name != 'pull_request'
+    strategy: { fail-fast: false, matrix: { dir: ["."] } }
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: { contents: read }
+    defaults: { run: { working-directory: "${{ matrix.dir }}" } }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Read Python version
+        id: python
+        run: |
+          version="$(cat .python-version)"
+          test -n "$version"
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with: { python-version: "${{ steps.python.outputs.version }}" }
+      - run: |
+          requirements="$RUNNER_TEMP/audit-requirements.txt"
+          uv export --locked --all-groups --no-emit-project --no-emit-workspace --format requirements-txt --output-file "$requirements"
+          uvx pip-audit --require-hashes --disable-pip -r "$requirements"

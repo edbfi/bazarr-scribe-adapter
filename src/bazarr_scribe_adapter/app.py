@@ -8,10 +8,9 @@ import os
 import sqlite3
 import stat
 import time
-from collections.abc import AsyncGenerator, Generator
 from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import BinaryIO, cast, override
+from typing import TYPE_CHECKING, BinaryIO, cast, override
 from uuid import uuid4
 
 from starlette.applications import Starlette
@@ -22,7 +21,7 @@ from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from profiles import (
+from bazarr_scribe_adapter.profiles import (
     DEFAULT_LEGACY_PROFILE,
     Profile,
     configured_languages,
@@ -31,7 +30,7 @@ from profiles import (
     parse_captions,
     profile_for,
 )
-from scribe_provider import (
+from bazarr_scribe_adapter.scribe_provider import (
     KEY_PATH,
     REVIEW_DIR,
     STATE_DIR,
@@ -40,6 +39,9 @@ from scribe_provider import (
     transcribe,
     validate_srt,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator, Generator
 
 logger = logging.getLogger(__name__)
 
