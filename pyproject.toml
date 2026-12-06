@@ -8,10 +8,11 @@ authors = [
 ]
 requires-python = ">=3.15.2,<3.16"
 dependencies = [
+  "anyio>=4,<5",
   "httpx>=0.28,<1",
-  "python-multipart>=0.0.20,<1",
-  "starlette>=0.49,<2",
-  "uvicorn>=0.35,<1",
+  "litestar>=2.19,<3",
+  "litestar-granian>=0.17,<1",
+  "multipart>=2.0.2,<3",
 ]
 
 [build-system]
