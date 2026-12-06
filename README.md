@@ -64,6 +64,9 @@ python -m bazarr_scribe_adapter.app --language tr --arm "$video" "$max_seconds"
 
 Pass `--language` when several languages are configured, and `--captions` or
 `--no-captions` to pick a style. Import and release refuse to run while a job is active.
+Run the CLI inside the service, so it shares its `SCRIBE_STATE_DIR`, `SCRIBE_LANGUAGES` and
+`SCRIBE_CAPTIONS`. To import or release a job after removing or remapping its language, run
+the CLI with `SCRIBE_LANGUAGES` set to the job's original pair and its original caption flag.
 
 **Fail closed.** Malformed or duplicated requests, and unarmed cache misses, get an empty
 4xx and never reach ElevenLabs. A malformed `SCRIBE_LANGUAGES` or `SCRIBE_CAPTIONS` turns `/healthz`
