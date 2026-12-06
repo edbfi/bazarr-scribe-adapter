@@ -5,8 +5,9 @@
 - `POST /asr` takes `task=transcribe`, `encode=false`, `output=srt|vtt`, an absolute
   `video_file`, an enabled `language`, an optional `captions=true|false` and one `audio_file`
   of up to three hours. `POST /detect-language` returns 422.
-- `GET /status` returns the adapter's fixed identity string, which Bazarr reads as its version. `GET /healthz` returns 200 only when the configuration
-  parses, the key is readable and the state directory is writable.
+- `GET /status` returns the adapter's fixed identity string, which Bazarr reads as its
+  version. `GET /healthz` returns 200 only when the configuration parses, the key is
+  readable and the state directory is writable.
 - Identical audio under the same language and caption style is served from the cache, for
   either Bazarr instance, without another paid request.
 
@@ -34,6 +35,14 @@ Pass `--language` when several languages are configured, and `--captions` or
 Run the CLI inside the service, so it shares its `SCRIBE_STATE_DIR`, `SCRIBE_LANGUAGES` and
 `SCRIBE_CAPTIONS`. To import or release a job after removing or remapping its language, run
 the CLI with `SCRIBE_LANGUAGES` set to the job's original pair and its original caption flag.
+
+**Recovery evidence.** Each paid response is saved under `$SCRIBE_STATE_DIR/review/` as
+`<audio-sha256>.json`: directly in `review/` for Turkish dialogue, and in a per-profile
+subdirectory for every other language and caption style. While a response is being written
+it is `.<audio-sha256>.json.pending` with mode 0200, and it becomes `<audio-sha256>.json`
+with mode 0600 once complete. Import checks cue order, overlap and bounds against the
+original audio duration. Release refuses complete evidence, archives an incomplete
+`.pending` file as `.incomplete-<id>` and sends no audio.
 
 **Fail closed.** Malformed or duplicated requests, and unarmed cache misses, get an empty
 4xx and never reach ElevenLabs. A malformed `SCRIBE_LANGUAGES` or `SCRIBE_CAPTIONS` turns `/healthz`
