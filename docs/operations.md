@@ -1,0 +1,52 @@
+# Operations
+
+## API
+
+- `POST /asr` takes `task=transcribe`, `encode=false`, `output=srt|vtt`, an absolute
+  `video_file`, an enabled `language`, an optional `captions=true|false` and one `audio_file`
+  of up to three hours. `POST /detect-language` returns 422.
+- `GET /status` returns the adapter's fixed identity string, which Bazarr reads as its version. `GET /healthz` returns 200 only when the configuration
+  parses, the key is readable and the state directory is writable.
+- Identical audio under the same language and caption style is served from the cache, for
+  either Bazarr instance, without another paid request.
+
+## Operator CLI
+
+Point each Bazarr WhisperAI provider at the adapter, enable **Pass video name** (without it
+every request is rejected) and keep automatic fallback off. Every paid request, meaning a
+cache miss, needs an operator permit for the exact video path Bazarr sends, the language and
+the caption style. Run the CLI as the service user:
+
+```sh
+python -m bazarr_scribe_adapter.app --language tr --arm "$video" "$max_seconds"
+```
+
+- `--arm VIDEO MAX_SECONDS` allows one transcription of at most `MAX_SECONDS` (three hours
+  at most) for 24 hours. A successful job consumes the permit for good.
+- `--import-srt VIDEO SRT_FILE` stores a reviewed UTF-8 SRT of at most 4 MiB for a rejected
+  or interrupted job whose saved response under `review/` is complete (mode 0600).
+- `--release VIDEO --confirm-no-charge` clears a failed or interrupted job with no complete
+  response, after ElevenLabs confirms the request was never charged and is no longer
+  processing. A retry needs a fresh permit.
+
+Pass `--language` when several languages are configured, and `--captions` or
+`--no-captions` to pick a style. Import and release refuse to run while a job is active.
+Run the CLI inside the service, so it shares its `SCRIBE_STATE_DIR`, `SCRIBE_LANGUAGES` and
+`SCRIBE_CAPTIONS`. To import or release a job after removing or remapping its language, run
+the CLI with `SCRIBE_LANGUAGES` set to the job's original pair and its original caption flag.
+
+**Fail closed.** Malformed or duplicated requests, and unarmed cache misses, get an empty
+4xx and never reach ElevenLabs. A malformed `SCRIBE_LANGUAGES` or `SCRIBE_CAPTIONS` turns `/healthz`
+503 and `/asr` 400, except that `/asr` requests with an explicit `captions` value ignore a
+malformed `SCRIBE_CAPTIONS`. A local preflight failure, such as a missing key or no disk space, clears the
+job and needs a fresh permit. A job whose billing is uncertain stays blocked (409) until it
+is imported or released; the adapter never resubmits paid audio. Preserve the state
+directory and its saved responses.
+
+## Compatibility
+
+Existing Turkish dialogue permits and cache entries keep working while `tr:tur` stays in
+`SCRIBE_LANGUAGES` and the effective style is dialogue: `SCRIBE_CAPTIONS` false, or an
+explicit `captions=false`. CLI commands without `--language` select Turkish when
+`SCRIBE_LANGUAGES` is unset, and otherwise the only configured language; with several
+configured languages they must pass `--language`.
