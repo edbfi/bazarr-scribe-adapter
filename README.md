@@ -37,10 +37,11 @@ source language. Bazarr and Bazarr4K can share one instance; translation stays w
 | `SCRIBE_STATE_DIR` | Private, lockable directory for the ledger, cache and saved responses, default `/state`. Each job reserves 32 MiB there. |
 | `/run/secrets/elevenlabs_key` | The ElevenLabs key, as a read-only file readable by the service user. |
 
-Existing Turkish dialogue permits and cache entries keep working only while `tr:tur` stays
-in `SCRIBE_LANGUAGES` and `SCRIBE_CAPTIONS` is false. CLI commands without `--language`
-select Turkish only when `SCRIBE_LANGUAGES` is unset; with several configured languages they
-must pass `--language`.
+Existing Turkish dialogue permits and cache entries keep working while `tr:tur` stays in
+`SCRIBE_LANGUAGES` and the effective style is dialogue: `SCRIBE_CAPTIONS` false, or an
+explicit `captions=false`. CLI commands without `--language` select Turkish when
+`SCRIBE_LANGUAGES` is unset, and otherwise the only configured language; with several
+configured languages they must pass `--language`.
 
 ## Operation
 
@@ -65,9 +66,9 @@ Pass `--language` when several languages are configured, and `--captions` or
 `--no-captions` to pick a style. Import and release refuse to run while a job is active.
 
 **Fail closed.** Malformed or duplicated requests, and unarmed cache misses, get an empty
-4xx and never reach ElevenLabs. A malformed `SCRIBE_LANGUAGES` turns `/healthz` 503 and
-`/asr` 400; a malformed `SCRIBE_CAPTIONS` does the same for requests without an explicit
-`captions` value. A local preflight failure, such as a missing key or no disk space, clears the
+4xx and never reach ElevenLabs. A malformed `SCRIBE_LANGUAGES` or `SCRIBE_CAPTIONS` turns `/healthz`
+503 and `/asr` 400, except that `/asr` requests with an explicit `captions` value ignore a
+malformed `SCRIBE_CAPTIONS`. A local preflight failure, such as a missing key or no disk space, clears the
 job and needs a fresh permit. A job whose billing is uncertain stays blocked (409) until it
 is imported or released; the adapter never resubmits paid audio. Preserve the state
 directory and its saved responses.
