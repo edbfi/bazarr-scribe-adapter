@@ -367,6 +367,52 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(self.provider.calls, [])
         self.assertEqual(self.asr().text, SRT)
 
+    def test_cancelling_disk_write_keeps_spool_open_until_write_finishes(self) -> None:
+        params = dict(
+            video_file=VIDEO, task="transcribe", language="tr", encode="false", output="srt"
+        )
+        prepared = self.client.build_request(
+            "POST", "/asr", params=params, files={"audio_file": PCM}
+        )
+
+        async def chunks() -> AsyncIterator[bytes]:
+            yield prepared.read()
+
+        async def cancel_during_write() -> None:
+            loop = asyncio.get_running_loop()
+            writing = asyncio.Event()
+            finish = threading.Event()
+            with tempfile.SpooledTemporaryFile(max_size=1, mode="w+b") as spool:
+                spool.rollover()
+                write = spool.write
+
+                def blocked_write(data: bytes) -> int:
+                    _ = loop.call_soon_threadsafe(writing.set)
+                    if not finish.wait(5):
+                        raise TimeoutError("test did not release disk writer")
+                    return write(data)
+
+                with (
+                    patch("bazarr_scribe_adapter.upload.SPOOL_MAX_BYTES", 1),
+                    patch("bazarr_scribe_adapter.upload.SpooledTemporaryFile", return_value=spool),
+                    patch.object(spool, "write", blocked_write),
+                ):
+                    request = asyncio.create_task(self.stream_upload(prepared, chunks()))
+                    try:
+                        _ = await asyncio.wait_for(writing.wait(), timeout=5)
+                        _ = request.cancel()
+                        await asyncio.sleep(0)
+                        self.assertFalse(spool.closed)
+                        self.assertFalse(request.done())
+                    finally:
+                        finish.set()
+                    with self.assertRaises(asyncio.CancelledError):
+                        _ = await request
+                    self.assertTrue(spool.closed)
+
+        asyncio.run(cancel_during_write())
+        self.assertEqual(self.provider.calls, [])
+
     def test_single_job_across_requests(self) -> None:
         started = threading.Event()
         finish = threading.Event()
