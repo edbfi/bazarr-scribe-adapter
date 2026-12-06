@@ -26,7 +26,7 @@ jobs:
           version="$(cat .python-version)"
           test -n "$version"
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with: { python-version: "${{ steps.python.outputs.version }}" }
       - run: uv sync --locked
       - uses: j178/prek-action@ffc18817213fd6a7359ef0c4a8f3bcbc1590bee2 # v3.1.2
@@ -44,7 +44,7 @@ jobs:
           version="$(cat .python-version)"
           test -n "$version"
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with: { python-version: "${{ steps.python.outputs.version }}" }
       - run: uv sync --locked
       - run: uv build
@@ -81,7 +81,7 @@ jobs:
           version="$(cat .python-version)"
           test -n "$version"
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with: { python-version: "${{ steps.python.outputs.version }}" }
       - run: |
           requirements="$RUNNER_TEMP/audit-requirements.txt"
