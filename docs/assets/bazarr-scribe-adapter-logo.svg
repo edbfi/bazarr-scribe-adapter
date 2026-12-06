@@ -1,11 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="title desc">
   <title id="title">bazarr-scribe-adapter logo</title>
-  <desc id="desc">A quill writing a sound wave into a subtitle bar.</desc>
+  <desc id="desc">A speech bubble containing an audio waveform pointing down to cinema subtitle lines.</desc>
   <rect x="12" y="12" width="232" height="232" rx="48" fill="#172638" stroke="#74869b" stroke-width="2"/>
-  <path d="M44 116h12m10-18v36m14-50v64m14-40v16m14-30v44m14-58v72m14-48v24m14-12h20" fill="none" stroke="#61d7de" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M212 34c-40 6-66 34-72 72l-6 26 20-14c34-12 56-44 58-84Z" fill="#ffba69"/>
-  <path d="M208 40c-22 22-40 48-56 78" fill="none" stroke="#172638" stroke-width="3" stroke-linecap="round"/>
-  <path d="M134 132l-4 10" fill="none" stroke="#f3f6fa" stroke-width="4" stroke-linecap="round"/>
-  <rect x="36" y="160" width="184" height="52" rx="12" fill="#f3f6fa"/>
-  <path d="M60 178h136m-112 16h88" fill="none" stroke="#007c91" stroke-width="7" stroke-linecap="round"/>
+  <path d="M68 44h120a24 24 0 0 1 24 24v40a24 24 0 0 1-24 24h-44l-13 18q-3 4-6 0l-13-18H68a24 24 0 0 1-24-24V68a24 24 0 0 1 24-24Z" fill="#61d7de"/>
+  <path d="M80 80v16m24-26v36m24-41v46m24-38v30m24-22v14" fill="none" stroke="#172638" stroke-width="14" stroke-linecap="round"/>
+  <g fill="#f3f6fa">
+    <rect x="54" y="168" width="94" height="16" rx="8"/>
+    <rect x="162" y="168" width="40" height="16" rx="8"/>
+    <rect x="80" y="200" width="96" height="16" rx="8"/>
+  </g>
 </svg>
