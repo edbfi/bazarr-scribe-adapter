@@ -5,16 +5,18 @@ import os
 import stat
 import tempfile
 import unittest
-from collections.abc import Callable
 from functools import cached_property
 from pathlib import Path
-from typing import ClassVar, cast, override
+from typing import TYPE_CHECKING, ClassVar, cast, override
 from unittest.mock import patch
 
 import httpx
 
 import scribe_provider as provider
 from profiles import DEFAULT_LEGACY_PROFILE, Profile
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 def word(text: str, start: float, end: float) -> dict[str, str | float]:
@@ -91,11 +93,11 @@ class RenderTests(unittest.TestCase):
                         provider.render_srt({"words": words, field: matched}, 1, profile),
                     )
             for mismatched in ("en", None, ["ara"]):
-                with self.subTest(field=field, mismatched=mismatched):
-                    with self.assertRaisesRegex(
-                        provider.ScribeError, "unexpected transcript language"
-                    ):
-                        _ = provider.render_srt({"words": words, field: mismatched}, 1, profile)
+                with (
+                    self.subTest(field=field, mismatched=mismatched),
+                    self.assertRaisesRegex(provider.ScribeError, "unexpected transcript language"),
+                ):
+                    _ = provider.render_srt({"words": words, field: mismatched}, 1, profile)
 
     def test_unspaced_scripts_preserve_words_and_punctuation(self) -> None:
         for profile, first, second, punctuation in (
@@ -341,7 +343,11 @@ class UploadTests(unittest.TestCase):
                     "words": [word(text, 0, 0.5), audio_event("(rires)", 0.5, 0.9)],
                 }
 
-                def handler(request: httpx.Request) -> httpx.Response:
+                def handler(
+                    request: httpx.Request,
+                    profile: Profile = profile,
+                    transcript: object = transcript,
+                ) -> httpx.Response:
                     body = request.read()
                     self.assertIn(
                         f'name="language_code"\r\n\r\n{profile.provider_code}'.encode(), body
@@ -375,24 +381,30 @@ class UploadTests(unittest.TestCase):
         self.assertEqual(self.requests, 0)
 
     def test_review_staging_failure_happens_before_upload(self) -> None:
-        with patch.object(os, "open", side_effect=PermissionError("read-only")):
-            with self.assertRaises(provider.NotSubmitted):
-                _ = self.request(lambda request: self.fail("unexpected paid request"))
+        with (
+            patch.object(os, "open", side_effect=PermissionError("read-only")),
+            self.assertRaises(provider.NotSubmitted),
+        ):
+            _ = self.request(lambda request: self.fail("unexpected paid request"))
         self.assertEqual(self.requests, 0)
 
     def test_insufficient_reserved_space_never_submits(self) -> None:
-        with patch.object(os, "posix_fallocate", side_effect=OSError("no space")):
-            with self.assertRaises(provider.NotSubmitted):
-                _ = self.request(lambda request: self.fail("unexpected paid request"))
+        with (
+            patch.object(os, "posix_fallocate", side_effect=OSError("no space")),
+            self.assertRaises(provider.NotSubmitted),
+        ):
+            _ = self.request(lambda request: self.fail("unexpected paid request"))
         self.assertEqual(self.requests, 0)
         self.assertEqual(list(self.review_dir.iterdir()), [])
 
     def test_publish_failure_preserves_pending_paid_response(self) -> None:
-        with patch.object(os, "replace", side_effect=OSError("rename failed")):
-            with self.assertRaisesRegex(OSError, "rename failed"):
-                _ = self.request(
-                    lambda request: httpx.Response(200, json={"words": [word("Merhaba.", 0, 0.8)]})
-                )
+        with (
+            patch.object(os, "replace", side_effect=OSError("rename failed")),
+            self.assertRaisesRegex(OSError, "rename failed"),
+        ):
+            _ = self.request(
+                lambda request: httpx.Response(200, json={"words": [word("Merhaba.", 0, 0.8)]})
+            )
         digest = hashlib.sha256(self.audio.getvalue()).hexdigest()
         pending = self.review_dir / f".{digest}.json.pending"
         self.assertEqual(
@@ -413,7 +425,9 @@ class UploadTests(unittest.TestCase):
             (httpx.RemoteProtocolError, False),
         ):
 
-            def fail(request: httpx.Request) -> httpx.Response:
+            def fail(
+                request: httpx.Request, kind: type[httpx.TransportError] = kind
+            ) -> httpx.Response:
                 raise kind("mock transport failure", request=request)
 
             with self.subTest(kind=kind):
@@ -427,9 +441,11 @@ class UploadTests(unittest.TestCase):
         self.assertEqual(self.requests, 1)
 
     def test_response_cap(self) -> None:
-        with patch.object(provider, "RESPONSE_LIMIT", 4):
-            with self.assertRaisesRegex(provider.ScribeError, "response limit"):
-                _ = self.request(lambda request: httpx.Response(200, content=b"12345"))
+        with (
+            patch.object(provider, "RESPONSE_LIMIT", 4),
+            self.assertRaisesRegex(provider.ScribeError, "response limit"),
+        ):
+            _ = self.request(lambda request: httpx.Response(200, content=b"12345"))
         self.assertEqual(self.requests, 1)
 
     def test_invalid_json_is_reported_safely(self) -> None:

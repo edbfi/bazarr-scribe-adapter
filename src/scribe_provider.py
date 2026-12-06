@@ -1,6 +1,7 @@
 """Submit PCM audio to ElevenLabs Scribe and render validated subtitles."""
 
 import hashlib
+import itertools
 import json
 import logging
 import math
@@ -8,14 +9,16 @@ import os
 import re
 import textwrap
 from collections import deque
-from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, TypeGuard, cast
+from typing import TYPE_CHECKING, BinaryIO, TypeGuard, cast
 
 import httpx
 
 from profiles import DEFAULT_LEGACY_PROFILE, Profile
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -162,11 +165,12 @@ def _open_review_staging(path: Path) -> tuple[BinaryIO, Path]:
 
 def _receive_response(audio: BinaryIO, key: str, staging: BinaryIO, profile: Profile) -> None:
     try:
-        with httpx.Client(
-            timeout=httpx.Timeout(connect=10, read=1800, write=120, pool=10),
-            trust_env=False,
-        ) as client:
-            with client.stream(
+        with (
+            httpx.Client(
+                timeout=httpx.Timeout(connect=10, read=1800, write=120, pool=10),
+                trust_env=False,
+            ) as client,
+            client.stream(
                 "POST",
                 API_URL,
                 headers={"xi-api-key": key},
@@ -179,16 +183,17 @@ def _receive_response(audio: BinaryIO, key: str, staging: BinaryIO, profile: Pro
                     "diarize": "false",
                 },
                 files={"file": ("audio.pcm", audio, "application/octet-stream")},
-            ) as response:
-                if not response.is_success:
-                    logger.warning("Scribe returned HTTP %d", response.status_code)
-                    raise ScribeError(f"ElevenLabs returned HTTP {response.status_code}")
-                total = 0
-                for chunk in response.iter_bytes(chunk_size=65536):
-                    total += len(chunk)
-                    if total > RESPONSE_LIMIT:
-                        raise ScribeError("ElevenLabs transcript exceeds the response limit")
-                    _ = staging.write(chunk)
+            ) as response,
+        ):
+            if not response.is_success:
+                logger.warning("Scribe returned HTTP %d", response.status_code)
+                raise ScribeError(f"ElevenLabs returned HTTP {response.status_code}")
+            total = 0
+            for chunk in response.iter_bytes(chunk_size=65536):
+                total += len(chunk)
+                if total > RESPONSE_LIMIT:
+                    raise ScribeError("ElevenLabs transcript exceeds the response limit")
+                _ = staging.write(chunk)
     except httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.UnsupportedProtocol:
         raise NotSubmitted("ElevenLabs connection was not established") from None
     except httpx.TimeoutException:
@@ -402,7 +407,7 @@ def _wrap(words: list[Word], unspaced: bool) -> list[str]:
     if not unspaced:
         text = words[0].text + "".join(
             _separator(previous, word, unspaced) + word.text
-            for previous, word in zip(words, words[1:])
+            for previous, word in itertools.pairwise(words)
         )
         return textwrap.wrap(text, width=LINE_WIDTH, break_long_words=False, break_on_hyphens=False)
 
@@ -412,7 +417,7 @@ def _wrap(words: list[Word], unspaced: bool) -> list[str]:
     line = ""
     segment = words[0].text
     separator = ""
-    for previous, word in zip(words, words[1:]):
+    for previous, word in itertools.pairwise(words):
         if _attaches(previous, word):
             segment += word.text
             continue

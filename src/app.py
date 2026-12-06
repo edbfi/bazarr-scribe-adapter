@@ -8,10 +8,9 @@ import os
 import sqlite3
 import stat
 import time
-from collections.abc import AsyncGenerator, Generator
 from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import BinaryIO, cast, override
+from typing import TYPE_CHECKING, BinaryIO, cast, override
 from uuid import uuid4
 
 from starlette.applications import Starlette
@@ -40,6 +39,9 @@ from scribe_provider import (
     transcribe,
     validate_srt,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator, Generator
 
 logger = logging.getLogger(__name__)
 

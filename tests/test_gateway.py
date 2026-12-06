@@ -9,10 +9,9 @@ import tempfile
 import threading
 import time
 import unittest
-from collections.abc import AsyncIterator, Callable
 from contextlib import closing, redirect_stderr
 from pathlib import Path
-from typing import BinaryIO, cast, final, override
+from typing import TYPE_CHECKING, BinaryIO, cast, final, override
 from unittest.mock import patch
 
 from httpx import ASGITransport, AsyncClient, Client, Response
@@ -21,6 +20,9 @@ from starlette.testclient import TestClient
 import app
 from profiles import Profile
 from scribe_provider import NotSubmitted, ScribeError
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Callable
 
 VIDEO = "/tv/Türkçe/episode.mkv"
 PCM = bytes(16_000) + b"\x05\x00" * 24_000
@@ -138,9 +140,9 @@ class GatewayTests(unittest.TestCase):
         response = self.client.post("/detect-language")
         self.assertEqual((response.status_code, response.content), (422, b""))
         self.assertEqual(self.client.get("/healthz").status_code, 200)
-        status = cast(object, self.client.get("/status").json())
+        status = cast("object", self.client.get("/status").json())
         self.assertIsInstance(status, dict)
-        self.assertIn("version", cast(dict[object, object], status))
+        self.assertIn("version", cast("dict[object, object]", status))
         self.assertEqual(self.provider.calls, [])
 
     def test_duplicate_parameters_and_incomplete_form_leave_permit_available(self) -> None:
