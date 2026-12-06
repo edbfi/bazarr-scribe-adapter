@@ -1,0 +1,105 @@
+# .pre-commit-config.yaml — pre-commit hooks configuration (prek)
+# Docs: https://prek.j178.dev/configuration/
+# The manual stage is the CI set: CI runs `prek run --all-files --hook-stage manual`.
+
+minimum_prek_version: "0.3.2"
+default_install_hook_types: [pre-commit, commit-msg]
+default_stages: [pre-commit, manual]
+
+repos:
+  # Builtin hooks — fast, offline, Rust-native
+  - repo: builtin
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: mixed-line-ending
+        args: [--fix=lf]
+      - id: check-merge-conflict
+      - id: check-case-conflict
+      - id: check-added-large-files
+        args: [--maxkb=512]
+      - id: detect-private-key
+      - id: check-json
+      - id: check-toml
+      - id: check-yaml
+      - id: no-commit-to-branch
+        args: [--branch, main]
+        stages: [pre-commit]
+
+  # Conventional Commits — enforce Conventional Commit message format
+  - repo: https://github.com/compilerla/conventional-pre-commit
+    rev: 33b50eb042bee26eac0ee96ad84aa9c1b4dccdd8  # frozen: v4.5.0
+    hooks:
+      - id: conventional-pre-commit
+        stages: [commit-msg]
+
+  # Secret / credential leak guard — fixtures and dotfiles must never carry tokens.
+  # Local only: it scans --staged, so it finds nothing under --all-files.
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: 83d9cd684c87d95d656c1458ef04895a7f1cbd8e  # frozen: v8.30.1
+    hooks:
+      - id: gitleaks
+        stages: [pre-commit]
+
+  # Workflow linters
+  - repo: https://github.com/rhysd/actionlint
+    rev: 914e7df21a07ef503a81201c76d2b11c789d3fca  # frozen: v1.7.12
+    hooks:
+      - id: actionlint
+
+  - repo: https://github.com/zizmorcore/zizmor-pre-commit
+    rev: c7d31dc612dffdd4d3b2f2b88b9660d3ab057ee8  # frozen: v1.33.1
+    hooks:
+      - id: zizmor
+
+  # Shared edbfi CI policy hooks
+  - repo: https://github.com/edbfi/edbfi-ci
+    rev: d07ccc13141d4aee4fa28546f4328f4e48d5363b  # frozen: v0.1.0
+    hooks:
+      - id: privileged-jobs
+
+  # Local hooks — project-specific quality gates
+  # Keep the full-project lock, lint, strict typing-policy and test checks.
+  - repo: local
+    hooks:
+      - id: uv-lock-check
+        name: uv lock check
+        entry: uv lock --check
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: basedpyright-config-gate
+        name: basedpyright config gate
+        entry: uv run --locked python tools/typing_gate.py
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: ruff-format
+        name: ruff format check
+        entry: uv run --locked ruff format --check .
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: ruff-check
+        name: ruff check
+        entry: uv run --locked ruff check .
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: basedpyright
+        name: basedpyright
+        entry: uv run --locked basedpyright
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: pytest
+        name: pytest
+        entry: uv run --locked pytest
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: prek-validate-config
+        name: prek validate-config
+        entry: uv run --locked prek validate-config
+        language: system
+        files: ^\.pre-commit-config\.yaml$
