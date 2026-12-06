@@ -11,6 +11,34 @@
 - Identical audio under the same language and caption style is served from the cache, for
   either Bazarr instance, without another paid request.
 
+## Server launcher
+
+The installed wheel uses Litestar's `GranianPlugin` from `litestar-granian` to
+start the server. Run this command as the service user. The `--no-access-log`
+flag keeps request paths and query parameters out of the server access log.
+
+```sh
+python -m litestar --app bazarr_scribe_adapter.app:app run \
+  --host 127.0.0.1 --port 8000 --no-access-log --workers-kill-timeout 1800
+```
+
+Before a planned restart, pause submissions from all Bazarr instances. As the
+service user, wait for the current upload or transcription to release its job
+lock, then stop the service:
+
+```sh
+flock -x "${SCRIBE_STATE_DIR:-/state}/job.lock" true
+```
+
+The launcher gives workers up to 30 minutes to shut down after SIGTERM. A job
+can take longer, so drain it before sending the signal. Allow the service
+manager at least 30 minutes and five seconds before it force-kills the process.
+
+The [Docker image](https://github.com/edbfi/bazarr-scribe-adapter-docker) tracks
+adapter release tags. Coordinate its switch from `-m uvicorn` to the Litestar
+command above with the first migrated release. Keep its bind address
+`0.0.0.0`, configured port, state volume and secret mount.
+
 ## Operator CLI
 
 Point each Bazarr WhisperAI provider at the adapter, enable **Pass video name** (without it

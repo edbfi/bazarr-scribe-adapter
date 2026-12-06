@@ -14,8 +14,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, cast, final, override
 from unittest.mock import patch
 
-from httpx import ASGITransport, AsyncClient, Client, Response
-from starlette.testclient import TestClient
+from httpx import ASGITransport, AsyncClient, Client, Request, Response
+from litestar.testing import TestClient
 
 from bazarr_scribe_adapter import app
 from bazarr_scribe_adapter.profiles import Profile
@@ -48,13 +48,13 @@ class GatewayTests(unittest.TestCase):
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
         self.provider = Provider(self.transcribe)
-        self.client: Client = TestClient(app.app)
+        self.client: Client
         self.state_dir = Path()
         self.review_dir = Path()
 
     @override
     def setUp(self) -> None:
-        self.addCleanup(self.client.close)
+        self.client = self.enterContext(TestClient(app.app))
         state = self.enterContext(tempfile.TemporaryDirectory())
         env = os.environ | {
             "SCRIBE_LANGUAGES": "tr:tur,en:eng,da:dan,ur:urd",
@@ -76,6 +76,18 @@ class GatewayTests(unittest.TestCase):
         )
         params.update(overrides)
         return self.client.post("/asr", params=params, files={"audio_file": pcm})
+
+    async def stream_upload(self, prepared: Request, body: AsyncIterator[bytes]) -> Response:
+        transport = ASGITransport(app=app.app)  # pyright: ignore[reportArgumentType]  # httpx models ASGI messages as untyped mappings
+        async with AsyncClient(transport=transport) as client:
+            request = client.build_request(
+                "POST",
+                prepared.url,
+                content=body,
+                headers={"content-type": prepared.headers["content-type"]},
+            )
+            self.assertNotIn("content-length", request.headers)
+            return await client.send(request)
 
     def transcribe(self, audio: BinaryIO, duration: float, profile: Profile) -> str:
         self.assertEqual(audio.read(), PCM)
@@ -162,6 +174,37 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual((response.status_code, response.content), (400, b""))
         self.assertEqual(self.provider.calls, [])
         self.assertEqual(self.asr().text, SRT)
+
+    def test_extra_multipart_fields_leave_permit_available(self) -> None:
+        params = dict(
+            video_file=VIDEO, task="transcribe", language="tr", encode="false", output="srt"
+        )
+        app.arm(VIDEO, 2)
+        response = self.client.post(
+            "/asr", params=params, files=[("audio_file", PCM), ("audio_file", PCM)]
+        )
+        self.assertEqual((response.status_code, response.content), (400, b""))
+        response = self.client.post(
+            "/asr", params=params, data={"extra": "value"}, files={"audio_file": PCM}
+        )
+        self.assertEqual((response.status_code, response.content), (400, b""))
+        self.assertEqual(self.provider.calls, [])
+        self.assertEqual(self.asr().text, SRT)
+
+    def test_audio_larger_than_framework_default_body_limit_is_accepted(self) -> None:
+        pcm = bytes(11 * 1024 * 1024)
+        seconds = len(pcm) / app.PCM_BYTES_PER_SECOND
+
+        def transcribe(audio: BinaryIO, duration: float, _profile: Profile) -> str:
+            self.assertEqual(audio.read(), pcm)
+            self.assertEqual(duration, seconds)
+            return SRT
+
+        self.provider.respond = transcribe
+        app.arm(VIDEO, seconds)
+        response = self.asr(pcm)
+        self.assertEqual((response.status_code, response.text), (200, SRT))
+        self.assertEqual(self.provider.calls, [TURKISH])
 
     def test_malformed_configuration_fails_closed(self) -> None:
         app.arm(VIDEO, 2)
@@ -289,16 +332,13 @@ class GatewayTests(unittest.TestCase):
             "POST", "/asr", params=params, files={"audio_file": bytes(32_000)}
         )
         body = request.read()
-        chunked = self.client.build_request(
-            "POST",
-            "/asr",
-            params=params,
-            headers={"content-type": request.headers["content-type"]},
-            content=iter((body[:500], body[500:])),
-        )
-        self.assertNotIn("content-length", chunked.headers)
+
+        async def chunks() -> AsyncIterator[bytes]:
+            yield body[:8]
+            yield body[8:]
+
         with patch.object(app, "MAX_PCM_BYTES", 8):
-            response = self.client.send(chunked)
+            response = asyncio.run(self.stream_upload(request, chunks()))
         self.assertEqual((response.status_code, response.content), (413, b""))
         self.assertEqual(self.provider.calls, [])
 
@@ -316,26 +356,62 @@ class GatewayTests(unittest.TestCase):
             yield partial
             _ = await asyncio.Event().wait()
 
-        async def upload() -> Response:
-            async with AsyncClient(transport=ASGITransport(app=app.app)) as client:
-                return await client.post(
-                    prepared.url,
-                    content=stalled(),
-                    headers={
-                        "content-type": prepared.headers["content-type"],
-                    },
-                )
-
         with tempfile.SpooledTemporaryFile(mode="w+b") as spool:
             with (
-                patch("starlette.formparsers.SpooledTemporaryFile", return_value=spool),
+                patch("bazarr_scribe_adapter.upload.SpooledTemporaryFile", return_value=spool),
                 patch.object(app, "UPLOAD_TIMEOUT_SECONDS", 0.05),
             ):
-                response = asyncio.run(upload())
+                response = asyncio.run(self.stream_upload(prepared, stalled()))
             self.assertTrue(spool.closed)
         self.assertEqual((response.status_code, response.content), (408, b""))
         self.assertEqual(self.provider.calls, [])
         self.assertEqual(self.asr().text, SRT)
+
+    def test_cancelling_disk_write_keeps_spool_open_until_write_finishes(self) -> None:
+        params = dict(
+            video_file=VIDEO, task="transcribe", language="tr", encode="false", output="srt"
+        )
+        prepared = self.client.build_request(
+            "POST", "/asr", params=params, files={"audio_file": PCM}
+        )
+
+        async def chunks() -> AsyncIterator[bytes]:
+            yield prepared.read()
+
+        async def cancel_during_write() -> None:
+            loop = asyncio.get_running_loop()
+            writing = asyncio.Event()
+            finish = threading.Event()
+            with tempfile.SpooledTemporaryFile(max_size=1, mode="w+b") as spool:
+                spool.rollover()
+                write = spool.write
+
+                def blocked_write(data: bytes) -> int:
+                    _ = loop.call_soon_threadsafe(writing.set)
+                    if not finish.wait(5):
+                        raise TimeoutError("test did not release disk writer")
+                    return write(data)
+
+                with (
+                    patch("bazarr_scribe_adapter.upload.SPOOL_MAX_BYTES", 1),
+                    patch("bazarr_scribe_adapter.upload.SpooledTemporaryFile", return_value=spool),
+                    patch.object(spool, "write", blocked_write),
+                ):
+                    request = asyncio.create_task(self.stream_upload(prepared, chunks()))
+                    try:
+                        _ = await asyncio.wait_for(writing.wait(), timeout=5)
+                        _ = request.cancel()
+                        await asyncio.sleep(0)
+                        self.assertFalse(spool.closed)
+                        self.assertFalse(request.done())
+                    finally:
+                        finish.set()
+                    with self.assertRaises(asyncio.CancelledError):
+                        _ = await request
+                    self.assertTrue(spool.closed)
+
+        asyncio.run(cancel_during_write())
+        self.assertEqual(self.provider.calls, [])
 
     def test_single_job_across_requests(self) -> None:
         started = threading.Event()

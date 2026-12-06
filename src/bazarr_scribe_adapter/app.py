@@ -1,5 +1,4 @@
 import argparse
-import asyncio
 import fcntl
 import hashlib
 import logging
@@ -10,16 +9,14 @@ import stat
 import time
 from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, BinaryIO, cast, override
+from typing import TYPE_CHECKING, BinaryIO, cast
 from uuid import uuid4
 
-from starlette.applications import Starlette
-from starlette.concurrency import run_in_threadpool
-from starlette.datastructures import UploadFile
-from starlette.formparsers import MultiPartException, MultiPartParser
-from starlette.requests import ClientDisconnect, Request
-from starlette.responses import JSONResponse, Response
-from starlette.routing import Route
+from anyio.to_thread import run_sync
+from litestar import Litestar, Request, Response, post, route
+from litestar.datastructures import State
+from litestar.exceptions import HTTPException
+from litestar_granian import GranianPlugin
 
 from bazarr_scribe_adapter.profiles import (
     DEFAULT_LEGACY_PROFILE,
@@ -39,9 +36,14 @@ from bazarr_scribe_adapter.scribe_provider import (
     transcribe,
     validate_srt,
 )
+from bazarr_scribe_adapter.upload import InvalidUpload, UploadTooLarge, read_audio_upload
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Generator
+    from collections.abc import Generator
+
+    from litestar.datastructures import MultiDict
+
+GatewayRequest = Request[None, None, State]
 
 logger = logging.getLogger(__name__)
 
@@ -54,34 +56,6 @@ MIN_PCM_BYTES = PCM_BYTES_PER_SECOND // 10
 UPLOAD_TIMEOUT_SECONDS = 300
 MULTIPART_OVERHEAD = 16 * 1024
 CHUNK_BYTES = 256 * 1024
-
-
-class UploadTooLarge(MultiPartException):
-    pass
-
-
-class AudioFormParser(MultiPartParser):
-    def __init__(self, request: Request) -> None:
-        self.complete: bool = False
-        super().__init__(request.headers, self.upload_stream(request), max_files=1, max_fields=0)
-
-    @override
-    def on_end(self) -> None:
-        self.complete = True
-
-    async def upload_stream(self, request: Request) -> AsyncGenerator[bytes]:
-        received = 0
-        try:
-            async for chunk in request.stream():
-                received += len(chunk)
-                if received > MAX_PCM_BYTES + MULTIPART_OVERHEAD:
-                    raise UploadTooLarge("audio exceeds size limit")
-                yield chunk
-        except ClientDisconnect:
-            raise MultiPartException("client disconnected") from None
-        # Raising inside parse() lets Starlette close even unfinished part files.
-        if not self.complete:
-            raise MultiPartException("incomplete multipart form")
 
 
 @contextmanager
@@ -293,14 +267,14 @@ def release(video_file: str, profile: Profile = DEFAULT_LEGACY_PROFILE) -> None:
             )
 
 
-def subtitle_response(srt: str, output: str) -> Response:
+def subtitle_response(srt: str, output: str) -> Response[str]:
     media_type = "text/vtt" if output == "vtt" else "text/plain"
     return Response(format_subtitle(srt, output), media_type=media_type)
 
 
 def process_audio(
     audio: BinaryIO, size: int, video_file: str, profile: Profile, output: str
-) -> Response:
+) -> Response[str]:
     digest = hashlib.sha256()
     while chunk := audio.read(CHUNK_BYTES):
         digest.update(chunk)
@@ -312,7 +286,7 @@ def process_audio(
         if srt is not None:
             return subtitle_response(srt, output)
         if status != 202:
-            return Response(status_code=status)
+            return Response("", status_code=status)
 
         _ = audio.seek(0)
         try:
@@ -330,7 +304,7 @@ def process_audio(
                 _ = conn.execute(
                     "DELETE FROM permits WHERE path_hash = ?", (profile.permit_key(video_file),)
                 )
-            return Response(status_code=503)
+            return Response("", status_code=503)
         except Exception:
             try:
                 require_review_evidence(profile, fingerprint)
@@ -344,7 +318,7 @@ def process_audio(
                     "UPDATE jobs SET status = 'failed' WHERE fingerprint = ? AND revision = ?",
                     (fingerprint, profile.revision),
                 )
-            return Response(status_code=502)
+            return Response("", status_code=502)
 
         with conn:
             _ = conn.execute(
@@ -354,47 +328,52 @@ def process_audio(
         return subtitle_response(srt, output)
 
 
-async def status(_request: Request) -> Response:
-    return JSONResponse({"version": "ElevenLabs Scribe v3 adapter"})
+@route("/status", http_method=["GET", "HEAD"])
+async def status() -> dict[str, str]:
+    return {"version": "ElevenLabs Scribe v3 adapter"}
 
 
-async def healthz(_request: Request) -> Response:
+@route("/healthz", http_method=["GET", "HEAD"])
+async def healthz() -> Response[str]:
     try:
         _ = configured_languages()
         _ = default_captions()
     except ValueError:
-        return Response(status_code=503)
+        return Response("", status_code=503)
     ready = (
         KEY_PATH.is_file()
         and os.access(KEY_PATH, os.R_OK)
         and STATE_DIR.is_dir()
         and os.access(STATE_DIR, os.W_OK | os.X_OK)
     )
-    return Response(status_code=200 if ready else 503)
+    return Response("", status_code=200 if ready else 503)
 
 
-async def detect_language(_request: Request) -> Response:
-    return Response(status_code=422)
+@post("/detect-language")
+async def detect_language() -> Response[str]:
+    return Response("", status_code=422)
 
 
-async def asr(request: Request) -> Response:
-    params = request.query_params
+@post("/asr", status_code=200, request_max_body_size=None)
+async def asr(request: GatewayRequest) -> Response[str]:
+    # HTTP query parameters are decoded strings, including repeated values.
+    params = cast("MultiDict[str]", request.query_params)
     video_file = params.get("video_file", "")
     language = params.get("language", "")
     output = params.get("output", "")
     if (
         any(
-            len(params.getlist(name)) != 1
+            len(params.getall(name, ())) != 1
             for name in ("task", "language", "output", "encode", "video_file")
         )
         or params.get("task") != "transcribe"
         or output not in ("srt", "vtt")
-        or len(params.getlist("captions")) > 1
+        or len(params.getall("captions", ())) > 1
         or params.get("encode") != "false"
         or not video_file.startswith("/")
         or not request.headers.get("content-type", "").lower().startswith("multipart/form-data;")
     ):
-        return Response(status_code=400)
+        return Response("", status_code=400)
 
     try:
         captions_arg = params.get("captions")
@@ -402,61 +381,52 @@ async def asr(request: Request) -> Response:
         profile = profile_for(language, captions)
         declared_size = int(request.headers.get("content-length", "0"))
     except ValueError:
-        return Response(status_code=400)
+        return Response("", status_code=400)
     if declared_size > MAX_PCM_BYTES + MULTIPART_OVERHEAD:
-        return Response(status_code=413)
+        return Response("", status_code=413)
 
     try:
         with exclusive_job() as acquired:
             if not acquired:
-                return Response(status_code=503)
-            try:
-                # The locked Starlette parser closes partial files on cancellation.
-                async with asyncio.timeout(UPLOAD_TIMEOUT_SECONDS):
-                    form = await AudioFormParser(request).parse()
-            except TimeoutError:
-                return Response(status_code=408)
-            try:
-                audio = form.get("audio_file")
-                if not isinstance(audio, UploadFile) or not audio.size or audio.size % 2:
-                    return Response(status_code=400)
-                if audio.size > MAX_PCM_BYTES:
-                    return Response(status_code=413)
-                if audio.size < MIN_PCM_BYTES:
-                    return Response(status_code=400)
-                return await run_in_threadpool(
-                    process_audio,
-                    audio.file,
-                    audio.size,
-                    video_file,
-                    profile,
-                    output,
-                )
-            finally:
-                await form.close()
+                return Response("", status_code=503)
+            async with read_audio_upload(
+                request,
+                max_pcm_bytes=MAX_PCM_BYTES,
+                multipart_overhead=MULTIPART_OVERHEAD,
+                timeout_seconds=UPLOAD_TIMEOUT_SECONDS,
+            ) as (audio, size):
+                if size < MIN_PCM_BYTES or size % 2:
+                    return Response("", status_code=400)
+                return await run_sync(process_audio, audio, size, video_file, profile, output)
+    except TimeoutError:
+        return Response("", status_code=408)
     except UploadTooLarge:
-        return Response(status_code=413)
-    except MultiPartException:
-        return Response(status_code=400)
+        return Response("", status_code=413)
+    except InvalidUpload:
+        return Response("", status_code=400)
     except sqlite3.Error:
-        return Response(status_code=503)
+        return Response("", status_code=503)
     except Exception as error:
         logger.warning("Scribe request failed: %s", type(error).__name__)
-        return Response(status_code=500)
+        return Response("", status_code=500)
 
 
-async def empty_error(_request: Request, exc: Exception) -> Response:
-    return Response(status_code=getattr(exc, "status_code", 500))
+def empty_error(_request: GatewayRequest, exc: Exception) -> Response[str]:
+    return Response("", status_code=exc.status_code if isinstance(exc, HTTPException) else 500)
 
 
-app = Starlette(
-    routes=[
-        Route("/status", status),
-        Route("/healthz", healthz),
-        Route("/detect-language", detect_language, methods=["POST"]),
-        Route("/asr", asr, methods=["POST"]),
-    ],
+# Litestar otherwise adds a successful OPTIONS handler to each route.
+@route(["/status", "/healthz", "/detect-language", "/asr"], http_method="OPTIONS", status_code=405)
+async def unsupported_options() -> bytes:
+    return b""
+
+
+app = Litestar(
+    route_handlers=[unsupported_options, status, healthz, detect_language, asr],
+    plugins=[GranianPlugin()],
     exception_handlers={404: empty_error, 405: empty_error},
+    openapi_config=None,
+    logging_config=None,
 )
 
 

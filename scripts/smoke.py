@@ -1,4 +1,4 @@
-"""Install the built wheel offline, start the adapter without a key and check /status and /healthz."""
+"""Install the built wheel offline, start Litestar under Granian and check its health."""
 
 import http.client
 import os
@@ -71,8 +71,20 @@ def main() -> int:
         env = {key: value for key, value in os.environ.items() if not key.startswith("SCRIBE_")}
         env["SCRIBE_STATE_DIR"] = str(state)
         command = [
-            *(str(python), "-I", "-m", "uvicorn", "bazarr_scribe_adapter.app:app"),
-            *("--host", "127.0.0.1", "--port", str(port), "--no-access-log"),
+            str(python),
+            "-I",
+            "-m",
+            "litestar",
+            "--app",
+            "bazarr_scribe_adapter.app:app",
+            "run",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--no-access-log",
+            "--workers-kill-timeout",
+            "1800",
         ]
         # The work directory holds no source tree, so the server imports the installed wheel.
         server = subprocess.Popen(command, cwd=work, env=env)
@@ -84,14 +96,21 @@ def main() -> int:
             health = get(port, "/healthz")
             if health != 503:
                 raise SystemExit(f"smoke: /healthz returned {health} without a key")
-            server.send_signal(signal.SIGTERM)
-            code = server.wait(timeout=SHUTDOWN_SECONDS)
         finally:
-            if server.poll() is None:
-                server.kill()
-                _ = server.wait()
-        # Uvicorn exits 0 or re-raises SIGTERM after a graceful shutdown.
-        if code not in (0, -signal.SIGTERM):
+            # The Litestar launcher forwards SIGTERM to Granian and its workers.
+            server.send_signal(signal.SIGTERM)
+            try:
+                code = server.wait(timeout=SHUTDOWN_SECONDS)
+            except subprocess.TimeoutExpired:
+                # A second signal tells the launcher to kill the Granian process group.
+                server.terminate()
+                try:
+                    _ = server.wait(timeout=SHUTDOWN_SECONDS)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    _ = server.wait()
+                raise
+        if code != 0:
             raise SystemExit(f"smoke: server exited with {code} after SIGTERM")
     print("smoke: /status 200 and keyless /healthz 503 passed; server shut down cleanly")
     return 0

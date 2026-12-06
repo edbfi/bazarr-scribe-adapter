@@ -9,8 +9,8 @@
 <p align="center">
   <a href="https://github.com/edbfi/bazarr-scribe-adapter/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-blue?style=flat" alt="License: AGPL-3.0-or-later"></a>
   <a href="https://github.com/python/cpython" title="CPython source"><img src="https://img.shields.io/badge/Python-3776AB?style=flat" alt="Python"></a>
-  <a href="https://github.com/Kludex/starlette"><img src="https://img.shields.io/badge/Starlette-3D4451?style=flat" alt="Starlette"></a>
-  <a href="https://github.com/Kludex/uvicorn"><img src="https://img.shields.io/badge/Uvicorn-2094F3?style=flat" alt="Uvicorn"></a>
+  <a href="https://github.com/litestar-org/litestar"><img src="https://img.shields.io/badge/Litestar-3D4451?style=flat" alt="Litestar"></a>
+  <a href="https://github.com/emmett-framework/granian"><img src="https://img.shields.io/badge/Granian-2094F3?style=flat" alt="Granian"></a>
   <a href="https://github.com/edbfi/bazarr-scribe-adapter/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://img.shields.io/github/actions/workflow/status/edbfi/bazarr-scribe-adapter/ci.yml?branch=main&amp;event=push&amp;label=CI&amp;style=flat" alt="CI"></a>
 </p>
 
@@ -35,7 +35,12 @@ The container image lives in [edbfi/bazarr-scribe-adapter-docker](https://github
 ```sh
 uv sync
 uv run --locked prek run --all-files --hook-stage manual
+uv build
+uv run --locked python scripts/smoke.py
 ```
+
+The wheel smoke test installs the built wheel into a clean environment and starts
+the packaged Litestar application with the `litestar-granian` Granian plugin.
 
 ## License
 
