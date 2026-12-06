@@ -145,6 +145,41 @@ class GatewayTests(unittest.TestCase):
         self.assertIn("version", cast("dict[object, object]", status))
         self.assertEqual(self.provider.calls, [])
 
+    def test_invalid_output_and_captions_are_rejected(self) -> None:
+        params = dict(
+            video_file=VIDEO, task="transcribe", language="tr", encode="false", output="srt"
+        )
+        app.arm(VIDEO, 2)
+        for overrides in ({"output": "json"}, {"captions": "yes"}):
+            with self.subTest(**overrides):
+                response = self.asr(**overrides)
+                self.assertEqual((response.status_code, response.content), (400, b""))
+        response = self.client.post(
+            "/asr",
+            params=[*params.items(), ("captions", "false"), ("captions", "false")],
+            files={"audio_file": PCM},
+        )
+        self.assertEqual((response.status_code, response.content), (400, b""))
+        self.assertEqual(self.provider.calls, [])
+        self.assertEqual(self.asr().text, SRT)
+
+    def test_malformed_configuration_fails_closed(self) -> None:
+        app.arm(VIDEO, 2)
+        for name, value in (("SCRIBE_LANGUAGES", "tr"), ("SCRIBE_CAPTIONS", "flase")):
+            with self.subTest(name=name), patch.dict(os.environ, {name: value}):
+                self.assertEqual(self.client.get("/healthz").status_code, 503)
+                response = self.asr()
+                self.assertEqual((response.status_code, response.content), (400, b""))
+        self.assertEqual(self.provider.calls, [])
+
+    def test_explicit_captions_override_bypasses_malformed_default(self) -> None:
+        app.arm(VIDEO, 2)
+        with patch.dict(os.environ, {"SCRIBE_CAPTIONS": "flase"}):
+            self.assertEqual(self.client.get("/healthz").status_code, 503)
+            response = self.asr(captions="false")
+        self.assertEqual((response.status_code, response.text), (200, SRT))
+        self.assertEqual(self.provider.calls, [TURKISH])
+
     def test_duplicate_parameters_and_incomplete_form_leave_permit_available(self) -> None:
         params = dict(
             video_file=VIDEO, task="transcribe", language="tr", encode="false", output="srt"
