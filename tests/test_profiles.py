@@ -2,7 +2,7 @@ import os
 import unittest
 from unittest.mock import patch
 
-from profiles import (
+from bazarr_scribe_adapter.profiles import (
     configured_languages,
     default_captions,
     format_subtitle,

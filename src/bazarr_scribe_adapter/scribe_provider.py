@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, BinaryIO, TypeGuard, cast
 
 import httpx
 
-from profiles import DEFAULT_LEGACY_PROFILE, Profile
+from bazarr_scribe_adapter.profiles import DEFAULT_LEGACY_PROFILE, Profile
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence

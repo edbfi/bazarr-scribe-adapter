@@ -1,7 +1,11 @@
 [project]
-name = "bazarr-scribe"
+name = "bazarr-scribe-adapter"
 version = "0.1.0"
 license = "AGPL-3.0-or-later"
+license-files = ["LICENSE"]
+authors = [
+    { name = "edbfi", email = "326875205+edbfi@users.noreply.github.com" }
+]
 requires-python = ">=3.15.2,<3.16"
 dependencies = [
   "httpx>=0.28,<1",
@@ -10,7 +14,43 @@ dependencies = [
   "uvicorn>=0.35,<1",
 ]
 
+[build-system]
+requires = ["uv_build>=0.12.17,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "basedpyright>=1.39",
+    "prek>=0.5.3",
+    "pytest>=8.3",
+    "ruff>=0.16",
+]
+
+[tool.ruff]
+line-length = 100
+src = ["src", "tests", "tools", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "SIM", "TC", "ASYNC", "RUF"]
+ignore = ["E501"]
+# Reviewed: CJK and full-width punctuation in scribe_provider's attachment tables,
+# and the Turkish dotless i in test transcripts. All are intended characters.
+allowed-confusables = [
+    "‘", "’", "（", "）", "，", "．", "！", "？", "；", "：", "％",
+    "［", "］", "｛", "｝", "〔", "〕", "ı",
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["bazarr_scribe_adapter", "tools"]
+
+[tool.ruff.format]
+quote-style = "double"
+
 [tool.basedpyright]
 pythonVersion = "3.15"
 typeCheckingMode = "recommended"
-include = ["src", "tests", "tools"]
+include = ["src", "tests", "tools", "scripts"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

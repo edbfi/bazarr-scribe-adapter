@@ -17,9 +17,9 @@ from unittest.mock import patch
 from httpx import ASGITransport, AsyncClient, Client, Response
 from starlette.testclient import TestClient
 
-import app
-from profiles import Profile
-from scribe_provider import NotSubmitted, ScribeError
+from bazarr_scribe_adapter import app
+from bazarr_scribe_adapter.profiles import Profile
+from bazarr_scribe_adapter.scribe_provider import NotSubmitted, ScribeError
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -123,7 +123,7 @@ class GatewayTests(unittest.TestCase):
             pending = target / f".{fingerprint}.json.pending"
             pending.touch(mode=mode)
             app.arm(VIDEO, 2, profile)
-            with self.assertLogs("app", level="WARNING") as logs:
+            with self.assertLogs("bazarr_scribe_adapter.app", level="WARNING") as logs:
                 self.assertEqual(self.asr(language=profile.language).status_code, 502)
             self.assertIn(reason, logs.output[0])
             self.assertNotIn("provider detail", logs.output[0])

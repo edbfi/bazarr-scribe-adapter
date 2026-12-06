@@ -12,8 +12,8 @@ from unittest.mock import patch
 
 import httpx
 
-import scribe_provider as provider
-from profiles import DEFAULT_LEGACY_PROFILE, Profile
+from bazarr_scribe_adapter import scribe_provider as provider
+from bazarr_scribe_adapter.profiles import DEFAULT_LEGACY_PROFILE, Profile
 
 if TYPE_CHECKING:
     from collections.abc import Callable

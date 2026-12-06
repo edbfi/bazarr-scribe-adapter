@@ -21,7 +21,7 @@ from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from profiles import (
+from bazarr_scribe_adapter.profiles import (
     DEFAULT_LEGACY_PROFILE,
     Profile,
     configured_languages,
@@ -30,7 +30,7 @@ from profiles import (
     parse_captions,
     profile_for,
 )
-from scribe_provider import (
+from bazarr_scribe_adapter.scribe_provider import (
     KEY_PATH,
     REVIEW_DIR,
     STATE_DIR,
