@@ -71,7 +71,7 @@ def main() -> int:
         env = {key: value for key, value in os.environ.items() if not key.startswith("SCRIBE_")}
         env["SCRIBE_STATE_DIR"] = str(state)
         command = [
-            *(str(python), "-m", "uvicorn", "bazarr_scribe_adapter.app:app"),
+            *(str(python), "-I", "-m", "uvicorn", "bazarr_scribe_adapter.app:app"),
             *("--host", "127.0.0.1", "--port", str(port), "--no-access-log"),
         ]
         # The work directory holds no source tree, so the server imports the installed wheel.

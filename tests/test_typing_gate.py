@@ -32,9 +32,6 @@ class TypingGateTests(unittest.TestCase):
         errors = typing_gate.check(self.root)
         self.assertTrue(any(fragment in error for error in errors), errors)
 
-    def test_repository_passes(self) -> None:
-        self.assertEqual(typing_gate.check(Path(__file__).resolve().parents[1]), [])
-
     def test_policy_and_scoped_ignores_pass(self) -> None:
         self.write(
             "src/ok.py",

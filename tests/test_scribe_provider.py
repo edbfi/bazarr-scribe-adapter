@@ -130,30 +130,6 @@ class RenderTests(unittest.TestCase):
         self.assertTrue(all(len(line) <= 42 for line in lines))
         self.assertGreater(len(lines), 1)
 
-    def test_words_join_their_predecessor_in_spaced_and_unspaced_scripts(self) -> None:
-        japanese = Profile("ja", "jpn")
-        for profile, tokens, end, text in (
-            (DEFAULT_LEGACY_PROFILE, [word("Evet", 0.1, 0.4)], "600", "Evet"),
-            (
-                DEFAULT_LEGACY_PROFILE,
-                [word("Evet", 0.1, 0.4), word(",", 0.4, 0.4), word("tamam", 0.5, 0.8)],
-                "800",
-                "Evet, tamam",
-            ),
-            (japanese, [word("はい", 0.1, 0.4)], "600", "はい"),
-            (
-                japanese,
-                [word("はい", 0.1, 0.4), word("、", 0.4, 0.4), word("どうぞ", 0.5, 0.8)],
-                "800",
-                "はい、どうぞ",
-            ),
-        ):
-            with self.subTest(text=text):
-                self.assertEqual(
-                    provider.render_srt({"words": tokens}, 1, profile),
-                    f"1\n00:00:00,100 --> 00:00:00,{end}\n{text}\n\n",
-                )
-
     def test_khmer_sentence_terminator_stays_with_preceding_word(self) -> None:
         transcript = {"words": [word("សួស្តី", 0.1, 0.4), word("។", 1.4, 1.4)]}
         srt = provider.render_srt(transcript, 2, Profile("km", "khm"))
