@@ -5,6 +5,8 @@ from typing import override
 
 from tools import typing_gate
 
+# Build suppression samples at runtime so line-based gates don't read them as directives.
+COMMENT = "#"
 POLICY = """[tool.basedpyright]
 pythonVersion = "3.15"
 typeCheckingMode = "recommended"
@@ -35,8 +37,8 @@ class TypingGateTests(unittest.TestCase):
     def test_policy_and_scoped_ignores_pass(self) -> None:
         self.write(
             "src/ok.py",
-            'x = int("1")  # pyright: ignore[reportAny]  # untyped boundary\n'
-            + "y = 2  # basedpyright: ignore[reportUnusedVariable, reportAny]\n",
+            f'x = int("1")  {COMMENT} pyright: ignore[reportAny]  # untyped boundary\n'
+            + f"y = 2  {COMMENT} basedpyright: ignore[reportUnusedVariable, reportAny]\n",
         )
         self.assertEqual(typing_gate.check(self.root), [])
 
@@ -66,20 +68,23 @@ class TypingGateTests(unittest.TestCase):
 
     def test_suppression_comments(self) -> None:
         for comment, fragment in (
-            ("# pyright: basic", "file-level pyright pragma"),
-            ("# basedpyright: reportAny=false", "file-level pyright pragma"),
-            ("# type: ignore", "type: ignore"),
-            ("# type: ignore[attr-defined]", "type: ignore"),
-            ("# noqa: E501  # type:ignore", "type: ignore"),
-            ("# pyright: ignore", "pyright: ignore needs a [ruleName]"),
-            ("# pyright: ignore[]", "pyright: ignore needs a [ruleName]"),
+            (f"{COMMENT} pyright: basic", "file-level pyright pragma"),
+            (f"{COMMENT} basedpyright: reportAny=false", "file-level pyright pragma"),
+            (f"{COMMENT} type: ignore", "type: ignore"),
+            (f"{COMMENT} type: ignore[attr-defined]", "type: ignore"),
+            (f"# noqa: E501  {COMMENT} type:ignore", "type: ignore"),
+            (f"{COMMENT} pyright: ignore", "pyright: ignore needs a [ruleName]"),
+            (f"{COMMENT} pyright: ignore[]", "pyright: ignore needs a [ruleName]"),
         ):
             with self.subTest(comment=comment):
                 self.write("src/bad.py", f"x = 1  {comment}\n")
                 self.assert_fails(f"bad.py:1: {fragment}")
 
     def test_only_real_comments_in_scanned_files_count(self) -> None:
-        self.write("tests/fixture.py", 'TEXT = "# type: ignore"\nDOC = """# pyright: basic"""\n')
+        self.write(
+            "tests/fixture.py",
+            f'TEXT = "{COMMENT} type: ignore"\nDOC = """{COMMENT} pyright: basic"""\n',
+        )
         for directory in (".venv", "dist", "build", "__pycache__", ".ruff_cache"):
-            self.write(f"{directory}/skipped.py", "x = 1  # type: ignore\n")
+            self.write(f"{directory}/skipped.py", f"x = 1  {COMMENT} type: ignore\n")
         self.assertEqual(typing_gate.check(self.root), [])

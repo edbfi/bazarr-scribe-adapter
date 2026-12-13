@@ -1,0 +1,174 @@
+"""Opt-in automation and account configuration, read once at service startup."""
+
+import logging
+import os
+import re
+import time
+import tomllib
+from dataclasses import dataclass
+from functools import cache
+from pathlib import Path
+from typing import TypeGuard, cast
+
+import httpx
+
+from bazarr_scribe_adapter.scribe.pool import Account
+from bazarr_scribe_adapter.storage.budget import Limits
+
+KEY_PATH = Path("/run/secrets/elevenlabs_key")
+STATE_DIR = Path(os.environ.get("SCRIBE_STATE_DIR", "/state"))
+REVIEW_DIR = STATE_DIR / "review"
+
+
+@dataclass(frozen=True)
+class Instance:
+    name: str
+    url: str
+    key_file: Path
+    targets: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Settings:
+    instances: tuple[Instance, ...] = ()
+    accounts: tuple[Account, ...] = ()
+    mode: str = "dry-run"
+    interval_seconds: int = 900
+    grace_seconds: int = 86400
+    limits: Limits | None = None
+
+
+def _table(value: object) -> TypeGuard[dict[str, object]]:
+    # TOML keys are always strings.
+    return isinstance(value, dict)
+
+
+def _tables(data: dict[str, object], key: str) -> list[dict[str, object]]:
+    if key not in data:
+        return []
+    rows = data.pop(key)
+    if not isinstance(rows, list) or not rows:
+        raise ValueError(f"{key} must be an array of tables")
+    result: list[dict[str, object]] = []
+    for row in cast("list[object]", rows):  # Narrow each untyped TOML array member below.
+        if not _table(row):
+            raise ValueError(f"invalid {key} entry")
+        result.append(row)
+    return result
+
+
+def _text(row: dict[str, object], key: str) -> str:
+    value = row.pop(key, None)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"expected a nonempty {key}")
+    return value
+
+
+def _integer(row: dict[str, object], key: str, default: int = -1, minimum: int = 1) -> int:
+    value = row.pop(key, default)
+    if type(value) is not int or not minimum <= value <= 2**31 - 1:
+        raise ValueError(f"invalid integer for {key}")
+    return value
+
+
+def _targets(value: object) -> tuple[str, ...]:
+    if not isinstance(value, list) or not value:
+        raise ValueError("targets must be a nonempty list of language codes")
+    result: list[str] = []
+    for code in cast("list[object]", value):  # TOML array validated one code at a time.
+        if not isinstance(code, str) or not re.fullmatch("[a-z]{2,3}", code):
+            raise ValueError("invalid target language")
+        result.append(code)
+    return tuple(result)
+
+
+def parse_settings(text: str) -> Settings:
+    data: dict[str, object] = tomllib.loads(text)
+    mode = data.pop("mode", "dry-run")
+    if not isinstance(mode, str) or mode not in ("dry-run", "translate", "automatic"):
+        raise ValueError("expected dry-run, translate or automatic mode")
+    interval = _integer(data, "interval_seconds", 900, 10)
+    grace = _integer(data, "grace_seconds", 86400, 0)
+    limits = None
+    if mode == "automatic" or "budget" in data:
+        row = data.pop("budget", None)
+        if not _table(row):
+            raise ValueError("automatic mode requires a budget")
+        limits = Limits(
+            _integer(row, "max_seconds"),
+            _integer(row, "daily_seconds"),
+            _integer(row, "monthly_seconds"),
+        )
+        if row:
+            raise ValueError("unknown budget setting")
+
+    instances: list[Instance] = []
+    for row in _tables(data, "bazarr"):
+        name = _text(row, "name")
+        url = httpx.URL(_text(row, "url"))
+        key = Path(_text(row, "key_file"))
+        targets = _targets(row.pop("targets")) if "targets" in row else ()
+        if (
+            row
+            or not re.fullmatch(r"[a-zA-Z0-9_-]{1,48}", name)
+            or url.scheme not in ("http", "https")
+            or not url.host
+            or url.userinfo
+            or url.query
+            or url.fragment
+            or not key.is_absolute()
+        ):
+            raise ValueError("invalid Bazarr instance settings")
+        base = str(url).rstrip("/")
+        if any(other.name == name or other.url == base for other in instances):
+            raise ValueError("duplicate Bazarr instance")
+        instances.append(Instance(name, base, key, targets))
+
+    accounts: list[Account] = []
+    for row in _tables(data, "account"):
+        account = Account(
+            _text(row, "name"),
+            Path(_text(row, "key_file")),
+            _integer(row, "credits_per_hour"),
+            _integer(row, "reserve_credits", 0, 0),
+        )
+        if (
+            row
+            or not account.key_file.is_absolute()
+            or any(a.name == account.name or a.key_file == account.key_file for a in accounts)
+        ):
+            raise ValueError("invalid or duplicate ElevenLabs account")
+        accounts.append(account)
+    if data or not (instances or accounts) or (not instances and mode != "dry-run"):
+        raise ValueError("unknown settings or missing Bazarr/ElevenLabs configuration")
+    return Settings(tuple(instances), tuple(accounts), mode, interval, grace, limits)
+
+
+@cache
+def load_settings() -> Settings:
+    path = os.environ.get("SCRIBE_CONFIG")
+    if path is None:
+        return Settings()
+    try:
+        return parse_settings(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError, httpx.InvalidURL) as exc:
+        # Never echo URLs or TOML input in startup errors.
+        raise ValueError(f"Invalid SCRIBE_CONFIG ({type(exc).__name__})") from None
+
+
+def configure_logging() -> None:
+    level = os.environ.get("SCRIBE_LOG_LEVEL", "INFO").upper()
+    if level not in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
+        raise ValueError("Invalid SCRIBE_LOG_LEVEL")
+    logger = logging.getLogger("bazarr_scribe_adapter")
+    logger.setLevel(level)
+    logger.propagate = False
+    if not logger.handlers:
+        handler = logging.StreamHandler()
+        formatter = logging.Formatter(
+            "%(asctime)sZ  %(levelname)-8s  %(module)-16s  %(message)s",
+            datefmt="%Y-%m-%dT%H:%M:%S",
+        )
+        formatter.converter = time.gmtime
+        handler.setFormatter(formatter)
+        logger.addHandler(handler)

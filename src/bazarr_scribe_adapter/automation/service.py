@@ -1,0 +1,148 @@
+"""Run one polling loop per shared state directory and isolate failures by instance."""
+
+import asyncio
+import fcntl
+import logging
+import os
+import sqlite3
+import time
+from contextlib import closing
+from typing import TYPE_CHECKING
+
+import httpx
+
+from bazarr_scribe_adapter.automation.client import Bazarr
+from bazarr_scribe_adapter.automation.models import Ref
+from bazarr_scribe_adapter.automation.queue import initialize
+from bazarr_scribe_adapter.automation.worker import UNSENT, Worker, failure_summary
+from bazarr_scribe_adapter.settings import STATE_DIR
+from bazarr_scribe_adapter.storage.jobs import connect
+
+if TYPE_CHECKING:
+    from bazarr_scribe_adapter.automation.models import Kind
+    from bazarr_scribe_adapter.settings import Instance, Settings
+
+logger = logging.getLogger(__name__)
+PAGE = 50
+# Limit new remote jobs per pass, even on a large initial backlog.
+BATCH = 8
+
+
+async def run(config: Settings) -> None:
+    while True:
+        try:
+            await _lead(config)
+        except Exception as exc:
+            # The optional worker shares the gateway lifespan. Keep it alive
+            # on setup failures while letting cancellation stop the task.
+            logger.error(
+                "Automation unavailable · retrying in %ds · %s",
+                config.interval_seconds,
+                failure_summary(exc),
+            )
+            await asyncio.sleep(config.interval_seconds)
+
+
+async def _lead(config: Settings) -> None:
+    state = STATE_DIR
+    await asyncio.to_thread(state.mkdir, parents=True, exist_ok=True)
+    with (state / "automation.lock").open("a+b") as lock:
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                await asyncio.sleep(config.interval_seconds)
+        logger.info(
+            "Automation started · %s · %d instance(s) · interval %ds",
+            config.mode,
+            len(config.instances),
+            config.interval_seconds,
+        )
+        if config.mode == "automatic" and "SCRIBE_LANGUAGES" not in os.environ:
+            logger.warning(
+                "Default transcription languages enabled · restrict paid work with SCRIBE_LANGUAGES"
+            )
+        with closing(connect()) as db:
+            initialize(db)
+            _ = db.execute("PRAGMA busy_timeout=100")
+            kinds: tuple[Kind, ...] = ("episode", "movie")
+            schedule: list[tuple[Instance, Kind]] = [
+                (instance, kind) for instance in config.instances for kind in kinds
+            ]
+            first = 0
+            while True:
+                # The next available grant goes to the queue after the last
+                # recipient, even if several intervening passes found it busy.
+                for index in range(first, first + len(schedule)):
+                    instance, kind = schedule[index % len(schedule)]
+                    if await _scan(config, instance, kind, db):
+                        first = (index + 1) % len(schedule)
+                await asyncio.sleep(config.interval_seconds)
+
+
+async def _scan(config: Settings, instance: Instance, kind: Kind, db: sqlite3.Connection) -> bool:
+    worker = None
+    try:
+        key = (await asyncio.to_thread(instance.key_file.read_text, encoding="utf-8")).strip()
+        if not key or not key.isascii() or not key.isprintable():
+            raise ValueError("invalid Bazarr key")
+        async with httpx.AsyncClient(
+            base_url=instance.url + "/api/",
+            headers={"X-API-KEY": key},
+            timeout=httpx.Timeout(90, connect=5),
+            trust_env=False,
+        ) as client:
+            worker = Worker(config, instance, Bazarr(client), db)
+            await scan(worker, kind)
+    except Exception as exc:
+        # Isolate a broken instance without losing this pass's grant rotation.
+        logger.warning("%s · %s scan deferred · %s", instance.name, kind, failure_summary(exc))
+    # A late reconciliation error cannot undo a grant already committed.
+    return worker is not None and worker.granted
+
+
+async def scan(worker: Worker, kind: Kind) -> None:
+    wanted: list[Ref] = []
+    while True:
+        refs, total = await worker.api.wanted(kind, len(wanted), PAGE)
+        wanted.extend(refs)
+        if not refs or len(wanted) >= total:
+            break
+
+    wanted = list(dict.fromkeys(wanted))
+    pending = worker.queue.schedule(kind, wanted) if worker.config.mode != "dry-run" else set[Ref]()
+    count = attempts = 0
+    for offset in range(0, len(wanted), PAGE):
+        if attempts >= BATCH:
+            break
+        refs = wanted[offset : offset + PAGE]
+        pending.difference_update(refs)
+        for item in await worker.api.items(refs):
+            try:
+                attempts += await worker.process(item, BATCH - attempts)
+            except UNSENT as exc:
+                logger.warning(
+                    "%s · cannot reach Bazarr · %s", worker.label(item.ref), failure_summary(exc)
+                )
+                return
+            except (ValueError, httpx.HTTPError, sqlite3.Error, OSError) as exc:
+                attempts += 1
+                logger.warning(
+                    "%s · action deferred · %s", worker.label(item.ref), failure_summary(exc)
+                )
+            count += 1
+    outstanding = list(pending)
+    for offset in range(0, len(outstanding), PAGE):
+        for item in await worker.api.items(outstanding[offset : offset + PAGE]):
+            _ = await worker.process(item, 0)
+    if worker.config.mode != "dry-run":
+        for mid, language in worker.queue.overdue(kind, time.time()):
+            logger.warning(
+                "%s · %s translation or extraction pending · check Bazarr jobs",
+                worker.label(Ref(kind, mid)),
+                language,
+            )
+    logger.debug(
+        "%s · %ss · inspected %d · attempted %d", worker.instance.name, kind, count, attempts
+    )

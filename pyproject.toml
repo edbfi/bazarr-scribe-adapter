@@ -34,7 +34,7 @@ src = ["src", "tests", "tools", "scripts"]
 [tool.ruff.lint]
 select = ["E", "W", "F", "I", "B", "UP", "SIM", "TC", "ASYNC", "RUF"]
 ignore = ["E501"]
-# Reviewed: CJK and full-width punctuation in scribe_provider's attachment tables,
+# Reviewed: CJK and full-width punctuation in the attachment tables in scribe/rendering.py,
 # and the Turkish dotless i in test transcripts. All are intended characters.
 allowed-confusables = [
     "‘", "’", "（", "）", "，", "．", "！", "？", "；", "：", "％",
