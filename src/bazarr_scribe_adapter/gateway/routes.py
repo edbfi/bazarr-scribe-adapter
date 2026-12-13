@@ -43,10 +43,12 @@ async def healthz() -> Response[str]:
     try:
         _ = configured_languages()
         _ = default_captions()
-        accounts = settings.load_settings().accounts
+        config = settings.load_settings()
     except ValueError:
         return Response("", status_code=503)
-    keys = [account.key_file for account in accounts] or [settings.KEY_PATH]
+    keys = [account.key_file for account in config.accounts] or [
+        config.key_file or settings.KEY_PATH
+    ]
     ready = (
         any(key.is_file() and os.access(key, os.R_OK) for key in keys)
         and settings.STATE_DIR.is_dir()

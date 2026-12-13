@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/bazarr-scribe-adapter-logo.svg" alt="bazarr-scribe-adapter logo" width="160" height="160">
+  <img src="assets/bazarr-scribe-adapter-logo.svg" alt="bazarr-scribe-adapter logo" width="160" height="160">
 </p>
 
 <h1 align="center">bazarr-scribe-adapter</h1>
@@ -19,11 +19,12 @@ Lingarr for the English, Urdu and Danish subtitles still missing from its langua
 An optional worker inside the adapter coordinates those steps through Bazarr's API. It
 can also translate existing subtitles without paying for transcription.
 
-Start with [automation and account pools](docs/automation.md) for a dry run. With no
-configuration file the adapter keeps its [manual permit workflow](docs/operations.md).
+Without a configuration file, the adapter uses manual permits.
 Both workflows cache completed transcripts and block uncertain submissions.
 
 ## Configuration
+
+For optional guided setup, run `python -m bazarr_scribe_adapter.setup` in a private terminal.
 
 | Setting | Default |
 | --- | --- |
@@ -39,7 +40,7 @@ The container image lives in [edbfi/bazarr-scribe-adapter-docker](https://github
 
 ## Development
 
-The package is organized around four responsibilities. Each has a matching test directory.
+The server has four main components.
 
 | Package | Responsibility |
 | --- | --- |

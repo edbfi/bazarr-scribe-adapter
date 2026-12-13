@@ -49,12 +49,12 @@ def transcribe(
     except OSError, ValueError:
         raise NotSubmitted("Unable to read PCM audio") from None
 
-    accounts = load_settings().accounts
+    config = load_settings()
     try:
         selected = (
-            pool.select_account(accounts, duration_seconds, REVIEW_DIR.parent)
-            if accounts
-            else pool.select_single(KEY_PATH, REVIEW_DIR.parent)
+            pool.select_account(config.accounts, duration_seconds, REVIEW_DIR.parent)
+            if config.accounts
+            else pool.select_single(config.key_file or KEY_PATH, REVIEW_DIR.parent)
         )
     except pool.PoolUnavailable as error:
         raise NotSubmitted(str(error)) from None

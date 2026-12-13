@@ -13,6 +13,8 @@ dependencies = [
   "litestar>=2.19,<3",
   "litestar-granian>=0.17,<1",
   "multipart>=2.0.2,<3",
+  "rich>=14,<16",
+  "tomli-w>=1.2,<2",
 ]
 
 [build-system]

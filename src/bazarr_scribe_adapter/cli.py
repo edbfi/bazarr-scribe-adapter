@@ -13,6 +13,7 @@ from bazarr_scribe_adapter.profiles import (
     default_captions,
     profile_for,
 )
+from bazarr_scribe_adapter.settings import load_settings
 from bazarr_scribe_adapter.storage.jobs import arm, connect
 from bazarr_scribe_adapter.storage.recovery import import_srt, release
 
@@ -50,7 +51,11 @@ def main() -> None:
                 forget(db, instance, kind, int(media_id), target)
             return
         language = args.language
-        if language is None and "SCRIBE_LANGUAGES" not in os.environ:
+        if (
+            language is None
+            and "SCRIBE_LANGUAGES" not in os.environ
+            and load_settings().languages is None
+        ):
             # Existing operator commands without a language authorized Turkish dialogue.
             language = DEFAULT_LEGACY_PROFILE.language
         if language is None:
