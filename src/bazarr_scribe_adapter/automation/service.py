@@ -32,7 +32,9 @@ async def run(config: Settings) -> None:
     while True:
         try:
             await _lead(config)
-        except (sqlite3.Error, OSError) as exc:
+        except Exception as exc:
+            # The optional worker shares the gateway lifespan. Keep it alive
+            # on setup failures while letting cancellation stop the task.
             logger.error(
                 "Automation unavailable · retrying in %ds · %s",
                 config.interval_seconds,
@@ -93,7 +95,8 @@ async def _scan(config: Settings, instance: Instance, kind: Kind, db: sqlite3.Co
         ) as client:
             worker = Worker(config, instance, Bazarr(client), db)
             await scan(worker, kind)
-    except (ValueError, httpx.HTTPError, sqlite3.Error, OSError) as exc:
+    except Exception as exc:
+        # Isolate a broken instance without losing this pass's grant rotation.
         logger.warning("%s · %s scan deferred · %s", instance.name, kind, failure_summary(exc))
     # A late reconciliation error cannot undo a grant already committed.
     return worker is not None and worker.granted

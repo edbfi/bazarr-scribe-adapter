@@ -4,6 +4,12 @@ The adapter can coordinate one or more Bazarr instances from the existing Litest
 process. Bazarr owns media paths, provider selection, audio extraction, subtitle
 processing and translation. Only Bazarr needs access to the media and to Lingarr.
 
+Tested with Bazarr [master at bfe4593b](https://github.com/morpheus65535/bazarr/tree/bfe4593b04caa16eb4a09c2a233777b0bd7723b6)
+and [development at 63233e50](https://github.com/morpheus65535/bazarr/tree/63233e50926eee5386efdf1e179bc594b4214727).
+The worker expects HTTP 204 when Bazarr queues a job and supports translation
+from an external `path` or embedded `subtitles_id`. On other versions, check
+the Bazarr job queue before clearing an unconfirmed request.
+
 ## Try a Turkish series
 
 1. Configure Bazarr's normal subtitle providers and scheduled searches. Include
