@@ -1,12 +1,14 @@
 # Operations
 
+See [automation and account pools](automation.md) to let Bazarr handle a Wanted backlog.
+
 ## API
 
 - `POST /asr` takes `task=transcribe`, `encode=false`, `output=srt|vtt`, an absolute
   `video_file`, an enabled `language`, an optional `captions=true|false` and one `audio_file`
   of up to three hours. `POST /detect-language` returns 422.
 - `GET /status` returns the adapter's fixed identity string, which Bazarr reads as its
-  version. `GET /healthz` returns 200 only when the configuration parses, the key is
+  version. `GET /healthz` returns 200 only when the configuration parses, at least one Scribe key file is
   readable and the state directory is writable.
 - Identical audio under the same language and caption style is served from the cache, for
   either Bazarr instance, without another paid request.
@@ -22,7 +24,8 @@ python -m litestar --app bazarr_scribe_adapter.app:app run \
   --host 127.0.0.1 --port 8000 --no-access-log --workers-kill-timeout 1800
 ```
 
-Before a planned restart, pause submissions from all Bazarr instances. As the
+Before a planned restart, pause submissions from all Bazarr instances, including
+API jobs from the automation worker. As the
 service user, wait for the current upload or transcription to release its job
 lock, then stop the service:
 
@@ -42,8 +45,8 @@ command above with the first migrated release. Keep its bind address
 ## Operator CLI
 
 Point each Bazarr WhisperAI provider at the adapter, enable **Pass video name** (without it
-every request is rejected) and keep automatic fallback off. Every paid request, meaning a
-cache miss, needs an operator permit for the exact video path Bazarr sends, the language and
+every request is rejected) and keep automatic fallback off. By default, every
+cache miss needs an operator permit for the exact video path Bazarr sends, the language and
 the caption style. Run the CLI as the service user:
 
 ```sh
@@ -56,7 +59,8 @@ python -m bazarr_scribe_adapter.app --language tr --arm "$video" "$max_seconds"
   or interrupted job whose saved response under `review/` is complete (mode 0600).
 - `--release VIDEO --confirm-no-charge` clears a failed or interrupted job with no complete
   response, after ElevenLabs confirms the request was never charged and is no longer
-  processing. A retry needs a fresh permit.
+  processing. A retry needs a fresh permit. In automatic mode the worker can issue it
+  on a subsequent scan.
 
 Pass `--language` when several languages are configured, and `--captions` or
 `--no-captions` to pick a style. Import and release refuse to run while a job is active.
@@ -75,8 +79,9 @@ original audio duration. Release refuses complete evidence, archives an incomple
 **Fail closed.** Malformed or duplicated requests, and unarmed cache misses, get an empty
 4xx and never reach ElevenLabs. A malformed `SCRIBE_LANGUAGES` or `SCRIBE_CAPTIONS` turns `/healthz`
 503 and `/asr` 400, except that `/asr` requests with an explicit `captions` value ignore a
-malformed `SCRIBE_CAPTIONS`. A local preflight failure, such as a missing key or no disk space, clears the
-job and needs a fresh permit. A job whose billing is uncertain stays blocked (409) until it
+malformed `SCRIBE_CAPTIONS`. A local preflight failure or an explicit
+[rate-limit rejection](automation.md#pool-distinct-elevenlabs-accounts) clears
+the job and needs fresh authorization. A job whose billing is uncertain stays blocked (409) until it
 is imported or released; the adapter never resubmits paid audio. Preserve the state
 directory and its saved responses.
 

@@ -1,4 +1,7 @@
+"""Bound multipart uploads, hashing only PCM bytes as they enter the spool."""
+
 import asyncio
+import hashlib
 from contextlib import aclosing, asynccontextmanager, suppress
 from tempfile import SpooledTemporaryFile
 from typing import TYPE_CHECKING, cast
@@ -53,12 +56,13 @@ async def _read_multipart_audio(
     audio: SpooledTemporaryFile[bytes],
     max_pcm_bytes: int,
     multipart_overhead: int,
-) -> int:
+) -> tuple[int, bytes]:
     media_type, params = request.content_type
     boundary = params.get("boundary", "")
     if media_type != "multipart/form-data" or not 0 < len(boundary) <= multipart_overhead:
         raise InvalidUpload("invalid multipart boundary")
 
+    digest = hashlib.sha256()
     received = size = 0
     has_file = False
 
@@ -85,6 +89,7 @@ async def _read_multipart_audio(
                             size += len(event)
                             if size > max_pcm_bytes:
                                 raise UploadTooLarge("audio exceeds size limit")
+                            digest.update(event)
                             if size > SPOOL_MAX_BYTES:
                                 await _write_to_disk(audio, event)
                             else:
@@ -97,7 +102,7 @@ async def _read_multipart_audio(
         raise InvalidUpload("invalid or incomplete multipart upload") from error
     if not has_file:
         raise InvalidUpload("missing audio_file")
-    return size
+    return size, digest.digest()
 
 
 @asynccontextmanager
@@ -107,11 +112,13 @@ async def read_audio_upload(
     max_pcm_bytes: int,
     multipart_overhead: int,
     timeout_seconds: float,
-) -> AsyncGenerator[tuple[BinaryIO, int]]:
+) -> AsyncGenerator[tuple[BinaryIO, int, bytes]]:
     with SpooledTemporaryFile(max_size=SPOOL_MAX_BYTES, mode="w+b") as audio:
         async with asyncio.timeout(timeout_seconds):
-            size = await _read_multipart_audio(request, audio, max_pcm_bytes, multipart_overhead)
+            size, digest = await _read_multipart_audio(
+                request, audio, max_pcm_bytes, multipart_overhead
+            )
         _ = audio.seek(0)
         # BinaryIO is nominal in typeshed. A binary spool provides that file API
         # in both its memory-backed and disk-backed states.
-        yield cast("BinaryIO", cast("object", audio)), size
+        yield cast("BinaryIO", cast("object", audio)), size, digest

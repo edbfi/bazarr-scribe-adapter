@@ -14,9 +14,14 @@
   <a href="https://github.com/edbfi/bazarr-scribe-adapter/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://img.shields.io/github/actions/workflow/status/edbfi/bazarr-scribe-adapter/ci.yml?branch=main&amp;event=push&amp;label=CI&amp;style=flat" alt="CI"></a>
 </p>
 
-A WhisperAI-compatible API that lets Bazarr transcribe audio with ElevenLabs Scribe v3. Every paid
-transcription needs an operator permit, results are cached, and anything uncertain fails closed.
-See [docs/operations.md](docs/operations.md) for the API, the operator CLI and recovery.
+Bazarr can use Scribe v3 to transcribe a Turkish episode, post-process the SRT and ask
+Lingarr for the English, Urdu and Danish subtitles still missing from its language profile.
+An optional worker inside the adapter coordinates those steps through Bazarr's API. It
+can also translate existing subtitles without paying for transcription.
+
+Start with [automation and account pools](docs/automation.md) for a dry run. With no
+configuration file the adapter keeps its [manual permit workflow](docs/operations.md).
+Both workflows cache completed transcripts and block uncertain submissions.
 
 ## Configuration
 
@@ -25,12 +30,26 @@ See [docs/operations.md](docs/operations.md) for the API, the operator CLI and r
 | `SCRIBE_LANGUAGES` | `en:eng,da:dan,ur:urd,tr:tur` |
 | `SCRIBE_CAPTIONS` | `false` |
 | `SCRIBE_STATE_DIR` | `/state` |
-| ElevenLabs key | `/run/secrets/elevenlabs_key` |
+| `SCRIBE_CONFIG` | unset (optional TOML file) |
+| `SCRIBE_LOG_LEVEL` | `INFO` |
+| Single ElevenLabs key | `/run/secrets/elevenlabs_key` |
 
 In Bazarr, point WhisperAI at the adapter, enable **Pass video name** and keep fallback off.
 The container image lives in [edbfi/bazarr-scribe-adapter-docker](https://github.com/edbfi/bazarr-scribe-adapter-docker).
 
 ## Development
+
+The package is organized around four responsibilities. Each has a matching test directory.
+
+| Package | Responsibility |
+| --- | --- |
+| [automation](src/bazarr_scribe_adapter/automation) | Bazarr API contracts, Wanted scans, scheduling and translation tracking |
+| [gateway](src/bazarr_scribe_adapter/gateway) | WhisperAI routes, streaming multipart uploads and transcription requests |
+| [scribe](src/bazarr_scribe_adapter/scribe) | Account selection, ElevenLabs requests, transcript parsing, subtitle rendering and validation |
+| [storage](src/bazarr_scribe_adapter/storage) | SQLite jobs, permits, duration budgets and recovery |
+
+The application entry point wires these together. Configuration, language profiles
+and the operator CLI live at the package root.
 
 ```sh
 uv sync
