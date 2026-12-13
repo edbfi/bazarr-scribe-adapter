@@ -1,4 +1,4 @@
-"""Bazarr's GET settings shape and form contract on bfe4593b and 63233e50."""
+"""Settings responses and form submissions for Bazarr v1.6.3."""
 
 from collections import deque
 from urllib.parse import parse_qs

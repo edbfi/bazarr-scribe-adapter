@@ -22,6 +22,9 @@ can also translate existing subtitles without paying for transcription.
 Without a configuration file, the adapter uses manual permits.
 Both workflows cache completed transcripts and block uncertain submissions.
 
+We support only the [latest stable Bazarr](https://github.com/morpheus65535/bazarr/releases/latest)
+and, if you use Lingarr, the [latest stable Lingarr](https://github.com/lingarr-translate/lingarr/releases/latest).
+
 ## Configuration
 
 For optional guided setup, run `python -m bazarr_scribe_adapter.setup` in a private terminal.
