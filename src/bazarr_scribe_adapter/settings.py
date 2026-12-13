@@ -36,6 +36,9 @@ class Settings:
     interval_seconds: int = 900
     grace_seconds: int = 86400
     limits: Limits | None = None
+    key_file: Path | None = None
+    languages: str | None = None
+    captions: bool | None = None
 
 
 def _table(value: object) -> TypeGuard[dict[str, object]]:
@@ -82,8 +85,39 @@ def _targets(value: object) -> tuple[str, ...]:
     return tuple(result)
 
 
+DEFAULT_LANGUAGES = "en:eng,da:dan,ur:urd,tr:tur"
+
+
+def parse_languages(value: str) -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    for pair in value.split(","):
+        language, separator, code = pair.strip().lower().partition(":")
+        if not separator:
+            raise ValueError("SCRIBE_LANGUAGES requires distinct language:provider-code pairs")
+        language, code = language.strip(), code.strip()
+        validate_pair(language, code)
+        if language in mapping:
+            raise ValueError("duplicate language in SCRIBE_LANGUAGES")
+        mapping[language] = code
+    return mapping
+
+
+def validate_pair(language: str, code: str) -> None:
+    if not re.fullmatch(r"[a-z]{2,3}", language) or not re.fullmatch(r"[a-z]{3}", code):
+        raise ValueError(
+            "use a Whisper language code paired with a three-letter Scribe language code"
+        )
+
+
 def parse_settings(text: str) -> Settings:
     data: dict[str, object] = tomllib.loads(text)
+    key_file = Path(_text(data, "key_file")) if "key_file" in data else None
+    languages = _text(data, "languages") if "languages" in data else None
+    if languages is not None:
+        _ = parse_languages(languages)
+    captions = data.pop("captions", None)
+    if captions is not None and not isinstance(captions, bool):
+        raise ValueError("captions must be a boolean")
     mode = data.pop("mode", "dry-run")
     if not isinstance(mode, str) or mode not in ("dry-run", "translate", "automatic"):
         raise ValueError("expected dry-run, translate or automatic mode")
@@ -139,9 +173,21 @@ def parse_settings(text: str) -> Settings:
         ):
             raise ValueError("invalid or duplicate ElevenLabs account")
         accounts.append(account)
-    if data or not (instances or accounts) or (not instances and mode != "dry-run"):
+    if key_file is not None and (not key_file.is_absolute() or accounts):
+        raise ValueError("use an absolute key_file or an account pool")
+    if data or not (instances or accounts or key_file) or (not instances and mode != "dry-run"):
         raise ValueError("unknown settings or missing Bazarr/ElevenLabs configuration")
-    return Settings(tuple(instances), tuple(accounts), mode, interval, grace, limits)
+    return Settings(
+        tuple(instances),
+        tuple(accounts),
+        mode,
+        interval,
+        grace,
+        limits,
+        key_file,
+        languages,
+        captions,
+    )
 
 
 @cache

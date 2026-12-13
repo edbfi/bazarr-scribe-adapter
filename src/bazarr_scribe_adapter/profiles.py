@@ -7,6 +7,13 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from bazarr_scribe_adapter.settings import (
+    DEFAULT_LANGUAGES,
+    load_settings,
+    parse_languages,
+    validate_pair,
+)
+
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -18,12 +25,7 @@ class Profile:
     captions: bool = False
 
     def __post_init__(self) -> None:
-        if not re.fullmatch(r"[a-z]{2,3}", self.language) or not re.fullmatch(
-            r"[a-z]{3}", self.provider_code
-        ):
-            raise ValueError(
-                "use a Whisper language code paired with a three-letter Scribe language code"
-            )
+        validate_pair(self.language, self.provider_code)
 
     def accepts_language(self, value: str) -> bool:
         return value.lower() in (self.language, self.provider_code)
@@ -48,16 +50,9 @@ DEFAULT_LEGACY_PROFILE = Profile("tr", "tur")
 
 
 def _language_map() -> dict[str, str]:
-    mapping: dict[str, str] = {}
-    for pair in os.environ.get("SCRIBE_LANGUAGES", "en:eng,da:dan,ur:urd,tr:tur").split(","):
-        language, separator, code = pair.strip().lower().partition(":")
-        if not separator:
-            raise ValueError("SCRIBE_LANGUAGES requires distinct language:provider-code pairs")
-        profile = Profile(language.strip(), code.strip())
-        if profile.language in mapping:
-            raise ValueError("duplicate language in SCRIBE_LANGUAGES")
-        mapping[profile.language] = profile.provider_code
-    return mapping
+    if "SCRIBE_LANGUAGES" in os.environ:
+        return parse_languages(os.environ["SCRIBE_LANGUAGES"])
+    return parse_languages(load_settings().languages or DEFAULT_LANGUAGES)
 
 
 def configured_languages() -> tuple[str, ...]:
@@ -83,7 +78,9 @@ def parse_captions(value: str) -> bool:
 
 
 def default_captions() -> bool:
-    return parse_captions(os.environ.get("SCRIBE_CAPTIONS", "false"))
+    if "SCRIBE_CAPTIONS" in os.environ:
+        return parse_captions(os.environ["SCRIBE_CAPTIONS"])
+    return load_settings().captions or False
 
 
 def format_subtitle(srt: str, output: str) -> str:

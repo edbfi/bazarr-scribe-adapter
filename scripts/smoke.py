@@ -70,6 +70,15 @@ def main() -> int:
         port = free_port()
         env = {key: value for key, value in os.environ.items() if not key.startswith("SCRIBE_")}
         env["SCRIBE_STATE_DIR"] = str(state)
+        # Import the optional wizard and its dependencies from the installed wheel.
+        _ = subprocess.run(
+            [python, "-I", "-m", "bazarr_scribe_adapter.setup", "--help"],
+            cwd=work,
+            env=env,
+            check=True,
+            stdout=subprocess.DEVNULL,
+            timeout=10,
+        )
         command = [
             str(python),
             "-I",

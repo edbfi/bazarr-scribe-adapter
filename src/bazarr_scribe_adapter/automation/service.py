@@ -59,7 +59,11 @@ async def _lead(config: Settings) -> None:
             len(config.instances),
             config.interval_seconds,
         )
-        if config.mode == "automatic" and "SCRIBE_LANGUAGES" not in os.environ:
+        if (
+            config.mode == "automatic"
+            and "SCRIBE_LANGUAGES" not in os.environ
+            and config.languages is None
+        ):
             logger.warning(
                 "Default transcription languages enabled · restrict paid work with SCRIBE_LANGUAGES"
             )
