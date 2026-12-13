@@ -1,6 +1,5 @@
 """Inspect Lingarr's translation services without submitting subtitle content."""
 
-import json
 import re
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, TypeGuard, cast
@@ -11,13 +10,11 @@ from bazarr_scribe_adapter.setup.model import Change, SetupError
 if TYPE_CHECKING:
     import httpx
 
-    from bazarr_scribe_adapter.automation.models import Row
-
 
 @dataclass(frozen=True, repr=False)
 class _Service:
     provider: str
-    service_id: int | None
+    service_id: int
     configured: bool
 
 
@@ -104,27 +101,11 @@ def _read(response: httpx.Response) -> object:
         raise SetupError("Expected Lingarr JSON. Check the URL, base path and proxy.") from None
 
 
-def _providers(client: httpx.Client, settings: Row) -> list[tuple[object, int | None]]:
-    # Lingarr 1.4 stores a string or JSON array. Migration 26 in 1.5 removes the
-    # key and introduces per-service IDs, including multiple copies of a provider.
-    if "service_type" in settings:
-        raw = settings["service_type"]
-        if not isinstance(raw, str):
-            raise SetupError("Invalid Lingarr service_type. Check Settings > Services.")
-        if not raw.lstrip().startswith("["):
-            return [(raw, None)]
-        try:
-            providers = cast("object", json.loads(raw))
-        except ValueError, RecursionError:
-            providers = None
-        if not _array(providers):
-            raise SetupError("Invalid Lingarr service_type. Check Settings > Services.")
-        return [(provider, None) for provider in providers]
-
+def _providers(client: httpx.Client) -> list[tuple[object, int]]:
     services = _read(client.get("TranslationService", follow_redirects=False))
     if not _array(services):
         raise SetupError("Expected a Lingarr service list. Check the version and URL.")
-    result: list[tuple[object, int | None]] = []
+    result: list[tuple[object, int]] = []
     ids: set[int] = set()
     for service in services:
         if not is_row(service):
@@ -137,13 +118,16 @@ def _providers(client: httpx.Client, settings: Row) -> list[tuple[object, int | 
     return result
 
 
-def _status(client: httpx.Client, provider: object, service_id: int | None) -> _Service:
+def _status(client: httpx.Client, provider: object, service_id: int) -> _Service:
     if not isinstance(provider, str) or not re.fullmatch(
         r"[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*", provider
     ):
         raise SetupError("Invalid Lingarr provider ID. Check Settings > Services.")
-    params = {"serviceId": service_id} if service_id is not None else {}
-    status = _read(client.get(f"Plugin/{provider}/status", params=params, follow_redirects=False))
+    status = _read(
+        client.get(
+            f"Plugin/{provider}/status", params={"serviceId": service_id}, follow_redirects=False
+        )
+    )
     if is_row(status):
         name = status.get("provider")
         configured = status.get("configured")
@@ -164,7 +148,7 @@ def plan(client: httpx.Client) -> Plan:
     settings = _read(
         client.post(
             "Setting/multiple/get",
-            json=["auth_enabled", "automation_enabled", "service_type"],
+            json=["auth_enabled", "automation_enabled"],
             follow_redirects=False,
         )
     )
@@ -174,7 +158,7 @@ def plan(client: httpx.Client) -> Plan:
         raise SetupError(
             "Invalid Lingarr authentication or scheduling settings. Check the version."
         )
-    services = tuple(_status(client, *item) for item in _providers(client, settings))
+    services = tuple(_status(client, *item) for item in _providers(client))
     if not any(service.configured for service in services):
         raise SetupError(
             "No Lingarr service has all required settings. Configure one in Settings > Services."

@@ -216,6 +216,7 @@ class Session:
     ) -> tuple[Settings, list[Remote]]:
         ui = self.ui
         ui.heading(3, "Connect each Bazarr and choose its translator")
+        ui.say("Use the latest stable release of Bazarr and, if you use it, Lingarr.")
         ui.say(
             "Use trusted base URLs with any reverse proxy prefix, without /api. No redirects are followed."
         )

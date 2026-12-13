@@ -1,4 +1,4 @@
-"""Contracts from Lingarr 1.4.1 and 1.5.0's Setting, TranslationService and Plugin controllers."""
+"""Settings, translation services and plugin status for Lingarr 1.5.0."""
 
 import json
 from dataclasses import dataclass, field
@@ -39,21 +39,14 @@ class _Server:
         assert request.headers["X-Api-Key"] == "private-key"
         method, path = request.method, request.url.path
         if (method, path) == ("POST", "/prefix/api/Setting/multiple/get"):
-            assert json.loads(request.content) == [
-                "auth_enabled",
-                "automation_enabled",
-                "service_type",
-            ]
+            assert json.loads(request.content) == ["auth_enabled", "automation_enabled"]
             return httpx.Response(200, json=self.settings)
         if (method, path) == ("GET", "/prefix/api/TranslationService"):
-            assert "service_type" not in self.settings
             return httpx.Response(200, json=self.services)
         if (method, path) == ("GET", "/prefix/api/Plugin/private-provider/status"):
-            if "service_type" in self.settings:
-                assert not request.url.params
-            else:
-                assert request.url.params["serviceId"] in {"3", "7"}
-            if request.url.params.get("serviceId") == "7":
+            service_id = request.url.params["serviceId"]
+            assert service_id in {"3", "7"}
+            if service_id == "7":
                 return httpx.Response(
                     200, json={**_STATUS, "missingFields": ["private"], "configured": False}
                 )
@@ -82,11 +75,8 @@ def test_checks_each_service_by_id_without_reading_secrets_or_scheduling_work() 
         assert server.updates == 0
 
 
-@pytest.mark.parametrize("legacy", [None, "private-provider", '["private-provider"]'])
-def test_disable_after_review_and_no_second_write(legacy: str | None) -> None:
+def test_disable_after_review_and_no_second_write() -> None:
     server = _Server()
-    if legacy:
-        server.settings["service_type"] = legacy
     with server.client() as client:
         plan = lingarr.plan(client).without_automation()
         (change,) = plan.changes
@@ -126,13 +116,6 @@ def test_rechecks_target_and_settings_before_writing_and_verifies_afterward() ->
     [
         _Server(settings={"automation_enabled": True, "auth_enabled": "true"}),
         _Server(settings={"automation_enabled": "false"}),
-        _Server(
-            settings={
-                "automation_enabled": "false",
-                "auth_enabled": "true",
-                "service_type": "[private",
-            }
-        ),
         _Server(services=[]),
         _Server(services=[{**_SERVICE, "provider": "../private"}]),
         _Server(services=[{**_SERVICE, "id": True}]),
