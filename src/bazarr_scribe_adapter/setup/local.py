@@ -181,7 +181,13 @@ def _publish(path: Path, text: str) -> None:
         _ = staged.write(text)
         staged.flush()
         os.fsync(staged.fileno())
-        os.link(staged.name, path)
+        try:
+            os.link(staged.name, path)
+        except OSError:
+            raise SetupError(
+                "Could not publish the file. Check that the destination is unused and "
+                + "the directory allows hard links."
+            ) from None
     if path.read_text(encoding="utf-8") != text:
         raise SetupError("File verification failed. Check the new files before continuing.")
 
