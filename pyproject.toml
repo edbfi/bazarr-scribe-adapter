@@ -11,7 +11,7 @@ dependencies = [
   "anyio>=4,<5",
   "httpx>=0.28,<1",
   "litestar>=2.19,<3",
-  "litestar-granian>=0.17,<1",
+  "litestar-granian>=0.17.1,<1",
   "multipart>=2.0.2,<3",
   "rich>=14,<16",
   "tomli-w>=1.2,<2",
@@ -24,9 +24,9 @@ build-backend = "uv_build"
 [dependency-groups]
 dev = [
     "basedpyright>=1.39",
-    "prek>=0.5.3",
+    "prek>=0.6.1",
     "pytest>=8.3",
-    "ruff>=0.16",
+    "ruff>=0.17.7",
 ]
 
 [tool.ruff]
