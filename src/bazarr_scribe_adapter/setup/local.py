@@ -190,7 +190,9 @@ def _changes(old: Settings, new: Settings) -> list[Change]:
             f"{label} Lingarr URL",
             (previous.lingarr_url or "") if previous else "",
             item.lingarr_url or "",
-            "Read Lingarr here instead of at the address Bazarr uses.",
+            "Read Lingarr here instead of at the address Bazarr uses."
+            if item.lingarr_url
+            else "Read Lingarr at the address Bazarr uses.",
             True,
         )
     return changes
