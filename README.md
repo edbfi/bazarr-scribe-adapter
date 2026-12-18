@@ -118,13 +118,13 @@ attempts fail, the adapter takes the first response whose stacked runs it can re
 Each run is spread evenly across the silence between the words around it, at 0.125 to
 0.5 seconds per word. A run qualifies only if it is stacked within half a second, every
 word reports a confident score and the silence fits it at that pace. The slice must hold
-fewer than 24 zero-length words, contain a confident word at least 0.125 seconds long
-and not already put 24 words in half a second. The respaced slice must still pass every other
-check, so loops that break the character-rate, cluster or long-word limits still fail. A
-short confident loop of under 24 stacked words beside real speech can still be kept,
-because timing alone cannot tell it from a chant. An offline re-render does the same,
-but only for slices with all three responses saved and only where no valid slice covers
-the fault.
+fewer than 24 zero-length words, contain a confident word at least 0.1 seconds long and
+not already put 24 words in half a second. The respaced slice must still pass every
+other check, so loops that break the character-rate, cluster or long-word limits still
+fail. A short confident loop of under 24 stacked words beside real speech can still be
+kept, because timing alone cannot tell it from a chant. An offline re-render does the
+same, but only for slices with all three responses saved and only where no valid slice
+covers the fault.
 
 Each repair window is limited to the smaller of 10 minutes and a third of the episode.
 Together the windows may cover 10% of the episode, or one full window if that is more.

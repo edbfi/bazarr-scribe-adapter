@@ -414,9 +414,9 @@ def _cover(
     Windows are taken in time order. After each one, every sample where a covering run can
     end is kept, because a run that ends later may already span the next window. A run may
     continue from there or a new one may start at or after it. Any covering choice is
-    valid; earlier listed pieces are tried first. ``fallbacks`` join only for a window
-    that ``pieces`` alone cannot span. Returns the chosen pieces and the windows no run
-    can span.
+    valid; earlier listed pieces are tried first. Runs of ``pieces`` alone win at every
+    sample they reach; runs through ``fallbacks`` only add samples they cannot. Returns
+    the chosen pieces and the windows no run can span.
     """
     tiers: list[tuple[list[Piece], defaultdict[int, list[Piece]]]] = []
     for tier in (list(pieces), [*pieces, *fallbacks]) if fallbacks else (list(pieces),):
@@ -429,12 +429,13 @@ def _cover(
     missing: list[Window] = []
     for window in sorted(windows, key=lambda item: item.left):
         need_first, need_end = _bounds(window, duration)
+        covered: dict[int, list[Piece]] = {}
         for tier, starts in tiers:
-            reached = _reach(ends, tier, starts, need_first, need_end)
-            covered = {sample: chosen for sample, chosen in reached.items() if sample >= need_end}
-            if covered:
-                ends = covered
-                break
+            for sample, chosen in _reach(ends, tier, starts, need_first, need_end).items():
+                if sample >= need_end:
+                    _ = covered.setdefault(sample, chosen)
+        if covered:
+            ends = covered
         else:
             missing.append(window)
     return next(iter(ends.values())), missing
@@ -487,9 +488,6 @@ def rebuild(
                 fallbacks.append(piece)
     # Retimed slices are a last resort, only where valid slices cannot cover a window.
     chosen, missing = _cover(pieces, windows, duration, fallbacks)
-    if missing and fallbacks:
-        # A retimed slice dropped for one window may be the only one that spans the next.
-        chosen, missing = _cover([*pieces, *fallbacks], windows, duration)
     if missing:
         raise TimingFault("Saved repairs do not cover every timing fault")
     for piece in pieces:

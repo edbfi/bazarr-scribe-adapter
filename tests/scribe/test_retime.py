@@ -393,32 +393,29 @@ class RebuildRetimeTests(unittest.TestCase):
         self.assertNotIn("dur,", json.dumps(result))
 
     def test_retimed_slices_only_fill_windows_valid_slices_cannot(self) -> None:
-        loop = [word("hayır", 0, 0) for _ in range(9)]
-        original = {
-            "language_code": "tur",
-            "words": [
-                word("a", 98, 99),
-                *({**token, "start": 100, "end": 100} for token in loop),
-                word("b", 101.5, 102),
-                word("c", 128, 129),
-                *({**token, "start": 130, "end": 130} for token in loop),
-                word("d", 131.5, 132),
-            ],
-        }
+        words: list[dict[str, str | float]] = []
+        for at, before, after in ((100, "a", "b"), (130, "c", "d"), (160, "e", "f")):
+            words.append(word(before, at - 2, at - 1))
+            words.extend(word("hayır", at, at) for _ in range(9))
+            words.append(word(after, at + 1.5, at + 2))
+        original = {"language_code": "tur", "words": words}
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         small = [spoken("Haydi", 0.1, 0.4, -0.1), *stack("dur", 1.5, 8), spoken("git", 2.0, 2.3)]
         stacked = write(directory, "stacked.json", response(tokens(small)))
         head = write(directory, "head.json", response([word("bir", 0.5, 0.9)]))
         rest = write(directory, "rest.json", response([word("iki", 0.2, 0.6)]))
         middle = round(100.2 * RATE)
+        # The first window has a valid two-slice chain. The second has a valid slice that
+        # stops short of the third, which only a retimed slice spanning both reaches.
         saved = [(99 * RATE, middle, head), (middle, round(101.4 * RATE), rest)]
-        # Newer full ladders: one spanning the first window, one for the second, one unused.
-        for first in (99, 129, 150):
-            saved += [(first * RATE, round((first + 2.4) * RATE), stacked)] * len(LADDER)
+        saved.append((129 * RATE, 140 * RATE, head))
+        # Newer full ladders: one per window, one spanning the last two, and one unused.
+        for first, end in ((99, 101.4), (129, 161.4), (180, 182.4)):
+            saved += [(first * RATE, round(end * RATE), stacked)] * len(LADDER)
         result = rebuild(original, saved, 200.0, PROFILE)
         self.assertEqual(
             word_texts(result, 200.0),
-            ["a", "bir", "iki", "b", "c", "Haydi", *["dur"] * 8, "git", "d"],
+            ["a", "bir", "iki", "b", "c", "Haydi", *["dur"] * 8, "git", "f"],
         )
 
     def test_a_retimed_slice_spanning_two_windows_still_covers_both(self) -> None:
