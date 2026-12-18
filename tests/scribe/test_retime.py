@@ -354,6 +354,13 @@ class RetimeRuleTests(unittest.TestCase):
         moved = {index: (6.0 + 0.2 * index, 6.2 + 0.2 * index) for index in range(4, 12)}
         late = [*heard[:2], *stack("Ah!", 1.0, 2), *stack("Of!", 7.0, 8), *heard[2:]]
         self.assertFalse(agree(early, late, moved))
+        # Neither does a repeat in a neighbouring stack of the same run.
+        two = [*heard[:2], *stack("Ah!", 2.0, 8), *stack("Ah!", 9.0, 8), *heard[2:]]
+        spread = {2 + i: (1.0 + 0.25 * i, 1.25 + 0.25 * i) for i in range(8)}
+        spread |= {10 + i: (8.0 + 0.25 * i, 8.25 + 0.25 * i) for i in range(8)}
+        other = [*heard[:2], *stack("Ah!", 2.0, 8), *stack("Of!", 9.0, 8), *heard[2:]]
+        self.assertTrue(agree(two, two, spread))
+        self.assertFalse(agree(two, other, spread))
         # Agreeing on the repeated word alone proves nothing.
         loop = [spoken("dur,", 0.0, 0.4), *stack("dur,", 2.0, 8), spoken("dur,", 4.0, 4.3)]
         self.assertFalse(agree(loop, loop, {index: (2.0, 2.1) for index in range(1, 9)}))
@@ -454,6 +461,15 @@ class RetimedSliceTests(unittest.TestCase):
         lone = parsed(fixed)[12]
         self.assertEqual((lone.start, lone.end), (5.0, 5.0))
         validate_srt(render_srt(fixed, LENGTH, PROFILE), LENGTH)
+        # The parser clamps the lone word from 4.9 s up to the mark before it. Moving the
+        # mark with the stack must not let it fall back.
+        mark = {"type": "word", "text": "…", "start": 5.0, "end": 5.0}
+        lone = spoken("dur", 4.9, 4.9, -0.1)
+        transcript = response(tokens(words[:12]), [mark], tokens([lone]), tokens(words[13:]))
+        fixed = retimed(transcript, 0, round(LENGTH * RATE), PROFILE)
+        assert fixed is not None
+        kept = [w for w in parsed(fixed) if w.text == "dur" and w.start == w.end]
+        self.assertEqual([(w.start, w.end) for w in kept], [(5.0, 5.0)])
 
     def test_the_word_after_a_run_keeps_its_clamped_start(self) -> None:
         # The parser clamps "iki" from 1.9 s up to the stack at 2.0 s.

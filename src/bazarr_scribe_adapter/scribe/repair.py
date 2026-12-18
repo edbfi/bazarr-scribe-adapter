@@ -120,9 +120,9 @@ def retimed(transcript: object, first: int, end: int, profile: Profile) -> dict[
     dialogue = [(index, word) for index, word in parsed if not word.audio_event]
     for run_first, run_last in stacked(words):
         for position in range(run_first, run_last + 1):
-            # A lone word inside a split run keeps its own stamp.
-            if position in times:
-                stamp(pairs[position][0], *times[position])
+            # A lone word inside a split run keeps the stamp the parser gave it.
+            index, word = pairs[position]
+            stamp(index, *times.get(position, (word.start, word.end)))
         if run_last + 1 < len(pairs):
             index, after = pairs[run_last + 1]
             stamp(index, after.start, after.end)

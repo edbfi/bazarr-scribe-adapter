@@ -246,9 +246,9 @@ def agree(
     ``words`` and ``other`` are the spoken words of two independent transcripts and
     ``times`` the new timing ``retime`` gives ``words``. The sequences must match by at
     least ``MIN_AGREEMENT`` once back-to-back repeats are collapsed, however often each
-    repeats, and must share a word the retiming does not move. Each run of moved words
-    must also be heard at least twice by ``other`` within one cluster window of where
-    it is respaced: agreeing on context alone, or on a repeat elsewhere, proves nothing.
+    repeats, and must share a word the retiming does not move. Each respaced stack must
+    also be heard at least twice by ``other`` within one cluster window of where it is
+    respaced: agreeing on context alone, or on a repeat elsewhere, proves nothing.
     """
     mine = [text for text, _ in itertools.groupby(map(_bare, words))]
     theirs = [text for text, _ in itertools.groupby(map(_bare, other))]
@@ -257,7 +257,19 @@ def agree(
     shared = {text for a, _, size in matcher.get_matching_blocks() for text in mine[a : a + size]}
     if matcher.ratio() < MIN_AGREEMENT or not shared - moved:
         return False
-    for first, last in _seeds(set(times)):
+    # The stacks ``retime`` spreads: back to back and on one instant.
+    stacks: list[tuple[int, int]] = []
+    for index in sorted(times):
+        if (
+            stacks
+            and stacks[-1][1] == index - 1
+            and words[index].start - words[index - 1].start
+            <= CLUSTER_WINDOW_SECONDS + ROUNDING_SECONDS
+        ):
+            stacks[-1] = (stacks[-1][0], index)
+        else:
+            stacks.append((index, index))
+    for first, last in stacks:
         low = times[first][0] - CLUSTER_WINDOW_SECONDS
         high = times[last][1] + CLUSTER_WINDOW_SECONDS
         for text in {_bare(word) for word in words[first : last + 1]}:
