@@ -5,6 +5,8 @@ import httpx
 
 from bazarr_scribe_adapter.automation import models
 from bazarr_scribe_adapter.automation.client import Bazarr
+from bazarr_scribe_adapter.automation.lifecycle import classify
+from bazarr_scribe_adapter.automation.lingarr import Lingarr, Request
 from bazarr_scribe_adapter.automation.models import Item, Ref, Subtitle
 
 EPISODE = Ref("episode", 456, 123)
@@ -184,3 +186,124 @@ class BazarrTests(unittest.IsolatedAsyncioTestCase):
                 _ = await api.candidates(Item(MOVIE, VIDEO, ("tr",), ("tr",), ()), "tr")
             with self.assertRaises(ValueError):
                 await api.download(MOVIE, "token")
+
+    async def test_queue_providers_and_translator_settings(self) -> None:
+        settings: dict[str, object] = {
+            "translator_type": "lingarr",
+            "lingarr_url": "http://lingarr:9876/ ",
+            "lingarr_token": "secret",
+        }
+
+        def reply(request: httpx.Request) -> httpx.Response:
+            self.assertEqual(request.method, "GET")
+            match request.url.path:
+                case "/api/system/jobs":
+                    names = [
+                        ("Translating from TR to DA using Lingarr", "pending"),
+                        ("Extracting and translating from TR to EN", "running"),
+                        ("Translating from TR to DA using Lingarr", "running"),
+                        # Bazarr renames finished jobs, failed or not.
+                        ("Translated from TR to UR using Lingarr", "failed"),
+                        ("Translating from TR to UR using Lingarr", "completed"),
+                        ("Searching missing subtitles", "running"),
+                    ]
+                    data = [
+                        {"job_name": n, "status": s, "job_id": i} for i, (n, s) in enumerate(names)
+                    ]
+                    return httpx.Response(200, json={"data": data})
+                case "/api/providers":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "data": [
+                                {"name": "opensubtitles", "status": "Good", "retry": "-"},
+                                {
+                                    "name": "whisperai",
+                                    "status": "ConnectionError",
+                                    "retry": "in 4 minutes",
+                                },
+                            ]
+                        },
+                    )
+                case "/api/system/settings":
+                    return httpx.Response(200, json={"general": {}, "translator": settings})
+                case _:
+                    self.fail(f"unexpected {request.url}")
+
+        async with httpx.AsyncClient(
+            base_url="http://test/api/", transport=httpx.MockTransport(reply)
+        ) as client:
+            api = Bazarr(client)
+            self.assertEqual(dict(await api.translation_jobs()), {("tr", "da"): 2, ("tr", "en"): 1})
+            self.assertEqual(
+                await api.provider_status("whisperai"), ("ConnectionError", "in 4 minutes")
+            )
+            self.assertIsNone(await api.provider_status("embeddedsubtitles"))
+            translator = await api.translator()
+            assert translator is not None
+            self.assertEqual(
+                (str(translator.url), translator.token), ("http://lingarr:9876", "secret")
+            )
+            self.assertNotIn("secret", repr(translator))
+            settings["translator_type"] = "google_translate"
+            self.assertIsNone(await api.translator())
+            for url in ("ftp://lingarr", "http://user:pass@lingarr", "http://[::1"):
+                settings |= {"translator_type": "lingarr", "lingarr_url": url}
+                with self.subTest(url=url), self.assertRaises(ValueError):
+                    _ = await api.translator()
+
+
+class LingarrTests(unittest.IsolatedAsyncioTestCase):
+    async def test_requests_from_bazarr_are_read_newest_first(self) -> None:
+        request = {
+            "title": "Show - S01E01 · episode.tr.srt",
+            "sourceLanguage": "tr",
+            "mediaType": "Episode",
+            "createdAt": "2026-12-18T03:54:00+00:00",
+        }
+
+        def reply(request_: httpx.Request) -> httpx.Response:
+            self.assertEqual(request_.headers["X-Api-Key"], "secret")
+            if request_.url.path == "/api/TranslationRequest/active":
+                return httpx.Response(200, json=[{"mediaType": "Movie", "status": "Pending"}])
+            self.assertEqual(request_.url.path, "/api/TranslationRequest/requests")
+            self.assertEqual(dict(request_.url.params), {"pageSize": "100"})
+            items = [
+                {**request, "id": 3, "status": "Failed", "targetLanguage": "zh-CN",
+                 "subtitleToTranslate": SOURCE,
+                 "errorMessage": "All configured batch translation services failed."},
+                # Lingarr's own file jobs are not Bazarr's.
+                {**request, "id": 2, "jobId": "7", "status": "Completed", "targetLanguage": "da"},
+                {**request, "id": 1, "status": "Completed", "targetLanguage": "da"},
+            ]  # fmt: skip
+            return httpx.Response(200, json={"items": items, "totalCount": 3})
+
+        async with httpx.AsyncClient(
+            base_url="http://lingarr/api/",
+            headers={"X-Api-Key": "secret"},
+            transport=httpx.MockTransport(reply),
+        ) as client:
+            api = Lingarr(client)
+            self.assertEqual(
+                await api.recent(),
+                [
+                    Request(3, "Failed", "Episode", "zh-cn", models.digest(SOURCE),
+                            "All configured batch translation services failed."),
+                    Request(1, "Completed", "Episode", "da", None, None),
+                ],
+            )  # fmt: skip
+            self.assertEqual(await api.active(), 1)
+
+    def test_failures_are_classified_by_who_must_act(self) -> None:
+        for message, kind in (
+            ("All configured batch translation services failed.", "backend"),
+            ("All configured translation services failed for subtitle line.", "backend"),
+            (
+                "All configured batch translation services were skipped, no service supports tr->ur.",
+                "permanent",
+            ),
+            ("The operation was canceled.", "item"),
+            (None, "item"),
+        ):
+            with self.subTest(message=message):
+                self.assertEqual(classify(message), kind)

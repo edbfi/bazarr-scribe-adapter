@@ -1,5 +1,6 @@
 """Bazarr media identities and validation for untyped API responses."""
 
+import hashlib
 import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, TypeGuard
@@ -40,6 +41,11 @@ class Item:
     subtitles: tuple[Subtitle, ...]
     # Bazarr reported no audio language at all, so its WhisperAI provider checks it.
     untagged: bool = False
+
+
+def digest(path: str) -> str:
+    # Paths stay out of the state database. Rows keep only this digest.
+    return hashlib.sha256(path.encode()).hexdigest()
 
 
 def is_row(value: object) -> TypeGuard[Row]:

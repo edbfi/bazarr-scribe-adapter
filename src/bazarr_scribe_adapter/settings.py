@@ -20,6 +20,7 @@ STATE_DIR = Path(os.environ.get("SCRIBE_STATE_DIR", "/state"))
 REVIEW_DIR = STATE_DIR / "review"
 
 
+MAX_TRANSLATIONS = 3
 # An empty tuple translates from the enabled transcription languages only.
 type Sources = tuple[str, ...] | Literal["all"]
 
@@ -31,6 +32,10 @@ class Instance:
     key_file: Path
     targets: tuple[str, ...] = ()
     sources: Sources = ()
+    # Translations this instance may have queued or running at once, across Bazarr and Lingarr.
+    max_translations: int = MAX_TRANSLATIONS
+    # Lingarr's address as the adapter reaches it, when it differs from Bazarr's setting.
+    lingarr_url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -88,6 +93,19 @@ def _codes(value: object, key: str) -> tuple[str, ...]:
             raise ValueError(f"invalid {key} language")
         result.append(code)
     return tuple(result)
+
+
+def _base_url(value: str) -> str:
+    url = httpx.URL(value)
+    if (
+        url.scheme not in ("http", "https")
+        or not url.host
+        or url.userinfo
+        or url.query
+        or url.fragment
+    ):
+        raise ValueError("invalid service URL")
+    return str(url).rstrip("/")
 
 
 def _sources(value: object) -> Sources:
@@ -154,25 +172,17 @@ def parse_settings(text: str) -> Settings:
     instances: list[Instance] = []
     for row in _tables(data, "bazarr"):
         name = _text(row, "name")
-        url = httpx.URL(_text(row, "url"))
+        base = _base_url(_text(row, "url"))
         key = Path(_text(row, "key_file"))
         targets = _codes(row.pop("targets"), "targets") if "targets" in row else ()
         sources = _sources(row.pop("sources")) if "sources" in row else ()
-        if (
-            row
-            or not re.fullmatch(r"[a-zA-Z0-9_-]{1,48}", name)
-            or url.scheme not in ("http", "https")
-            or not url.host
-            or url.userinfo
-            or url.query
-            or url.fragment
-            or not key.is_absolute()
-        ):
+        max_translations = _integer(row, "max_translations", MAX_TRANSLATIONS, 1)
+        lingarr = _base_url(_text(row, "lingarr_url")) if "lingarr_url" in row else None
+        if row or not re.fullmatch(r"[a-zA-Z0-9_-]{1,48}", name) or not key.is_absolute():
             raise ValueError("invalid Bazarr instance settings")
-        base = str(url).rstrip("/")
         if any(other.name == name or other.url == base for other in instances):
             raise ValueError("duplicate Bazarr instance")
-        instances.append(Instance(name, base, key, targets, sources))
+        instances.append(Instance(name, base, key, targets, sources, max_translations, lingarr))
 
     accounts: list[Account] = []
     for row in _tables(data, "account"):

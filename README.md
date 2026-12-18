@@ -52,6 +52,8 @@ url = "http://bazarr:6767"
 key_file = "/run/secrets/bazarr_key"
 targets = ["en", "da"]  # missing languages to fill. Default: all
 sources = ["tr"]        # subtitle languages to translate from
+max_translations = 3    # translations queued or running at once. Default: 3
+# lingarr_url = "http://lingarr:9876"  # only if the adapter reaches Lingarr at another address
 ```
 
 By default, `sources` is the set of enabled transcription languages (`SCRIBE_LANGUAGES`
@@ -69,6 +71,41 @@ first track when no tag matches. Languages with two ISO 639-2 codes, such as Fre
 
 Dry runs log one summary per instance and media type on each pass. Set `SCRIBE_LOG_LEVEL=DEBUG`
 to log each planned action.
+
+### Translation lifecycle
+
+Bazarr acknowledges a translation before it runs, keeps its job queue in memory and
+does not retry a failed Lingarr call. The worker tracks every target it requests in its
+state database until Bazarr indexes the translation. On each pass it reads Bazarr's job
+queue and Lingarr's recent translation requests, using the Lingarr address and key from
+Bazarr's translator settings. It never sends subtitles to Lingarr itself. Every retry goes
+through Bazarr again, and Bazarr ignores a request that matches one it has queued.
+
+| Observation | Action |
+| --- | --- |
+| Queued in Bazarr or running in Lingarr | Wait |
+| Gone from Bazarr's queue, for example after a restart, and not indexed | Retry with backoff |
+| Lingarr finished, but Bazarr lost the result | Retry. Lingarr reuses its stored translation |
+| Lingarr failed or was interrupted by a restart | Retry with backoff |
+| All Lingarr services failed, or Lingarr is unreachable | Pause translation for the instance |
+| No Lingarr service supports the language pair, or someone cancelled it in Lingarr | Stop and report |
+
+Retries wait 5 minutes, then double up to 6 hours, with jitter. After 8 failures of its
+own, a target stops and is reported. Three backend failures in a row pause translation
+for the whole instance. After 5 minutes, then up to an hour between probes, the worker
+sends one request. When a translation succeeds, translation resumes. Outages do not use
+up a target's retries.
+
+At most `max_translations` translations are queued or running at once per instance.
+The count includes requests Lingarr is running for anyone else. Bazarr runs only a few
+jobs at once, shared with its searches, so a higher limit mostly lengthens its queue.
+
+The worker also reads Bazarr's provider status before it searches for a transcription.
+While Bazarr throttles whisperai, for example for 5 minutes after the adapter restarts,
+the worker waits and searches on a later pass.
+
+The `--status` command prints each instance's breaker and tracked translations as JSON.
+To retry a stopped target, clear it with `--forget-translation INSTANCE KIND MEDIA_ID LANGUAGE`.
 
 ## Untagged audio
 
@@ -173,6 +210,8 @@ offline. `--recheck` leaves subtitles published with `--import-srt` alone.
 | `--recheck PATH` | Marks a delivered job for a repair-only retry if current checks find new faults |
 | `--import-srt PATH FILE` | Publishes a reviewed subtitle for a rejected job |
 | `--release PATH --confirm-no-charge` | Clears a failed job that has no saved response |
+| `--status` | Prints the translation pipeline as JSON |
+| `--forget-translation INSTANCE KIND MEDIA_ID LANGUAGE` | Clears a tracked translation so the worker plans it again |
 
 ## Development
 
@@ -180,7 +219,7 @@ The server has four main components.
 
 | Package | Responsibility |
 | --- | --- |
-| [automation](src/bazarr_scribe_adapter/automation) | Bazarr API contracts, Wanted scans, scheduling and translation tracking |
+| [automation](src/bazarr_scribe_adapter/automation) | Bazarr and Lingarr API contracts, Wanted scans, scheduling and the translation lifecycle |
 | [gateway](src/bazarr_scribe_adapter/gateway) | WhisperAI routes, streaming multipart uploads and transcription requests |
 | [scribe](src/bazarr_scribe_adapter/scribe) | Account selection, ElevenLabs requests, transcript parsing, subtitle rendering and validation |
 | [storage](src/bazarr_scribe_adapter/storage) | SQLite jobs, permits, duration budgets and recovery |

@@ -6,7 +6,7 @@ import subprocess
 import sys
 import warnings
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -20,9 +20,6 @@ from bazarr_scribe_adapter.setup.local import Files, render
 from bazarr_scribe_adapter.setup.model import SetupError
 from bazarr_scribe_adapter.setup.terminal import Terminal
 from bazarr_scribe_adapter.setup.wizard import run
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 
 def test_recheck_file_and_key_before_any_local_change(tmp_path: Path) -> None:
@@ -130,3 +127,12 @@ def test_refuse_visible_fallback_and_piped_answers() -> None:
     )
     assert result.returncode != 0 and not result.stdout
     assert "interactive terminal" in result.stderr and "APPLY" not in result.stderr
+
+
+def test_render_keeps_translation_limits_and_lingarr_address() -> None:
+    instance = Instance("tv", "http://bazarr", Path("/keys/tv"))
+    tuned = replace(instance, max_translations=5, lingarr_url="http://lingarr.local:9876")
+    for item in (instance, tuned):
+        config = Settings(instances=(item,), mode="translate")
+        assert parse_settings(render(config)) == config
+    assert "max_translations" not in render(Settings(instances=(instance,)))

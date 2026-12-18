@@ -8,7 +8,8 @@ from typing import TYPE_CHECKING
 
 import httpx
 
-from bazarr_scribe_adapter.automation.queue import Queue, forget
+from bazarr_scribe_adapter.automation.lifecycle import Lifecycle, Observation, due
+from bazarr_scribe_adapter.automation.queue import Queue
 from bazarr_scribe_adapter.profiles import (
     configured_languages,
     default_captions,
@@ -23,6 +24,7 @@ if TYPE_CHECKING:
     from collections.abc import Container
 
     from bazarr_scribe_adapter.automation.client import Bazarr
+    from bazarr_scribe_adapter.automation.lingarr import Lingarr
     from bazarr_scribe_adapter.automation.models import Item, Ref, Subtitle
     from bazarr_scribe_adapter.settings import Instance, Settings
 
@@ -101,13 +103,23 @@ class Worker:
     instance: Instance
     api: Bazarr
     db: sqlite3.Connection
+    # Bazarr's translator is Lingarr, and its client if the worker can reach it.
+    uses_lingarr: bool = False
+    lingarr: Lingarr | None = None
     queue: Queue = field(init=False)
+    lifecycle: Lifecycle = field(init=False)
     granted: bool = field(init=False, default=False)
     # Dry-run actions by (action, language pair), summarized once per pass.
     planned: Counter[tuple[str, str]] = field(init=False, default_factory=Counter)
+    seen: Observation = field(init=False, default=Observation(None, None, None))
+    # Translations this pass may still send under the instance's concurrency cap.
+    capacity: int = field(init=False, default=0)
+    # Whether Bazarr offers whisperai now. Checked once per pass.
+    whisper: bool | None = field(init=False, default=None)
 
     def __post_init__(self) -> None:
         self.queue = Queue(self.db, self.instance.name)
+        self.lifecycle = Lifecycle(self.db, self.instance.name)
 
     def label(self, ref: Ref) -> str:
         return f"{self.instance.name} · {ref.kind} {ref.id}"
@@ -132,11 +144,60 @@ class Worker:
         language = enabled_language(found.language) if found and found.confident else None
         return replace(item, audio=(language,)) if language else item
 
+    async def observe(self) -> None:
+        """Read Bazarr's queue and Lingarr's requests before planning translations."""
+        name = self.instance.name
+        jobs = active = None
+        requests = None if self.uses_lingarr else ()
+        try:
+            jobs = await self.api.translation_jobs()
+        except UNSENT:
+            raise
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.warning("%s · cannot read Bazarr jobs · %s", name, failure_summary(exc))
+        if self.lingarr is not None:
+            try:
+                requests, active = await self.lingarr.recent(), await self.lingarr.active()
+            except (httpx.HTTPError, ValueError) as exc:
+                requests = None
+                logger.warning("%s · cannot read Lingarr · %s", name, failure_summary(exc))
+        self.seen = Observation(jobs, requests, active)
+        self.capacity = self.instance.max_translations - self.lifecycle.busy(self.seen)
+
+    async def whisper_ready(self) -> bool:
+        """Wait out a whisperai throttle in Bazarr instead of searching into it."""
+        if self.whisper is None:
+            name = self.instance.name
+            try:
+                status = await self.api.provider_status("whisperai")
+            except UNSENT:
+                raise
+            except (httpx.HTTPError, ValueError) as exc:
+                status = None
+                logger.warning(
+                    "%s · cannot read Bazarr providers · transcription waits · %s",
+                    name,
+                    failure_summary(exc),
+                )
+            else:
+                if status is None:
+                    logger.warning("%s · whisperai is not enabled in Bazarr", name)
+                elif status[0] != "Good":
+                    logger.info(
+                        "%s · Bazarr throttles whisperai (%s, retry %s) · transcription waits",
+                        name,
+                        *status,
+                    )
+            self.whisper = status is not None and status[0] == "Good"
+        return self.whisper
+
     async def process(self, item: Item, remaining: int) -> int:
         # Reconcile queued jobs even if the item has left Wanted.
         if self.config.mode != "dry-run":
             for language in self.queue.reconcile(item):
                 logger.info("%s · indexed %s", self.label(item.ref), language)
+            for language in self.lifecycle.reconcile(item):
+                logger.info("%s · indexed %s translation", self.label(item.ref), language)
         item = self.resolved(item)
         if self.config.mode != "dry-run" and (item.audio or not item.untagged):
             # No check is needed. A waiting one would only skew the queue order.
@@ -156,39 +217,55 @@ class Worker:
     ) -> int:
         ref = item.ref
         label = self.label(ref)
+        if self.config.mode == "dry-run":
+            for target in targets:
+                if target != source.language:
+                    logger.debug("%s · would translate %s → %s", label, source.language, target)
+                    self.planned["translate", f"{source.language}→{target}"] += 1
+            return 0
         now = time.time()
-        extracting = source.language if source.path is None else None
-        if extracting and self.config.mode != "dry-run":
+        if source.path is None:
             # Bazarr extracts to one shared filename. Wait until it has indexed
             # that external file before dispatching the remaining targets.
-            if self.queue.pending_extraction(ref):
+            if self.lifecycle.extracting(ref):
                 return 0
             remaining = 1
         queued = 0
         for target in targets:
             if target == source.language or queued >= remaining:
                 continue
-            if self.config.mode == "dry-run":
-                logger.debug("%s · would translate %s → %s", label, source.language, target)
-                self.planned["translate", f"{source.language}→{target}"] += 1
+            if not due(self.lifecycle.get(ref, target), now):
                 continue
+            if self.capacity <= 0 or not self.lifecycle.admit(now):
+                return queued
             # A 204 acknowledges enqueue only. Persist before sending, even if the
             # connection is lost before we see the acknowledgement.
-            if self.queue.remember(item, "translate", target, now + 3600, extracting=extracting):
-                logger.info("%s · requesting translation %s → %s", label, source.language, target)
-                queued += 1
-                try:
-                    await self.api.translate(ref, source, target)
-                except UNSENT:
-                    forget(self.db, self.instance.name, ref.kind, ref.id, target)
-                    raise
-                except (httpx.HTTPError, ValueError) as exc:
-                    logger.warning(
-                        "%s · %s translation unconfirmed · %s · check Bazarr jobs before clearing",
-                        label,
-                        target,
-                        failure_summary(exc),
-                    )
+            previous = self.lifecycle.send(item, source, target, now, self.seen.newest)
+            self.capacity -= 1
+            queued += 1
+            retry = f" · retry {previous.attempts + 1}" if previous else ""
+            logger.info(
+                "%s · requesting translation %s → %s%s", label, source.language, target, retry
+            )
+            try:
+                await self.api.translate(ref, source, target)
+            except UNSENT:
+                self.lifecycle.restore(ref, target, previous)
+                raise
+            except httpx.HTTPStatusError as exc:
+                # Bazarr checks the request before it queues anything.
+                self.lifecycle.refused(
+                    ref, target, now, f"Bazarr refused it with {exc.response.status_code}"
+                )
+            except (httpx.HTTPError, ValueError) as exc:
+                # Bazarr drops an identical request while one is queued, so the next
+                # pass can safely send it again if its queue does not show it.
+                logger.warning(
+                    "%s · %s translation unconfirmed · %s · checking Bazarr's queue next pass",
+                    label,
+                    target,
+                    failure_summary(exc),
+                )
         return queued
 
     def useful(self, item: Item, language: str) -> bool:
@@ -242,6 +319,8 @@ class Worker:
         if limits is None or not budget.eligible(self.db, permit, limits, now):
             logger.debug("%s · no automatic headroom or path unavailable", label)
             return 0
+        if not await self.whisper_ready():
+            return 0
         with jobs.exclusive_job() as idle:
             if not idle:
                 return 0
@@ -285,6 +364,8 @@ class Worker:
             return 0
         if limits is None or not budget.fits(self.db, now, limits, FIRST_SAMPLES):
             logger.debug("%s · no automatic headroom for a language check", label)
+            return 0
+        if not await self.whisper_ready():
             return 0
         with jobs.exclusive_job() as idle:
             if not idle:

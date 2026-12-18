@@ -1,15 +1,18 @@
-"""Operator commands for permits, transcript recovery and pending translations."""
+"""Operator commands for permits, transcript recovery and tracked translations."""
 
 import argparse
+import json
 import math
 import os
 import shlex
 import sqlite3
+from collections import Counter
 from contextlib import closing
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
-from bazarr_scribe_adapter.automation.queue import forget
+from bazarr_scribe_adapter.automation.lifecycle import Lifecycle, forget, initialize
 from bazarr_scribe_adapter.profiles import (
     DEFAULT_LEGACY_PROFILE,
     configured_languages,
@@ -21,6 +24,8 @@ from bazarr_scribe_adapter.storage.jobs import arm, connect
 from bazarr_scribe_adapter.storage.recovery import import_srt, recheck, release, rerender
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from bazarr_scribe_adapter.profiles import Profile
     from bazarr_scribe_adapter.storage.recovery import Recheck
 
@@ -49,10 +54,58 @@ def _report(video_file: str, profile: Profile, result: Recheck) -> None:
     print("The cached subtitle stays in service until the retry succeeds.")
 
 
+def _time(value: float) -> str:
+    return datetime.fromtimestamp(value, UTC).isoformat(timespec="seconds")
+
+
+def pipeline_status(db: sqlite3.Connection, instances: Iterable[str]) -> dict[str, object]:
+    """Each instance's breaker and tracked translations, without paths or credentials."""
+    initialize(db)
+    names = sorted({*instances, *(name for (name,) in _instances(db))})
+    report: dict[str, object] = {}
+    for name in names:
+        lifecycle = Lifecycle(db, name)
+        breaker = lifecycle.breaker()
+        rows = lifecycle.rows()
+        report[name] = {
+            "breaker": {
+                "state": breaker.state,
+                "failures": breaker.failures,
+                "reason": breaker.reason,
+                "next_probe": _time(breaker.ready_at) if breaker.state != "closed" else None,
+            },
+            "translations": dict(Counter(row.state for row in rows)),
+            "tracked": [
+                {
+                    "kind": row.ref.kind,
+                    "id": row.ref.id,
+                    "pair": f"{row.source}→{row.language}",
+                    "state": row.state,
+                    "attempts": row.attempts,
+                    "since": _time(row.changed_at),
+                    **({"next_retry": _time(row.ready_at)} if row.state == "retry" else {}),
+                    **({"reason": row.reason} if row.reason else {}),
+                }
+                for row in rows
+            ],
+        }
+    return report
+
+
+def _instances(db: sqlite3.Connection) -> list[tuple[str]]:
+    return cast(
+        "list[tuple[str]]",
+        db.execute(
+            "SELECT instance FROM translations UNION SELECT instance FROM breakers"
+        ).fetchall(),
+    )
+
+
 class OperatorArguments(argparse.Namespace):
     def __init__(self) -> None:
         super().__init__()
         self.forget_translation: list[str] | None = None
+        self.status: bool = False
         self.arm: list[str] | None = None
         self.import_srt: list[str] | None = None
         self.rerender: str | None = None
@@ -69,6 +122,7 @@ def main() -> None:
     _ = commands.add_argument(
         "--forget-translation", nargs=4, metavar=("INSTANCE", "KIND", "MEDIA_ID", "LANGUAGE")
     )
+    _ = commands.add_argument("--status", action="store_true")
     _ = commands.add_argument("--arm", nargs=2, metavar=("BAZARR_VIDEO_PATH", "MAX_SECONDS"))
     _ = commands.add_argument("--import-srt", nargs=2, metavar=("BAZARR_VIDEO_PATH", "SRT_FILE"))
     _ = commands.add_argument("--rerender", metavar="BAZARR_VIDEO_PATH")
@@ -84,6 +138,11 @@ def main() -> None:
             instance, kind, media_id, target = args.forget_translation
             with closing(connect()) as db:
                 forget(db, instance, kind, int(media_id), target)
+            return
+        if args.status:
+            instances = (instance.name for instance in load_settings().instances)
+            with closing(connect()) as db:
+                print(json.dumps(pipeline_status(db, instances), indent=2, ensure_ascii=False))
             return
         language = args.language
         if (

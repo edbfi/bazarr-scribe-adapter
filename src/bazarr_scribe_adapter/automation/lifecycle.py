@@ -1,0 +1,532 @@
+"""Track each requested translation until Bazarr indexes it, and retry what fails.
+
+Bazarr acknowledges a translation before it runs and keeps its job queue in memory.
+Lingarr translates synchronously inside that job and records the outcome. The worker
+reads both through their APIs and persists one row per target here, so a restart of
+any of the three services leaves nothing stuck.
+"""
+
+import logging
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Literal, cast
+
+from bazarr_scribe_adapter.automation import backoff
+from bazarr_scribe_adapter.automation.models import Ref, digest
+
+if TYPE_CHECKING:
+    import sqlite3
+    from collections import Counter
+    from collections.abc import Sequence
+
+    from bazarr_scribe_adapter.automation.lingarr import Request
+    from bazarr_scribe_adapter.automation.models import Item, Kind, Subtitle
+
+logger = logging.getLogger(__name__)
+
+type State = Literal["queued", "running", "translated", "retry", "failed"]
+type Outcome = Literal["success", "backend", ""]
+LINGARR_DOWN = "Lingarr unreachable"
+SERVICES_FAILED = "all Lingarr services failed"
+# Requested from Bazarr and not yet finished in Lingarr.
+IN_FLIGHT: tuple[State, ...] = ("queued", "running")
+# Give up on an item after this many failures of its own. Library-wide failures, such as
+# a translation backend outage, pause every item through the breaker instead.
+MAX_ATTEMPTS = 8
+# Bazarr enqueues before it acknowledges, but allow it a moment before calling a job lost.
+SETTLE_SECONDS = 120
+# Bazarr indexes a translation before it marks the job complete. If Lingarr finished and
+# Bazarr still lists nothing after this long, Bazarr lost the result. A resend is free:
+# Lingarr answers identical content from the stored translation.
+INDEX_SECONDS = 600
+# Consecutive backend failures that pause translation for the whole instance.
+BREAKER_THRESHOLD = 3
+# A probe translation that has not finished by then lets the next probe through.
+PROBE_SECONDS = 2400
+
+
+def initialize(db: sqlite3.Connection) -> None:
+    with db:
+        _ = db.execute("""
+            CREATE TABLE IF NOT EXISTS translations (
+                instance TEXT NOT NULL, kind TEXT NOT NULL, media_id INTEGER NOT NULL,
+                series_id INTEGER, language TEXT NOT NULL, video TEXT NOT NULL,
+                source TEXT NOT NULL, source_file TEXT, state TEXT NOT NULL,
+                attempts INTEGER NOT NULL, sent_at REAL NOT NULL, changed_at REAL NOT NULL,
+                ready_at REAL NOT NULL, lingarr_id INTEGER NOT NULL, reason TEXT,
+                PRIMARY KEY (instance, kind, media_id, language)
+            )
+        """)
+        _ = db.execute("""
+            CREATE TABLE IF NOT EXISTS breakers (
+                instance TEXT PRIMARY KEY, state TEXT NOT NULL, failures INTEGER NOT NULL,
+                opens INTEGER NOT NULL, ready_at REAL NOT NULL, reason TEXT
+            )
+        """)
+
+
+def forget(db: sqlite3.Connection, instance: str, kind: str, media_id: int, language: str) -> None:
+    """Drop a tracked translation so the next pass plans it from scratch."""
+    initialize(db)
+    with db:
+        deleted = db.execute(
+            "DELETE FROM translations WHERE instance=? AND kind=? AND media_id=? AND language=?",
+            (instance, kind, media_id, language),
+        )
+        if not deleted.rowcount:
+            raise ValueError("no tracked translation")
+
+
+@dataclass(frozen=True)
+class Translation:
+    ref: Ref
+    language: str
+    source: str
+    # Digest of the source subtitle path. None while Bazarr extracts an embedded track.
+    source_file: str | None
+    state: State
+    attempts: int
+    sent_at: float
+    changed_at: float
+    ready_at: float
+    # Lingarr request IDs up to this one belong to earlier attempts.
+    lingarr_id: int
+    reason: str | None
+
+    @property
+    def pair(self) -> tuple[str, str]:
+        return self.source, self.language
+
+
+_COLUMNS = (
+    "kind, media_id, series_id, language, source, source_file, state, attempts, "
+    + "sent_at, changed_at, ready_at, lingarr_id, reason"
+)
+type _Row = tuple[
+    str, int, int | None, str, str, str | None, str, int, float, float, float, int, str | None
+]
+
+
+def _translation(row: _Row) -> Translation:
+    return Translation(
+        Ref(cast("Kind", row[0]), row[1], row[2]),
+        row[3],
+        row[4],
+        row[5],
+        cast("State", row[6]),
+        row[7],
+        row[8],
+        row[9],
+        row[10],
+        row[11],
+        row[12],
+    )
+
+
+@dataclass(frozen=True)
+class Observation:
+    """What Bazarr and Lingarr reported at the start of a pass."""
+
+    # Pending or running Bazarr translation jobs by (source, target) language.
+    jobs: Counter[tuple[str, str]] | None
+    # Recent Lingarr content requests, newest first. None when Lingarr cannot be read.
+    requests: Sequence[Request] | None
+    # Pending or running Lingarr requests of any origin.
+    active: int | None
+
+    @property
+    def newest(self) -> int:
+        return max((request.id for request in self.requests or ()), default=0)
+
+
+type BreakerState = Literal["closed", "open", "probing"]
+
+
+@dataclass(frozen=True)
+class Breaker:
+    state: BreakerState
+    failures: int
+    opens: int
+    ready_at: float
+    reason: str | None
+
+
+CLOSED = Breaker("closed", 0, 0, 0, None)
+# Bazarr sends Lingarr these regional codes instead of its own two-letter ones.
+_LINGARR_CODES = {"zh": "zh-cn", "zt": "zh-tw", "pb": "pt-br", "ea": "es-mx"}
+
+
+def classify(error: str | None) -> Literal["backend", "permanent", "item"]:
+    """Sort a failed Lingarr request by who has to act on it."""
+    text = (error or "").lower()
+    if "no service supports" in text:
+        # No configured service translates this pair. Retrying cannot help.
+        return "permanent"
+    if text.startswith("all configured") and "services failed" in text:
+        # Lingarr tried every service. The backend is down, not this subtitle.
+        return "backend"
+    return "item"
+
+
+def due(row: Translation | None, now: float) -> bool:
+    """Whether a target may be requested: untracked, or waiting for a retry that is due."""
+    return row is None or (row.state == "retry" and row.ready_at <= now)
+
+
+@dataclass(frozen=True)
+class Lifecycle:
+    db: sqlite3.Connection
+    instance: str
+
+    def get(self, ref: Ref, language: str) -> Translation | None:
+        row = cast(
+            "_Row | None",
+            self.db.execute(
+                f"""SELECT {_COLUMNS} FROM translations
+                WHERE instance=? AND kind=? AND media_id=? AND language=?""",
+                (self.instance, ref.kind, ref.id, language),
+            ).fetchone(),
+        )
+        return None if row is None else _translation(row)
+
+    def rows(self, kind: Kind | None = None) -> list[Translation]:
+        query = f"SELECT {_COLUMNS} FROM translations WHERE instance=?"
+        params: tuple[str, ...] = (self.instance,)
+        if kind is not None:
+            query += " AND kind=?"
+            params = (self.instance, kind)
+        query += " ORDER BY kind, media_id, language"
+        return [
+            _translation(row)
+            for row in cast("list[_Row]", self.db.execute(query, params).fetchall())
+        ]
+
+    def busy(self, seen: Observation) -> int:
+        """Translations queued or running for this instance, including others' in Lingarr."""
+        ours = [row for row in self.rows() if row.state in IN_FLIGHT]
+        # Lingarr's count includes ours once they run, and requests from anywhere else.
+        running = sum(
+            (request := self._match(row, seen)) is not None
+            and request.status in ("Pending", "InProgress")
+            for row in ours
+        )
+        return len(ours) + max((seen.active or 0) - running, 0)
+
+    def extracting(self, ref: Ref) -> bool:
+        """Whether Bazarr may still be extracting an embedded source for this item."""
+        return (
+            self.db.execute(
+                """SELECT 1 FROM translations WHERE instance=? AND kind=? AND media_id=?
+                AND source_file IS NULL AND state IN (?, ?) LIMIT 1""",
+                (self.instance, ref.kind, ref.id, *IN_FLIGHT),
+            ).fetchone()
+            is not None
+        )
+
+    def send(
+        self, item: Item, source: Subtitle, target: str, now: float, baseline: int
+    ) -> Translation | None:
+        """Record a request before it is sent. Returns the previous row, if any."""
+        previous = self.get(item.ref, target)
+        with self.db:
+            _ = self.db.execute(
+                """
+                INSERT INTO translations VALUES (?,?,?,?,?,?,?,?,'queued',0,?,?,?,?,NULL)
+                ON CONFLICT(instance, kind, media_id, language) DO UPDATE SET
+                    video=excluded.video, source=excluded.source,
+                    source_file=excluded.source_file, state=excluded.state,
+                    sent_at=excluded.sent_at, changed_at=excluded.changed_at,
+                    ready_at=excluded.ready_at, lingarr_id=excluded.lingarr_id
+                """,
+                (
+                    self.instance,
+                    item.ref.kind,
+                    item.ref.id,
+                    item.ref.series_id,
+                    target,
+                    digest(item.path),
+                    source.language,
+                    None if source.path is None else digest(source.path),
+                    now,
+                    now,
+                    now,
+                    baseline,
+                ),
+            )
+        return previous
+
+    def restore(self, ref: Ref, language: str, previous: Translation | None) -> None:
+        """Undo send() for a request that never reached Bazarr."""
+        with self.db:
+            if previous is None:
+                _ = self.db.execute(
+                    """DELETE FROM translations
+                    WHERE instance=? AND kind=? AND media_id=? AND language=?""",
+                    (self.instance, ref.kind, ref.id, language),
+                )
+            else:
+                self._write(previous)
+
+    def _write(self, row: Translation) -> None:
+        _ = self.db.execute(
+            """
+            UPDATE translations SET source_file=?, state=?, attempts=?, sent_at=?,
+            changed_at=?, ready_at=?, lingarr_id=?, reason=?
+            WHERE instance=? AND kind=? AND media_id=? AND language=?
+            """,
+            (
+                row.source_file,
+                row.state,
+                row.attempts,
+                row.sent_at,
+                row.changed_at,
+                row.ready_at,
+                row.lingarr_id,
+                row.reason,
+                self.instance,
+                row.ref.kind,
+                row.ref.id,
+                row.language,
+            ),
+        )
+
+    def reconcile(self, item: Item) -> list[str]:
+        """Settle rows against Bazarr's index. Returns tracked targets that are now indexed.
+
+        A target translated by this worker proves the backend works again.
+        """
+        key = (self.instance, item.ref.kind, item.ref.id)
+        indexed: list[str] = []
+        delivered = False
+        with self.db:
+            # The file was replaced or moved. Plan its subtitles again.
+            _ = self.db.execute(
+                "DELETE FROM translations WHERE instance=? AND kind=? AND media_id=? AND video<>?",
+                (*key, digest(item.path)),
+            )
+            # Bazarr extracts an embedded source to an external file before it translates.
+            _ = self.db.executemany(
+                """UPDATE translations SET source_file=? WHERE instance=? AND kind=?
+                AND media_id=? AND source=? AND source_file IS NULL""",
+                (
+                    (digest(s.path), *key, s.language)
+                    for s in item.subtitles
+                    if s.path and not s.forced
+                ),
+            )
+            for language in sorted({s.language for s in item.subtitles if not s.forced}):
+                if language in item.missing:
+                    continue
+                # Another provider can fill the target before Bazarr finishes extracting
+                # the source. Only its external file releases the extraction guard.
+                done = cast(
+                    "list[tuple[State]]",
+                    self.db.execute(
+                        """DELETE FROM translations WHERE instance=? AND kind=? AND media_id=?
+                        AND language=? AND (source_file IS NOT NULL OR state NOT IN (?, ?))
+                        RETURNING state""",
+                        (*key, language, *IN_FLIGHT),
+                    ).fetchall(),
+                )
+                if done:
+                    indexed.append(language)
+                    delivered |= done[0][0] in (*IN_FLIGHT, "translated")
+        if delivered:
+            self.success()
+        return indexed
+
+    def outstanding(self, kind: Kind) -> set[Ref]:
+        return {row.ref for row in self.rows(kind)}
+
+    def refused(self, ref: Ref, language: str, now: float, reason: str) -> None:
+        row = self.get(ref, language)
+        if row is not None:
+            self._retry(row, now, reason, count=True)
+
+    def settle(self, kind: Kind, seen: Observation, now: float) -> None:
+        """Advance in-flight rows from what Bazarr and Lingarr report."""
+        if seen.jobs is None:
+            # Without Bazarr's queue a waiting job is indistinguishable from a lost one.
+            return
+        outcomes: list[tuple[Outcome, str]] = []
+        unmatched: dict[tuple[str, str], list[Translation]] = {}
+        for row in self.rows(kind):
+            if row.state not in (*IN_FLIGHT, "translated") or now - row.sent_at < SETTLE_SECONDS:
+                continue
+            request = self._match(row, seen)
+            if request is not None:
+                outcomes.append((self._observed(row, request, now), SERVICES_FAILED))
+            elif row.state == "translated":
+                outcomes.append((self._waiting_for_index(row, now), ""))
+            else:
+                unmatched.setdefault(row.pair, []).append(row)
+        for pair, rows in unmatched.items():
+            # Bazarr runs its queue in order, so the oldest requests would have run first.
+            rows.sort(key=lambda row: row.sent_at)
+            for row in rows[: max(len(rows) - seen.jobs[pair], 0)]:
+                if seen.requests is None:
+                    # Bazarr's job most likely failed against the same unreachable Lingarr.
+                    self._retry(row, now, "lost while Lingarr was unreachable")
+                    outcomes.append(("backend", LINGARR_DOWN))
+                else:
+                    self._retry(row, now, "no longer queued in Bazarr", count=True)
+        for outcome, reason in outcomes:
+            if outcome == "success":
+                self.success()
+            elif outcome == "backend":
+                self.failure(now, reason)
+
+    def _match(self, row: Translation, seen: Observation) -> Request | None:
+        if row.source_file is None:
+            return None
+        target = _LINGARR_CODES.get(row.language, row.language)
+        media_type = "Episode" if row.ref.kind == "episode" else "Movie"
+        for request in seen.requests or ():  # Newest first.
+            if (
+                request.source_file == row.source_file
+                and request.target == target
+                and request.media_type == media_type
+                # Lingarr refuses a duplicate of an active request, so that one is ours.
+                and (request.id > row.lingarr_id or request.status in ("Pending", "InProgress"))
+            ):
+                return request
+        return None
+
+    def _observed(self, row: Translation, request: Request, now: float) -> Outcome:
+        status = request.status
+        if status in ("Pending", "InProgress"):
+            if row.state != "running":
+                with self.db:
+                    self._write(replace(row, state="running", changed_at=now))
+            return ""
+        row = replace(row, lingarr_id=max(row.lingarr_id, request.id))
+        if status == "Completed":
+            if row.state == "translated":
+                return self._waiting_for_index(row, now)
+            with self.db:
+                self._write(replace(row, state="translated", changed_at=now))
+            return "success"
+        if status == "Cancelled":
+            self._fail(row, now, "cancelled in Lingarr")
+        elif status == "Interrupted":
+            self._retry(row, now, "interrupted by a Lingarr restart", count=True)
+        else:
+            match classify(request.error):
+                case "permanent":
+                    self._fail(row, now, "no Lingarr service supports this language pair")
+                case "backend":
+                    self._retry(row, now, SERVICES_FAILED)
+                    return "backend"
+                case "item":
+                    self._retry(row, now, "failed in Lingarr", count=True)
+        return ""
+
+    def _waiting_for_index(self, row: Translation, now: float) -> Outcome:
+        if now - row.changed_at >= INDEX_SECONDS:
+            self._retry(row, now, "translated but not indexed by Bazarr", count=True)
+        return ""
+
+    def _retry(self, row: Translation, now: float, reason: str, *, count: bool = False) -> None:
+        attempts = row.attempts + count
+        if attempts >= MAX_ATTEMPTS:
+            self._fail(row, now, f"gave up after {attempts} attempts · {reason}")
+            return
+        # Backend failures wait for the breaker, not for a per-item delay.
+        wait = backoff.delay(attempts, backoff.RETRY_BASE, backoff.RETRY_CAP) if count else 0
+        with self.db:
+            self._write(
+                replace(
+                    row,
+                    state="retry",
+                    attempts=attempts,
+                    changed_at=now,
+                    ready_at=now + wait,
+                    reason=reason,
+                )
+            )
+        logger.info(
+            "%s · %s %d · %s translation retry %s · %s",
+            self.instance,
+            row.ref.kind,
+            row.ref.id,
+            row.language,
+            f"in {round(wait / 60)}m" if count else "when the backend recovers",
+            reason,
+        )
+
+    def _fail(self, row: Translation, now: float, reason: str) -> None:
+        with self.db:
+            self._write(replace(row, state="failed", changed_at=now, reason=reason))
+        logger.warning(
+            "%s · %s %d · %s translation stopped · %s · retry with --forget-translation",
+            self.instance,
+            row.ref.kind,
+            row.ref.id,
+            row.language,
+            reason,
+        )
+
+    # Circuit breaker for the instance's translation backend.
+
+    def breaker(self) -> Breaker:
+        row = cast(
+            "tuple[BreakerState, int, int, float, str | None] | None",
+            self.db.execute(
+                "SELECT state, failures, opens, ready_at, reason FROM breakers WHERE instance=?",
+                (self.instance,),
+            ).fetchone(),
+        )
+        return CLOSED if row is None else Breaker(*row)
+
+    def _save(self, breaker: Breaker) -> None:
+        with self.db:
+            _ = self.db.execute(
+                """INSERT INTO breakers VALUES (?,?,?,?,?,?) ON CONFLICT(instance) DO UPDATE SET
+                state=excluded.state, failures=excluded.failures, opens=excluded.opens,
+                ready_at=excluded.ready_at, reason=excluded.reason""",
+                (
+                    self.instance,
+                    breaker.state,
+                    breaker.failures,
+                    breaker.opens,
+                    breaker.ready_at,
+                    breaker.reason,
+                ),
+            )
+
+    def failure(self, now: float, reason: str) -> None:
+        breaker = self.breaker()
+        if breaker.state == "open":
+            return
+        failures = breaker.failures + 1
+        if breaker.state == "closed" and failures < BREAKER_THRESHOLD:
+            self._save(replace(breaker, failures=failures, reason=reason))
+            return
+        opens = breaker.opens + 1
+        wait = backoff.delay(opens, backoff.PROBE_BASE, backoff.PROBE_CAP)
+        self._save(Breaker("open", failures, opens, now + wait, reason))
+        logger.warning(
+            "%s · translation backend failing · %s · translations paused · next probe in %dm",
+            self.instance,
+            reason,
+            round(wait / 60),
+        )
+
+    def success(self) -> None:
+        breaker = self.breaker()
+        if breaker.state != "closed":
+            logger.info("%s · translation backend recovered · translations resume", self.instance)
+        if breaker != CLOSED:
+            self._save(CLOSED)
+
+    def admit(self, now: float) -> bool:
+        """Whether a translation may be sent now. When half-open, admits one probe."""
+        breaker = self.breaker()
+        if breaker.state == "closed":
+            return True
+        if now < breaker.ready_at:
+            return False
+        # The cooldown, or an unfinished probe, has expired. One real request is the
+        # only probe that covers every backend, and it fails fast while one is down.
+        self._save(replace(breaker, state="probing", ready_at=now + PROBE_SECONDS))
+        logger.info("%s · probing the translation backend with one request", self.instance)
+        return True

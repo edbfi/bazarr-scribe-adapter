@@ -6,14 +6,15 @@ import logging
 import os
 import sqlite3
 import time
-from contextlib import closing
+from contextlib import AsyncExitStack, closing
 from typing import TYPE_CHECKING
 
 import httpx
 
+from bazarr_scribe_adapter.automation import lifecycle, queue
 from bazarr_scribe_adapter.automation.client import Bazarr
+from bazarr_scribe_adapter.automation.lingarr import Lingarr
 from bazarr_scribe_adapter.automation.models import Ref
-from bazarr_scribe_adapter.automation.queue import initialize
 from bazarr_scribe_adapter.automation.worker import UNSENT, Worker, failure_summary, plan_summary
 from bazarr_scribe_adapter.settings import STATE_DIR
 from bazarr_scribe_adapter.storage.jobs import connect
@@ -70,7 +71,8 @@ async def _lead(config: Settings) -> None:
                 + "and default translation sources"
             )
         with closing(connect()) as db:
-            initialize(db)
+            queue.initialize(db)
+            lifecycle.initialize(db)
             _ = db.execute("PRAGMA busy_timeout=100")
             kinds: tuple[Kind, ...] = ("episode", "movie")
             schedule: list[tuple[Instance, Kind]] = [
@@ -93,19 +95,54 @@ async def _scan(config: Settings, instance: Instance, kind: Kind, db: sqlite3.Co
         key = (await asyncio.to_thread(instance.key_file.read_text, encoding="utf-8")).strip()
         if not key or not key.isascii() or not key.isprintable():
             raise ValueError("invalid Bazarr key")
-        async with httpx.AsyncClient(
-            base_url=instance.url + "/api/",
-            headers={"X-API-KEY": key},
-            timeout=httpx.Timeout(90, connect=5),
-            trust_env=False,
-        ) as client:
+        async with AsyncExitStack() as stack:
+            client = await stack.enter_async_context(
+                httpx.AsyncClient(
+                    base_url=instance.url + "/api/",
+                    headers={"X-API-KEY": key},
+                    timeout=httpx.Timeout(90, connect=5),
+                    trust_env=False,
+                )
+            )
             worker = Worker(config, instance, Bazarr(client), db)
+            if config.mode != "dry-run":
+                await _connect_lingarr(worker, stack)
             await scan(worker, kind)
     except Exception as exc:
         # Isolate a broken instance without losing this pass's grant rotation.
         logger.warning("%s · %s scan deferred · %s", instance.name, kind, failure_summary(exc))
     # A late reconciliation error cannot undo a grant already committed.
     return worker is not None and worker.granted
+
+
+async def _connect_lingarr(worker: Worker, stack: AsyncExitStack) -> None:
+    """Read Lingarr with the address and key Bazarr itself uses."""
+    try:
+        translator = await worker.api.translator()
+    except UNSENT:
+        raise
+    except (httpx.HTTPError, ValueError) as exc:
+        # Assume Lingarr, which the worker supports, but treat it as unreadable.
+        worker.uses_lingarr = True
+        logger.warning(
+            "%s · cannot read Bazarr's translator settings · %s",
+            worker.instance.name,
+            failure_summary(exc),
+        )
+        return
+    worker.uses_lingarr = translator is not None
+    if translator is None:
+        return
+    url = worker.instance.lingarr_url or str(translator.url)
+    client = await stack.enter_async_context(
+        httpx.AsyncClient(
+            base_url=url + "/api/",
+            headers={"X-Api-Key": translator.token} if translator.token else {},
+            timeout=httpx.Timeout(30, connect=5),
+            trust_env=False,
+        )
+    )
+    worker.lingarr = Lingarr(client)
 
 
 async def scan(worker: Worker, kind: Kind) -> None:
@@ -117,7 +154,12 @@ async def scan(worker: Worker, kind: Kind) -> None:
             break
 
     wanted = list(dict.fromkeys(wanted))
-    pending = worker.queue.schedule(kind, wanted) if worker.config.mode != "dry-run" else set[Ref]()
+    pending = set[Ref]()
+    if worker.config.mode != "dry-run":
+        worker.queue.schedule(kind, wanted)
+        # Tracked translations are reconciled even after they leave Wanted.
+        pending = worker.lifecycle.outstanding(kind)
+        await worker.observe()
     count = attempts = 0
     for offset in range(0, len(wanted), PAGE):
         if attempts >= BATCH:
@@ -138,17 +180,10 @@ async def scan(worker: Worker, kind: Kind) -> None:
                     "%s · action deferred · %s", worker.label(item.ref), failure_summary(exc)
                 )
             count += 1
-    outstanding = list(pending)
+    outstanding = sorted(pending, key=lambda ref: ref.id)
     for offset in range(0, len(outstanding), PAGE):
         for item in await worker.api.items(outstanding[offset : offset + PAGE]):
             _ = await worker.process(item, 0)
-    if worker.config.mode != "dry-run":
-        for mid, language in worker.queue.overdue(kind, time.time()):
-            logger.warning(
-                "%s · %s translation or extraction pending · check Bazarr jobs",
-                worker.label(Ref(kind, mid)),
-                language,
-            )
     if worker.config.mode == "dry-run":
         # One line per pass. Per-item plans are logged at DEBUG.
         logger.info(
@@ -159,6 +194,8 @@ async def scan(worker: Worker, kind: Kind) -> None:
             plan_summary(worker.planned),
         )
         return
+    # Only after the index is reconciled, so a finished job is not mistaken for a lost one.
+    worker.lifecycle.settle(kind, worker.seen, time.time())
     logger.debug(
         "%s · %ss · inspected %d · attempted %d", worker.instance.name, kind, count, attempts
     )

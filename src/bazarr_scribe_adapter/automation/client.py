@@ -1,19 +1,31 @@
 """Bazarr's Wanted, provider selection and subtitle translation HTTP contracts."""
 
 import logging
-from dataclasses import dataclass
+import re
+from collections import Counter
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, cast
+
+import httpx
 
 from bazarr_scribe_adapter.automation import models
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    import httpx
-
     from bazarr_scribe_adapter.automation.models import Item, Kind, Ref, Row, Subtitle
 
 logger = logging.getLogger(__name__)
+# Bazarr names translation jobs after their language pair only, in upper case.
+_TRANSLATION_JOB = re.compile(r"(?:Translating|Extracting and translating) from (\S+) to (\S+)")
+
+
+@dataclass(frozen=True)
+class Translator:
+    """Where Bazarr sends translations, from its translator settings."""
+
+    url: httpx.URL
+    token: str = field(repr=False)
 
 
 def _accepted(response: httpx.Response) -> None:
@@ -28,7 +40,7 @@ class Bazarr:
 
     client: httpx.AsyncClient
 
-    async def _get(self, path: str, params: Mapping[str, int | list[int]]) -> Row:
+    async def _get(self, path: str, params: Mapping[str, int | list[int]] | None = None) -> Row:
         response = await self.client.get(path, params=params)
         _ = response.raise_for_status()
         payload = cast("object", response.json())
@@ -111,3 +123,54 @@ class Bazarr:
             data["path"] = source.path
         response = await self.client.patch("subtitles", params={"action": "translate"}, data=data)
         _accepted(response)
+
+    async def translation_jobs(self) -> Counter[tuple[str, str]]:
+        """Pending and running translation jobs by (source, target) language."""
+        counts = Counter[tuple[str, str]]()
+        for row in models.rows((await self._get("system/jobs")).get("data")):
+            name = row.get("job_name")
+            status = row.get("status")
+            if not isinstance(name, str) or not isinstance(status, str):
+                raise ValueError("invalid Bazarr job")
+            match = _TRANSLATION_JOB.match(name)
+            if match and status in ("pending", "running"):
+                counts[match[1].lower(), match[2].lower()] += 1
+        return counts
+
+    async def provider_status(self, name: str) -> tuple[str, str] | None:
+        """An enabled provider's throttle reason ("Good" when usable) and retry text."""
+        for row in models.rows((await self._get("providers")).get("data")):
+            if row.get("name") == name:
+                status = row.get("status")
+                retry = row.get("retry")
+                if not isinstance(status, str) or not status or not isinstance(retry, str):
+                    raise ValueError("invalid Bazarr provider status")
+                return status, retry
+        return None
+
+    async def translator(self) -> Translator | None:
+        """Lingarr's address and key as Bazarr uses them, or None for another translator."""
+        # The settings response includes every stored credential. Read only these fields.
+        section = (await self._get("system/settings")).get("translator")
+        if not models.is_row(section):
+            raise ValueError("invalid Bazarr translator settings")
+        if section.get("translator_type") != "lingarr":
+            return None
+        url = section.get("lingarr_url")
+        token = section.get("lingarr_token")
+        if not isinstance(url, str) or not isinstance(token, str):
+            raise ValueError("invalid Bazarr Lingarr settings")
+        try:
+            address = httpx.URL(url.strip().rstrip("/"))
+        except httpx.InvalidURL:
+            raise ValueError("invalid Bazarr Lingarr URL") from None
+        token = token.strip()
+        if (
+            address.scheme not in ("http", "https")
+            or not address.host
+            or address.userinfo
+            or not token.isascii()
+            or not token.isprintable()
+        ):
+            raise ValueError("invalid Bazarr Lingarr settings")
+        return Translator(address, token)
