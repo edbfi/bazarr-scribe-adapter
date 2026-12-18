@@ -93,19 +93,16 @@ through Bazarr again, and Bazarr ignores a request that matches one it has queue
 Retries wait 5 minutes, then double up to 6 hours, with jitter. After 8 failures of its
 own, a target stops and is reported. Three backend failures in a row pause translation
 for the whole instance. Each of them costs its target an attempt, like any failure while
-translation runs. After 5 minutes, then up to an hour between probes, the worker sends
-one request. When a translation succeeds, translation resumes. Probes go to targets that
-have not failed with the backend first, then take turns, starting with the target that
-failed longest ago. Failed probes cost no retry while they back off. Once they are
-hourly, each failed probe costs its target one and that target's own retry delay, so
-subtitles that always fail stop after 8 each instead of probing forever. A long outage
-can stop good targets the same way. When the backend recovers, each of them gets one
-more attempt, and only failing again stops it for good. The worker sees a recovery only
-when a probe succeeds, so if an outage stopped every missing target, nothing is left to
-probe until new media arrives or `--forget-translation` clears one. Jobs that Bazarr
-loses before Lingarr records them also count as backend failures, so a Bazarr restart
-can pause translation until the next probe. Settled targets of media removed from Bazarr
-are forgotten.
+translation runs, so a subtitle that fails while others translate still stops. While
+translation is paused, failures are the outage's and cost nothing. After 5 minutes, then
+up to an hour between probes, the worker sends one request. When a translation succeeds,
+translation resumes and every target the outage held back is due again. Probes go to
+targets that have not failed with the backend first, then take turns, starting with the
+target that failed longest ago. However long an outage lasts, the targets it holds back
+stay to probe it, at one request an hour, and no operator has to restart them. Jobs that
+Bazarr loses before Lingarr records them also count as backend failures, so a Bazarr
+restart can pause translation until the next probe. Settled targets of media removed
+from Bazarr are forgotten.
 
 At most `max_translations` translations are queued or running at once per instance.
 The count includes requests Lingarr is running for anyone else. Bazarr runs only a few

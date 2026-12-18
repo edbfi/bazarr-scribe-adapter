@@ -1,3 +1,4 @@
+import itertools
 import sqlite3
 import unittest
 from collections import Counter
@@ -244,61 +245,49 @@ class LifecycleTests(unittest.TestCase):
         self.send(EPISODE, 30_000)
         self.assertEqual([r.reason for r in self.rows.rows()], [None])
 
-    def test_subtitles_that_always_fail_stop_even_when_they_take_turns(self) -> None:
+    def test_an_outage_stops_no_target_however_long_it_lasts(self) -> None:
         for _ in range(lifecycle.BREAKER_THRESHOLD):
             self.rows.failure(0, "down")
         error = "All configured batch translation services failed."
-        sent = 0
-        for item in [EPISODE, MOVIE] * 20:
-            row = self.rows.get(item.ref, "da")
-            if row is not None and row.state == "failed":
-                continue
-            now = max(self.rows.breaker().ready_at, row.ready_at if row else 0) + 1
+        sent: list[float] = []
+        # Two days of probes that all fail, the two targets taking turns.
+        for number, item in enumerate([EPISODE, MOVIE] * 30, 1):
+            now = self.rows.breaker().ready_at
+            self.assertFalse(self.rows.admit(now - 1))
             self.assertTrue(self.rows.admit(now))
             self.send(item, now)
-            sent += 1
-            failed = replace(running(sent, item), status="Failed", error=error)
+            sent.append(now)
+            failed = replace(running(number, item), status="Failed", error=error)
             self.rows.settle(Observation(Counter(), [failed], 0, now + 1), now + 1)
-        self.assertEqual(
-            [(r.state, r.attempts) for r in self.rows.rows()],
-            [("failed", lifecycle.MAX_ATTEMPTS)] * 2,
-        )
-        # The probes that waited 5, 10, 20 and 40 minutes are free. Hourly ones cost one.
-        self.assertEqual(sent, 4 + 2 * lifecycle.MAX_ATTEMPTS)
+        # Probes wait 5, 10, 20 and 40 minutes, then an hour each, forever.
+        waits = [round(b - a) for a, b in itertools.pairwise(sent)]
+        self.assertEqual(waits[:4], [601, 1201, 2401, 3601])
+        self.assertEqual(set(waits[4:]), {3601})
+        # Failures while the breaker is open are the outage's. No target runs out.
+        self.assertEqual([(r.state, r.attempts) for r in self.rows.rows()], [("retry", 0)] * 2)
+        self.rows.success()
+        self.assertEqual([(r.state, r.ready_at) for r in self.rows.rows()], [("retry", 0)] * 2)
 
-    def test_targets_an_outage_stopped_get_one_more_attempt_on_recovery(self) -> None:
-        for _ in range(lifecycle.BREAKER_THRESHOLD):
-            self.rows.failure(0, "down")
+    def test_subtitles_that_always_fail_stop_while_other_translations_succeed(self) -> None:
         error = "All configured batch translation services failed."
-        sent = 0
         now = 0.0
-        row = None
-        while sent < 40 and (row is None or row.state != "failed"):
-            now = max(self.rows.breaker().ready_at, row.ready_at if row else 0) + 1
+        for number in range(1, 40, 2):
+            row = self.rows.get(EPISODE.ref, "da")
+            if row is not None and row.state == "failed":
+                break
+            now = max(now, row.ready_at if row else 0) + 1
             self.assertTrue(self.rows.admit(now))
             self.send(EPISODE, now)
-            sent += 1
-            failed = replace(running(sent, EPISODE), status="Failed", error=error)
-            self.rows.settle(Observation(Counter(), [failed], 0, now + 1), now + 1)
-            row = self.rows.get(EPISODE.ref, "da")
-        assert row is not None
-        self.assertEqual((row.state, row.reason), ("failed", lifecycle.OUTAGE))
-        # Another target proves the backend works again.
-        self.rows.success()
+            self.send(MOVIE, now)
+            failed = replace(running(number, EPISODE), status="Failed", error=error)
+            done = replace(running(number + 1, MOVIE), status="Completed")
+            self.rows.settle(Observation(Counter(), [failed, done], 0, now + 1), now + 1)
         row = self.rows.get(EPISODE.ref, "da")
         assert row is not None
-        self.assertEqual((row.state, row.ready_at, row.reason), ("retry", 0, lifecycle.REVIVED))
-        # It fails once more, even in a new outage, so it stops for good.
-        self.send(EPISODE, now + 10)
-        for _ in range(lifecycle.BREAKER_THRESHOLD):
-            self.rows.failure(now + 10, "down")
-        failed = replace(running(sent + 1, EPISODE), status="Failed", error=error)
-        self.rows.settle(Observation(Counter(), [failed], 0, now + 11), now + 11)
-        self.rows.success()
-        row = self.rows.get(EPISODE.ref, "da")
-        assert row is not None
-        self.assertEqual(row.state, "failed")
-        self.assertNotEqual(row.reason, lifecycle.OUTAGE)
+        self.assertEqual((row.state, row.attempts), ("failed", lifecycle.MAX_ATTEMPTS))
+        assert row.reason is not None
+        self.assertTrue(row.reason.startswith("gave up after 8 attempts"))
+        self.assertEqual(self.rows.breaker().state, "closed")
 
     def test_a_resend_lingarr_answers_from_its_store_is_not_a_backend_failure(self) -> None:
         # Lingarr translated it before. A resend reuses that without a new request.

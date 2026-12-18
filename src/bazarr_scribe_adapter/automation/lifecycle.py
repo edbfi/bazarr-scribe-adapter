@@ -29,9 +29,6 @@ UNREACHABLE = "lost while Lingarr was unreachable"
 LOST = "lost before reaching Lingarr"
 # Failures that may be the backend's rather than the subtitle's. They feed the breaker.
 BACKEND = (SERVICES_FAILED, UNREACHABLE, LOST)
-# A target its retries ran out on while the breaker was open. It gets one more on recovery.
-OUTAGE = "stopped during a backend outage"
-REVIVED = "one more attempt after the backend recovered"
 UNINDEXED = "translated but not indexed by Bazarr"
 ACTIVE = ("Pending", "InProgress")
 # Bazarr renames a running embedded translation while it extracts, so its pair is unknown.
@@ -39,7 +36,8 @@ ANY_PAIR = ("*", "*")
 # Requested from Bazarr and not yet finished in Lingarr.
 IN_FLIGHT: tuple[State, ...] = ("queued", "running")
 # Give up on an item after this many failures of its own. Library-wide failures, such as
-# a translation backend outage, pause every item through the breaker instead.
+# a translation backend outage, pause every item through the breaker instead. Once it is
+# open they cost no attempt, so a long outage cannot run targets out and leave none to probe.
 MAX_ATTEMPTS = 8
 # Bazarr enqueues before it acknowledges, but allow it a moment before calling a job lost.
 SETTLE_SECONDS = 120
@@ -588,17 +586,11 @@ class Lifecycle:
         ``start`` is the breaker as the pass found it.
         """
         self.failure(now, reason)
-        closed = start.state == "closed"
         # While other requests succeed, the failure is this subtitle's, even one that opens
-        # the breaker. Probes are free while they back off. Once they are hourly, each failed
-        # probe costs its target an attempt, so subtitles that always fail cannot probe
-        # forever, alone or in turn.
-        count = closed or (
-            start.state == "probing"
-            and backoff.capped(start.opens, backoff.PROBE_BASE, backoff.PROBE_CAP)
-        )
-        stopped = None if closed else OUTAGE
-        self._retry(row, now, reason, count=count, stopped=stopped)
+        # the breaker, so subtitles that always fail stop. Once it is open, failures are the
+        # outage's and cost nothing: the breaker sends at most one probe an hour, taking
+        # turns, and a target the outage cannot stop is still there to see the recovery.
+        self._retry(row, now, reason, count=start.state == "closed")
 
     def _waiting_for_index(self, row: Translation, now: float) -> None:
         if now - row.changed_at >= INDEX_SECONDS:
@@ -611,14 +603,10 @@ class Lifecycle:
         reason: str,
         *,
         count: bool = False,
-        stopped: str | None = None,
     ) -> None:
-        # A target revived after an outage stops on its next failure, whatever its cause.
-        if row.attempts >= MAX_ATTEMPTS:
-            stopped = None
         row = replace(row, attempts=row.attempts + count, changed_at=now)
         if row.attempts >= MAX_ATTEMPTS:
-            self._fail(row, now, stopped or f"gave up after {row.attempts} attempts · {reason}")
+            self._fail(row, now, f"gave up after {row.attempts} attempts · {reason}")
             return
         # Backend failures wait for the breaker, not for a per-item delay.
         wait = backoff.delay(row.attempts, backoff.RETRY_BASE, backoff.RETRY_CAP) if count else 0
@@ -698,18 +686,12 @@ class Lifecycle:
         breaker = self.breaker()
         if breaker.state != "closed":
             logger.info("%s · translation backend recovered · translations resume", self.instance)
-            # Targets held back by the outage need not wait out their own delay. Those it
-            # stopped get one more attempt. Failing again with the breaker closed stops them.
+            # Targets held back by the outage need not wait out their own delay.
             with self.db:
                 _ = self.db.execute(
                     "UPDATE translations SET ready_at=0 WHERE instance=? AND state='retry' "
                     + f"AND reason IN ({','.join('?' * len(BACKEND))})",
                     (self.instance, *BACKEND),
-                )
-                _ = self.db.execute(
-                    "UPDATE translations SET state='retry', attempts=?, ready_at=0, reason=? "
-                    + "WHERE instance=? AND state='failed' AND reason=?",
-                    (MAX_ATTEMPTS, REVIVED, self.instance, OUTAGE),
                 )
         if breaker != CLOSED:
             self._save(CLOSED)

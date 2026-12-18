@@ -11,11 +11,6 @@ PROBE_BASE = 300.0
 PROBE_CAP = 3600.0
 
 
-def capped(attempt: int, base: float, cap: float) -> bool:
-    """Whether retry number ``attempt`` waits the full cap."""
-    return math.ldexp(base, min(max(attempt - 1, 0), 32)) >= cap
-
-
 def delay(attempt: int, base: float, cap: float) -> float:
     """Wait before retry number ``attempt`` (1 for the first retry)."""
     ceiling = min(cap, math.ldexp(base, min(max(attempt - 1, 0), 32)))

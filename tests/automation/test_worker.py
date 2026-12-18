@@ -1,9 +1,11 @@
 import hashlib
 import io
+import itertools
 import json
 import os
 import tempfile
 import unittest
+from collections import Counter
 from contextlib import AsyncExitStack, closing
 from dataclasses import replace
 from functools import partial
@@ -27,6 +29,7 @@ from bazarr_scribe_adapter.storage import budget, detections, jobs
 
 if TYPE_CHECKING:
     import sqlite3
+    from collections.abc import Callable
 
 VIDEO = "/library/episode.mkv"
 SOURCE = "/library/episode.tr.srt"
@@ -895,6 +898,113 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         # Hours later, no other target is due, so the failed probe's target probes again.
         await self.scan("translate", 20_000)
         self.assertEqual(len(self.translations), 2)
+
+    async def passes(
+        self, start: float, end: float, outcome: Callable[[str], tuple[str, str | None]]
+    ) -> list[tuple[float, str]]:
+        """Pass every 15 minutes. Bazarr runs each queued job right after a pass.
+
+        Returns each translation requested, with when.
+        """
+        sent: list[tuple[float, str]] = []
+        at = start
+        while at < end:
+            before = len(self.translations)
+            await self.scan("translate", at)
+            sent += [(at, target) for _, target in self.translations[before:]]
+            for job in list(self.jobs):
+                target = cast("str", job["job_name"]).split()[-3].lower()
+                self.run_job(target, *outcome(target))
+            at += 900
+        return sent
+
+    async def test_a_long_outage_stops_no_target_and_recovery_resumes_them_all(self) -> None:
+        self.indexed = ("tr",)
+        self.missing = ("da", "en", "ur")
+        self.targets = ()
+        down = ("Failed", "All configured batch translation services failed.")
+        _ = await self.passes(1000, 1001, lambda _: down)
+        # The night-long outage, and then some: two days of failures.
+        day = 86_400
+        sent = await self.passes(1900, 1900 + 2 * day, lambda _: down)
+        self.assertEqual(self.breaker(), "open")
+        # The failures that opened the breaker cost one attempt each, and nothing after them.
+        self.assertEqual(self.tracked(), dict.fromkeys(("da", "en", "ur"), ("retry", 1)))
+        # One probe at a time, an hour apart after the first four, taking turns.
+        times = [at for at, _ in sent]
+        self.assertEqual(len(times), len(set(times)))
+        self.assertTrue(all(b - a >= 3600 for a, b in itertools.pairwise(times[4:])))
+        self.assertGreaterEqual(len(sent), 40)
+        turns = Counter(target for _, target in sent)
+        self.assertEqual(set(turns), {"da", "en", "ur"})
+        self.assertLessEqual(max(turns.values()) - min(turns.values()), 1)
+        # The backend comes back. The next probe sees it, and the rest follow at once.
+        end = 1900 + 2 * day
+        sent = await self.passes(end, end + 4 * 3600, lambda _: ("Completed", None))
+        self.assertEqual(self.breaker(), "closed")
+        self.assertEqual((self.missing, self.tracked()), ((), {}))
+        self.assertEqual(len(sent), 3)
+        self.assertEqual(sent[1][0], sent[2][0])
+
+    async def test_a_sole_target_one_attempt_from_its_limit_survives_a_long_outage(self) -> None:
+        self.indexed = ("tr",)
+        self.missing = ("da",)
+        with closing(jobs.connect()) as db:
+            lifecycle.initialize(db)
+            for _ in range(lifecycle.BREAKER_THRESHOLD):
+                lifecycle.Lifecycle(db, INSTANCE.name).failure(0, "down")
+        down = ("Failed", "All configured batch translation services failed.")
+        _ = await self.passes(1000, 1001, lambda _: down)
+        with closing(jobs.connect()) as db, db:
+            _ = db.execute("UPDATE translations SET attempts=?", (lifecycle.MAX_ATTEMPTS - 1,))
+        sent = await self.passes(1900, 1900 + 86_400, lambda _: down)
+        self.assertGreaterEqual(len(sent), 20)
+        self.assertEqual(
+            (self.breaker(), self.tracked()),
+            ("open", {"da": ("retry", lifecycle.MAX_ATTEMPTS - 1)}),
+        )
+        end = 1900 + 86_400
+        sent = await self.passes(end, end + 2 * 3600, lambda _: ("Completed", None))
+        self.assertEqual(len(sent), 1)
+        self.assertEqual((self.breaker(), self.missing, self.tracked()), ("closed", (), {}))
+
+    async def test_a_poisoned_target_stops_without_holding_the_breaker(self) -> None:
+        self.indexed = ("tr",)
+        self.missing = ("da", "en", "ur")
+        self.targets = ()
+        poisoned = Item(Ref("episode", 7, 3), VIDEO, ("tr",), ("da",), (Subtitle("tr", SOURCE, 1),))
+        with closing(jobs.connect()) as db:
+            lifecycle.initialize(db)
+            rows = lifecycle.Lifecycle(db, INSTANCE.name)
+            # Danish always fails as if the backend were down. Its last failure opened the
+            # breaker, one attempt short of its limit.
+            _ = rows.send(
+                poisoned, poisoned.subtitles[0], "da", 0, lifecycle.Observation(None, [], 0)
+            )
+            rows.refused(poisoned.ref, "da", 0, lifecycle.SERVICES_FAILED)
+            with db:
+                _ = db.execute(
+                    "UPDATE translations SET attempts=?, ready_at=0",
+                    (lifecycle.MAX_ATTEMPTS - 1,),
+                )
+            for _ in range(lifecycle.BREAKER_THRESHOLD):
+                rows.failure(0, "down")
+
+        def outcome(target: str) -> tuple[str, str | None]:
+            if target == "da":
+                return "Failed", "All configured batch translation services failed."
+            return "Completed", None
+
+        sent = await self.passes(1000, 1000 + 86_400, outcome)
+        # A healthy target takes the probe, and the rest go once it succeeds.
+        self.assertEqual(sent, [(1000, "en"), (1900, "da"), (1900, "ur")])
+        # Danish failed beside a translation, so that failure was its own, and its last.
+        with closing(jobs.connect()) as db:
+            row = lifecycle.Lifecycle(db, INSTANCE.name).get(poisoned.ref, "da")
+        assert row is not None and row.reason is not None
+        self.assertEqual((row.state, row.attempts), ("failed", lifecycle.MAX_ATTEMPTS))
+        self.assertTrue(row.reason.startswith("gave up"))
+        self.assertEqual((self.breaker(), self.missing), ("closed", ("da",)))
 
     async def test_a_running_request_is_followed_even_without_a_free_slot(self) -> None:
         self.indexed = ("tr",)
