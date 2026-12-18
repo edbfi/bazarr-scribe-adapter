@@ -253,16 +253,27 @@ def _bare(word: Word) -> str:
 
 
 def _stacks(words: Sequence[Word]) -> list[tuple[int, int]]:
-    """Return ``(first, last)`` of every two or more zero-length words back to back on one instant."""
+    """Return ``(first, last)`` of every two or more zero-length words back to back on one instant.
+
+    A stack spans at most one cluster window from its first word, so close stamps never
+    chain separate stacks into a wider one.
+    """
     found: list[tuple[int, int]] = []
     first: int | None = None
     for index, word in enumerate([*words, None]):
-        if word is not None and _zero_length(word):
+        if (
+            word is not None
+            and _zero_length(word)
+            and (
+                first is None
+                or word.start - words[first].start <= CLUSTER_WINDOW_SECONDS + ROUNDING_SECONDS
+            )
+        ):
             first = index if first is None else first
             continue
-        if first is not None:
-            found.extend(g for g in _instants(words, first, index - 1) if g[1] > g[0])
-        first = None
+        if first is not None and index - 1 > first:
+            found.append((first, index - 1))
+        first = index if word is not None and _zero_length(word) else None
     return found
 
 
@@ -309,7 +320,8 @@ def agree(
     ``other``: at least one in ``HEARD_ONE_IN`` of its words, and two if retiming spreads
     a repeat, starting within one cluster window of where the stack ends up. Each word
     of ``other`` vouches for one stack only, and none paired with a word ``words`` says
-    outside any stack. Agreeing on context alone, or on a repeat elsewhere, proves nothing.
+    outside any stack or piled up in a cluster fault of ``other``. Agreeing on context
+    alone, on a repeat elsewhere or on a loop proves nothing.
     """
     mine = [text for text, _ in itertools.groupby(map(_bare, words))]
     theirs = [text for text, _ in itertools.groupby(map(_bare, other))]
@@ -318,9 +330,17 @@ def agree(
     shared = {text for a, _, size in matcher.get_matching_blocks() for text in mine[a : a + size]}
     if matcher.ratio() < MIN_AGREEMENT or not shared - moved:
         return False
+    # A pileup that breaks the cluster rule is a loop, and a loop repeats anything.
+    piled = {
+        index
+        for first in range(len(other) - MAX_CLUSTER_WORDS + 1)
+        if other[first + MAX_CLUSTER_WORDS - 1].start - other[first].start <= CLUSTER_WINDOW_SECONDS
+        for index in range(first, first + MAX_CLUSTER_WORDS)
+    }
     heard: dict[str, list[float]] = {}
-    for word in other:
-        heard.setdefault(_bare(word), []).append(word.start)
+    for index, word in enumerate(other):
+        if index not in piled:
+            heard.setdefault(_bare(word), []).append(word.start)
     stacks = _stacks(words)
     inside = {index for first, last in stacks for index in range(first, last + 1)}
     said: dict[str, list[float]] = {}

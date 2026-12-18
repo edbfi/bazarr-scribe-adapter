@@ -389,6 +389,23 @@ class RetimeRuleTests(unittest.TestCase):
         unmoved = [*heard[:2], *(w for t in (3, 5, 7) for w in stack("Ah!", t, 7)), *heard[2:]]
         for theirs, expected in ((heard, False), (unmoved, True)):
             self.assertIs(agree(unmoved, theirs, {}), expected)
+        # A stack spans one cluster window from its first word: stamps 0.4 s apart do not
+        # chain stacks into one wider window that far-off repeats could vouch for.
+        around = [spoken("Gel", 0.0, 0.3), spoken("bak", 1.0, 1.3)]
+        after = [spoken("şimdi", 10.0, 10.3), spoken("git", 11.0, 11.3)]
+        chain = [*stack("Ah!", 8.0, 3), *stack("Ah!", 8.4, 1), *stack("Ah!", 8.8, 3)]
+        words = [*around, *chain, *after]
+        for theirs, expected in (
+            (stack("Ah!", 9.2, 3), False),
+            ([*stack("Ah!", 8.2, 2), *stack("Ah!", 8.8, 1)], True),
+        ):
+            self.assertIs(agree(words, [*around, *theirs, *after], {}), expected)
+        # The other model's own pileup, which breaks the cluster rule, vouches for nothing.
+        words = [*heard[:2], *stack("Bravo!", 2.5, 8), *heard[2:]]
+        spread = {2 + i: (2.0 + 0.125 * i, 2.125 + 0.125 * i) for i in range(8)}
+        for count, expected in ((MAX_CLUSTER_WORDS, False), (3, True)):
+            theirs = [*heard[:2], *stack("Bravo!", 2.5, count), *heard[2:]]
+            self.assertIs(agree(words, theirs, spread), expected)
         # Copies of the candidate's own spoken repeats beside the stack do not count.
         said = [spoken("dur,", 5.3 + 0.1 * i, 5.38 + 0.1 * i) for i in range(4)]
         words = [*heard[:2], *said, *stack("dur,", 7.3, 12), *heard[2:]]
