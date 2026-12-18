@@ -185,7 +185,7 @@ def test_automation_and_batching_share_one_verified_write() -> None:
         ("true", "1" * 11, {"max_batch_size": "100"}, "above 200"),
         ("true", "50", {}, None),
         ("true", "200", {}, None),
-        ("true", " +0150\n", {}, None),
+        ("true", " +0150\n\0", {}, None),
     ],
 )
 def test_batching_keeps_a_suitable_size_and_replaces_others(
@@ -220,6 +220,9 @@ def test_batching_follows_the_services_that_support_it() -> None:
         assert (plan.batch_support, plan.batching_ready) == ("none", True)
         assert not any("batch" in message.lower() for message in plan.warnings)
         assert not plan.with_batching().changes
+        # A batch-capable service missing settings cannot take over from Google.
+        server.services.insert(0, {**_SERVICE, "id": 7})
+        assert lingarr.plan(client).batch_support == "none"
         server.services.insert(0, dict(_SERVICE))
         plan = lingarr.plan(client)
         assert (plan.batch_support, plan.batching_ready) == ("some", False)
@@ -235,6 +238,10 @@ def test_batching_rechecks_before_writing_and_verifies_afterward() -> None:
     with server.client() as client:
         plan = lingarr.plan(client).with_batching()
         server.settings["max_batch_size"] = "120"
+        with pytest.raises(SetupError, match="changed"):
+            plan.apply(client)
+        # Same effective size, different stored value.
+        server.settings["max_batch_size"] = "-0"
         with pytest.raises(SetupError, match="changed"):
             plan.apply(client)
         server.settings["max_batch_size"] = "0"

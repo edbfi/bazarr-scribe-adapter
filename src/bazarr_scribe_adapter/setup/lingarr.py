@@ -37,6 +37,8 @@ class Plan:
     max_batch_size: int
     _url: httpx.URL = field(repr=False)
     _services: tuple[_Service, ...] = field(repr=False)
+    # The stored text, so drift between values with the same effective size is still caught.
+    _raw_batch_size: str = field(repr=False, default="")
     _disable_automation: bool = False
     _enable_batching: bool = False
 
@@ -46,8 +48,10 @@ class Plan:
 
     @property
     def batch_support(self) -> Literal["none", "some", "all"]:
-        capable = sum(s.provider.lower() in _BATCH_PROVIDERS for s in self._services)
-        return "none" if not capable else "all" if capable == len(self._services) else "some"
+        # Services missing settings cannot translate either way.
+        usable = [s for s in self._services if s.configured]
+        capable = sum(s.provider.lower() in _BATCH_PROVIDERS for s in usable)
+        return "none" if not capable else "all" if capable == len(usable) else "some"
 
     @property
     def batching_ready(self) -> bool:
@@ -182,13 +186,13 @@ class Plan:
                 "Lingarr did not confirm the update. Check its schedule and batch translation "
                 + "before retrying."
             )
+        resized = "max_batch_size" in updates
         expected = replace(
             self._inspected(),
             automation_enabled=self.automation_enabled and not self._disable_automation,
             batch_translation=self.batch_translation or self._enable_batching,
-            max_batch_size=(
-                self.proposed_batch_size if self._enable_batching else self.max_batch_size
-            ),
+            max_batch_size=self.proposed_batch_size if resized else self.max_batch_size,
+            _raw_batch_size=str(self.proposed_batch_size) if resized else self._raw_batch_size,
         )
         if plan(client) != expected:
             raise SetupError(
@@ -259,7 +263,7 @@ def _status(client: httpx.Client, provider: object, service_id: int) -> _Service
 def _batch_size(value: str) -> int:
     # Lingarr stores settings as strings and reads this one with int.TryParse, which allows
     # surrounding whitespace and a sign. Anything else falls back to 10,000 lines.
-    match = re.fullmatch(r"[\t-\r ]*([+-]?)0*([0-9]{1,10})[\t-\r ]*", value)
+    match = re.fullmatch(r"[\t-\r ]*([+-]?)0*([0-9]{1,10})[\t-\r ]*", value.rstrip("\0"))
     size = int(match[1] + match[2]) if match else None
     return size if size is not None and -(2**31) <= size < 2**31 else 10000
 
@@ -292,4 +296,5 @@ def plan(client: httpx.Client) -> Plan:
         _batch_size(batch_size),
         client.base_url,
         services,
+        batch_size,
     )
