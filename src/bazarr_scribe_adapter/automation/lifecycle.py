@@ -450,10 +450,16 @@ class Lifecycle:
             self._retry(row, now, reason, count=True)
 
     def throttled(self, ref: Ref, language: str, now: float) -> None:
-        """Bazarr queued nothing and asked for time. Retry at no cost, behind other probes."""
+        """Bazarr queued nothing and asked for time. Retry at no cost, behind other probes.
+
+        Nothing was tried, so even a target past its attempts is due again at once.
+        """
         row = self.get(ref, language)
         if row is not None:
-            self._retry(row, now, THROTTLED)
+            with self.db:
+                self._write(
+                    replace(row, state="retry", changed_at=now, ready_at=now, reason=THROTTLED)
+                )
 
     def settle(self, seen: Observation, now: float) -> None:
         """Advance in-flight rows from what Bazarr and Lingarr reported.

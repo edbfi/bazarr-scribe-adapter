@@ -1052,9 +1052,24 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.indexed = ("tr",)
         self.missing = ("da", "en")
         self.targets = ()
+        with closing(jobs.connect()) as db:
+            lifecycle.initialize(db)
+            rows = lifecycle.Lifecycle(db, INSTANCE.name)
+            item = Item(Ref("episode", 7, 3), VIDEO, ("tr",), ("da",), (Subtitle("tr", SOURCE, 1),))
+            # Danish is on its daily retry, past its attempts.
+            _ = rows.send(item, item.subtitles[0], "da", 0, lifecycle.Observation(None, [], 0))
+            with db:
+                _ = db.execute(
+                    "UPDATE translations SET state='retry', attempts=?, ready_at=0",
+                    (lifecycle.MAX_ATTEMPTS,),
+                )
         self.refuse = 429
         await self.scan("translate", 1000, kinds=("episode",))
-        self.assertEqual((len(self.translations), self.tracked()), (1, {"da": ("retry", 0)}))
+        # Nothing was tried, so it is due again at no cost.
+        self.assertEqual(
+            (len(self.translations), self.tracked()),
+            (1, {"da": ("retry", lifecycle.MAX_ATTEMPTS)}),
+        )
         # Another scan of the instance in the same pass sends nothing, even once Bazarr
         # would take it.
         self.refuse = None
