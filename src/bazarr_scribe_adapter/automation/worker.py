@@ -169,7 +169,7 @@ class Worker:
                 active = await self.lingarr.active()
             except (httpx.HTTPError, ValueError) as exc:
                 logger.warning("%s · cannot read Lingarr · %s", name, failure_summary(exc))
-        self.seen = Observation(jobs, requests, active, at, queue, sources)
+        self.seen = Observation(jobs, requests, active, at, queue, sources, self.uses_lingarr)
 
     def plan(self) -> None:
         """Set this pass's translation capacity once finished work is reconciled."""

@@ -69,6 +69,21 @@ class LifecycleTests(unittest.TestCase):
         self.rows.settle(Observation(Counter(), [cancelled], 0, 1000), 5000)
         self.assertEqual(self.states(), {"episode": "queued"})
 
+    def test_a_request_bazarr_no_longer_runs_covers_no_queued_job(self) -> None:
+        self.send(EPISODE, 100)
+        self.send(MOVIE, 200)
+        # Bazarr restarted. Lingarr still runs the episode, and the movie waits in Bazarr.
+        seen = Observation(Counter({("tr", "da"): 1}), [running(1, EPISODE)], 1, 1000)
+        self.rows.settle(seen, 1000)
+        self.assertEqual(self.states(), {"episode": "running", "movie": "queued"})
+
+    def test_without_lingarr_a_job_that_ended_unindexed_is_the_targets_failure(self) -> None:
+        self.send(EPISODE, 100)
+        self.rows.settle(Observation(Counter(), (), 0, 1000, lingarr=False), 1000)
+        row = self.rows.get(EPISODE.ref, "da")
+        assert row is not None
+        self.assertEqual((row.state, row.attempts, self.rows.breaker().failures), ("retry", 1, 0))
+
     def test_running_extraction_covers_an_embedded_translation(self) -> None:
         self.send(EPISODE, 100)
         self.rows.settle(Observation(Counter({ANY_PAIR: 1}), [], 0, 1000), 1000)
@@ -245,8 +260,8 @@ class LifecycleTests(unittest.TestCase):
             [(r.state, r.attempts) for r in self.rows.rows()],
             [("failed", lifecycle.MAX_ATTEMPTS)] * 2,
         )
-        # Three probes back off to hourly for free. From then on each costs an attempt.
-        self.assertEqual(sent, 3 + 2 * lifecycle.MAX_ATTEMPTS)
+        # The probes that waited 5, 10, 20 and 40 minutes are free. Hourly ones cost one.
+        self.assertEqual(sent, 4 + 2 * lifecycle.MAX_ATTEMPTS)
 
     def test_targets_an_outage_stopped_get_one_more_attempt_on_recovery(self) -> None:
         for _ in range(lifecycle.BREAKER_THRESHOLD):

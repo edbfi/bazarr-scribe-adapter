@@ -85,7 +85,11 @@ def pipeline_status(db: sqlite3.Connection, instances: Iterable[str]) -> dict[st
                     "state": row.state,
                     "attempts": row.attempts,
                     "since": _time(row.changed_at),
-                    **({"next_retry": _time(row.ready_at)} if row.state == "retry" else {}),
+                    **(
+                        {"next_retry": _time(row.ready_at)}
+                        if row.state == "retry" and row.ready_at
+                        else {}
+                    ),
                     # In flight for longer than any translation takes. Lingarr may be stuck.
                     **({"stalled": True} if Lifecycle.stalled(row, now) else {}),
                     **({"reason": row.reason} if row.reason else {}),
