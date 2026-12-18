@@ -273,8 +273,11 @@ class Worker:
         item, source, target = self.fallback
         breaker = self.lifecycle.breaker()
         # The other media kind's scan probes its own due target first. A due row that no
-        # scan can send, such as one for media removed from Bazarr, waits only one pass.
-        waited = breaker.state == "open" and now - breaker.ready_at >= self.config.interval_seconds
+        # scan can send, such as one for media removed from Bazarr, holds the probe for at
+        # most one interval after the breaker could probe. A probe in flight is refused anyway.
+        waited = (
+            breaker.state != "closed" and now - breaker.ready_at >= self.config.interval_seconds
+        )
         if (
             due(self.lifecycle.get(item.ref, target), now)
             and (waited or not self.lifecycle.others_due(now, item.ref.kind))

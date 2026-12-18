@@ -890,3 +890,11 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.translations), 1)
         await self.scan("translate", 2700)
         self.assertEqual(len(self.translations), 2)
+        # The same holds after a probe that ended without a verdict.
+        self.run_job("da", "Failed", "All configured batch translation services failed.")
+        await self.scan("translate", 2900)
+        with closing(jobs.connect()) as db:
+            # A probe of the removed movie was admitted but never reached Lingarr.
+            self.assertTrue(lifecycle.Lifecycle(db, INSTANCE.name).admit(5000, "movie:9:da"))
+        await self.scan("translate", 5000 + 900)
+        self.assertEqual(len(self.translations), 3)
