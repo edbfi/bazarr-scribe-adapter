@@ -29,7 +29,7 @@ from bazarr_scribe_adapter.scribe.spans import (
 from bazarr_scribe_adapter.scribe.transcript import parse_indexed, parse_tokens, parse_words
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
     from pathlib import Path
     from typing import BinaryIO
 
@@ -376,30 +376,36 @@ def _reach(
     starts: Mapping[int, list[Piece]],
     need_first: int,
     need_end: int,
+    cost: Callable[[list[Piece]], int],
 ) -> dict[int, list[Piece]]:
-    """Return every sample a run spanning ``need_first`` can reach, with its pieces.
+    """Return every sample a run spanning ``need_first`` can reach, with its cheapest pieces.
 
-    A run continues from one of ``ends`` or starts at or after it, by ``need_first``.
+    A run continues from one of ``ends`` or starts at or after it, by ``need_first``. Of
+    runs reaching the same sample, the first found with the lowest ``cost`` is kept.
+    Pieces only move forward and samples leave the queue in order, so every run into a
+    sample is found before the sample is extended.
     """
     reached: dict[int, list[Piece]] = {}
     queue: list[int] = []
 
     def visit(sample: int, chosen: list[Piece]) -> None:
-        if sample not in reached:
-            reached[sample] = chosen
+        known = reached.get(sample)
+        if known is None:
             heapq.heappush(queue, sample)
+        elif cost(chosen) >= cost(known):
+            return
+        reached[sample] = chosen
 
     for frontier, chosen in ends.items():
         visit(frontier, chosen)
         for piece in pieces:
-            if frontier <= piece.first <= need_first and piece.end not in reached:
+            if frontier <= piece.first <= need_first:
                 visit(piece.end, [*chosen, piece])
     while queue:
         sample = heapq.heappop(queue)
         if sample < need_end:
             for piece in starts.get(sample, []):
-                if piece.end not in reached:
-                    visit(piece.end, [*reached[sample], piece])
+                visit(piece.end, [*reached[sample], piece])
     return reached
 
 
@@ -413,32 +419,31 @@ def _cover(
 
     Windows are taken in time order. After each one, every sample where a covering run can
     end is kept, because a run that ends later may already span the next window. A run may
-    continue from there or a new one may start at or after it. Any covering choice is
-    valid; earlier listed pieces are tried first. Runs of ``pieces`` alone win at every
-    sample they reach; runs through ``fallbacks`` only add samples they cannot. Returns
-    the chosen pieces and the windows no run can span.
+    continue from there or a new one may start at or after it. Runs through the fewest
+    ``fallbacks`` win; among those, earlier listed pieces are tried first. Returns the
+    chosen pieces and the windows no run can span.
     """
-    tiers: list[tuple[list[Piece], defaultdict[int, list[Piece]]]] = []
-    for tier in (list(pieces), [*pieces, *fallbacks]) if fallbacks else (list(pieces),):
-        starts: defaultdict[int, list[Piece]] = defaultdict(list)
-        for piece in tier:
-            starts[piece.first].append(piece)
-        tiers.append((tier, starts))
+    every = [*pieces, *fallbacks]
+    retimed = {id(piece) for piece in fallbacks}
+
+    def cost(chosen: list[Piece]) -> int:
+        return sum(id(piece) in retimed for piece in chosen)
+
+    starts: defaultdict[int, list[Piece]] = defaultdict(list)
+    for piece in every:
+        starts[piece.first].append(piece)
     # Where the last run ends, and the pieces chosen to get there.
     ends: dict[int, list[Piece]] = {0: []}
     missing: list[Window] = []
     for window in sorted(windows, key=lambda item: item.left):
         need_first, need_end = _bounds(window, duration)
-        covered: dict[int, list[Piece]] = {}
-        for tier, starts in tiers:
-            for sample, chosen in _reach(ends, tier, starts, need_first, need_end).items():
-                if sample >= need_end:
-                    _ = covered.setdefault(sample, chosen)
+        reached = _reach(ends, every, starts, need_first, need_end, cost)
+        covered = {sample: chosen for sample, chosen in reached.items() if sample >= need_end}
         if covered:
             ends = covered
         else:
             missing.append(window)
-    return next(iter(ends.values())), missing
+    return min(ends.values(), key=cost), missing
 
 
 def rebuild(

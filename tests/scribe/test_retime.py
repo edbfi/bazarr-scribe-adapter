@@ -170,6 +170,8 @@ class RetimeRuleTests(unittest.TestCase):
             # Speech beside the stack must be credible, not stretched or doubtful.
             "doubtful speech": ([*stack("dur", 5.0, 8), spoken("bir", 9.0, 9.4, -2.0)], False),
             "only a sliver": ([*stack("hayır", 5.0, 8), spoken("hayır", 5.0, 5.02)], False),
+            # Stamps a tenth of a second apart are long enough despite float rounding.
+            "a tenth": ([*stack("hayır", 5.0, 8), spoken("evet", 1.1, 1.2)], True),
         }
         for name, (words, expected) in shapes.items():
             with self.subTest(name):
@@ -409,7 +411,7 @@ class RebuildRetimeTests(unittest.TestCase):
         # stops short of the third, which only a retimed slice spanning both reaches.
         saved = [(99 * RATE, middle, head), (middle, round(101.4 * RATE), rest)]
         saved.append((129 * RATE, 140 * RATE, head))
-        # Newer full ladders: one per window, one spanning the last two, and one unused.
+        # Newer full ladders: one for the first window, one spanning the last two, one unused.
         for first, end in ((99, 101.4), (129, 161.4), (180, 182.4)):
             saved += [(first * RATE, round(end * RATE), stacked)] * len(LADDER)
         result = rebuild(original, saved, 200.0, PROFILE)
@@ -440,3 +442,22 @@ class RebuildRetimeTests(unittest.TestCase):
         saved += [(99 * RATE, round(131.4 * RATE), stacked)] * len(LADDER)
         result = rebuild(original, saved, 200.0, PROFILE)
         self.assertEqual(word_texts(result, 200.0), ["a", "Haydi", *["dur"] * 8, "git", "d"])
+
+    def test_a_valid_chain_wins_over_a_retimed_slice_spanning_two_windows(self) -> None:
+        words: list[dict[str, str | float]] = []
+        for at, before, after in ((100, "a", "b"), (130, "c", "d")):
+            words.append(word(before, at - 2, at - 1))
+            words.extend(word("hayır", at, at) for _ in range(9))
+            words.append(word(after, at + 1.5, at + 2))
+        original = {"language_code": "tur", "words": words}
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        small = [spoken("Haydi", 0.1, 0.4, -0.1), *stack("dur", 1.5, 8), spoken("git", 2.0, 2.3)]
+        stacked = write(directory, "stacked.json", response(tokens(small)))
+        head = write(directory, "head.json", response([word("bir", 0.5, 0.9)]))
+        rest = write(directory, "rest.json", response([word("iki", 0.2, 0.6)]))
+        middle, end = round(130.2 * RATE), round(131.4 * RATE)
+        saved = [(99 * RATE, round(101.4 * RATE), head), (129 * RATE, middle, head)]
+        saved.append((middle, end, rest))
+        saved += [(99 * RATE, end, stacked)] * len(LADDER)
+        result = rebuild(original, saved, 200.0, PROFILE)
+        self.assertEqual(word_texts(result, 200.0), ["a", "bir", "b", "c", "bir", "iki", "d"])

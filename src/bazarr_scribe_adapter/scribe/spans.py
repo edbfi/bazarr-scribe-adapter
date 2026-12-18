@@ -162,7 +162,9 @@ def retime(words: Sequence[Word], length: float) -> dict[int, tuple[float, float
     never relaxes the character-rate, cluster or long-word rules.
     """
     if sum(map(_zero_length, words)) >= MAX_CLUSTER_WORDS or not any(
-        not suspicious(w) and w.end - w.start >= MIN_CREDIBLE_WORD_SECONDS for w in words
+        # Stamps are decimal seconds. Allow float rounding at the cutoff.
+        not suspicious(w) and w.end - w.start + 1e-9 >= MIN_CREDIBLE_WORD_SECONDS
+        for w in words
     ):
         return None
     # The cluster rule of ``faults`` on the original stamps: spreading must not hide it.
