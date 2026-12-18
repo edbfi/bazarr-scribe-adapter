@@ -277,10 +277,12 @@ class LifecycleTests(unittest.TestCase):
         _ = self.db.execute("UPDATE translations SET attempts=?", (lifecycle.MAX_ATTEMPTS - 1,))
         self.rows.failure(0, "down")
         failed = [
-            replace(running(1, EPISODE), status="Failed", error=error),
-            replace(running(2, MOVIE), status="Failed", error=error),
+            replace(running(2, EPISODE), status="Failed", error=error),
+            replace(running(3, MOVIE), status="Failed", error=error),
         ]
-        self.rows.settle(Observation(Counter(), failed, 0, 1000), 1000)
+        # Something completed before them, which says nothing about the backend since.
+        earlier = Request(1, "Completed", "Episode", "en", "other", None)
+        self.rows.settle(Observation(Counter(), [earlier, *failed], 0, 1000), 1000)
         # Each paid its last attempt, but nothing shows the backend working, so both wait
         # for the probe instead of leaving none to see the recovery.
         self.assertEqual(self.rows.breaker().state, "open")
@@ -294,7 +296,7 @@ class LifecycleTests(unittest.TestCase):
         for item in (EPISODE, MOVIE):
             self.send(item, 20_000)
         _ = self.db.execute("UPDATE translations SET attempts=?", (lifecycle.MAX_ATTEMPTS - 1,))
-        later = Request(5, "Completed", "Episode", "en", "other", None)
+        later = Request(6, "Completed", "Episode", "en", "other", None)
         failed = [replace(r, id=r.id + 2) for r in failed]
         self.rows.settle(Observation(Counter(), [later, *failed], 0, 21_000), 21_000)
         self.assertEqual([r.state for r in self.rows.rows()], ["failed"] * 2)

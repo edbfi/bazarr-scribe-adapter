@@ -188,6 +188,14 @@ def classify(error: str | None) -> Literal["backend", "permanent", "item"]:
     return "item"
 
 
+def backend_stopped(row: Translation | None) -> bool:
+    """Whether a target stopped on failures the backend may have caused.
+
+    While the breaker is open, such a target may still probe when no other target can.
+    """
+    return row is not None and row.state == "failed" and (row.reason or "").endswith(BACKEND)
+
+
 def due(row: Translation | None, now: float) -> bool:
     """Whether a target may be requested: untracked, or waiting for a retry that is due."""
     return row is None or (row.state == "retry" and row.ready_at <= now)
@@ -498,7 +506,8 @@ class Lifecycle:
                     sources[source] -= 1
                     jobs[row.pair] -= 1
             if request is not None:
-                self._observed(row, request, now, start, self._worked(row, seen, confirmed))
+                worked = confirmed or self._completed_after(seen, request.id)
+                self._observed(row, request, now, start, worked)
             elif row.state == "translated":
                 self._waiting_for_index(row, now)
             else:
@@ -533,7 +542,7 @@ class Lifecycle:
                     # Bazarr lost the job, or it failed before Lingarr recorded it: against an
                     # unreachable Lingarr, or one Bazarr cannot reach although the adapter can.
                     reason = UNREACHABLE if seen.requests is None else LOST
-                    self._backend(row, now, reason, start, self._worked(row, seen, confirmed))
+                    self._backend(row, now, reason, start, confirmed)
 
     @staticmethod
     def _same(row: Translation, request: Request) -> bool:
@@ -586,23 +595,18 @@ class Lifecycle:
                     self._retry(row, now, "failed in Lingarr", count=True)
 
     @staticmethod
-    def _worked(row: Translation, seen: Observation, confirmed: bool) -> bool:
-        """Whether the backend translated something while this row was out.
-
-        That is a translation confirmed in this pass, or a Lingarr request sent after
-        this row that completed.
-        """
-        return confirmed or any(
-            request.status == "Completed" and request.id > row.lingarr_id
-            for request in seen.requests or ()
-        )
+    def _completed_after(seen: Observation, request_id: int) -> bool:
+        """Whether Lingarr completed a request made after this one."""
+        return any(r.status == "Completed" and r.id > request_id for r in seen.requests or ())
 
     def _backend(
         self, row: Translation, now: float, reason: str, start: Breaker, worked: bool
     ) -> None:
         """Retry after a failure that may be the backend's, and count it for the breaker.
 
-        ``start`` is the breaker as the pass found it.
+        ``start`` is the breaker as the pass found it. ``worked`` is whether the backend
+        was seen translating since: a translation confirmed in this pass, or a later request
+        Lingarr completed.
         """
         self.failure(now, reason)
         # While the breaker is closed, the failure costs an attempt, even one that opens it.
@@ -717,6 +721,12 @@ class Lifecycle:
                 )
         if breaker != CLOSED:
             self._save(CLOSED)
+
+    def defer(self, until: float) -> None:
+        """Hold the next probe after Bazarr refused one, for every scan of the instance."""
+        breaker = self.breaker()
+        if breaker.state != "closed":
+            self._save(replace(breaker, state="open", ready_at=until, deferred=None))
 
     def deferred(self, now: float) -> float:
         """When scans began holding the probe for the other media kind. Starts the clock."""

@@ -14,7 +14,13 @@ import httpx
 from bazarr_scribe_adapter.automation import lifecycle, queue
 from bazarr_scribe_adapter.automation.client import Bazarr
 from bazarr_scribe_adapter.automation.lingarr import Lingarr
-from bazarr_scribe_adapter.automation.worker import UNSENT, Worker, failure_summary, plan_summary
+from bazarr_scribe_adapter.automation.worker import (
+    SCANS,
+    UNSENT,
+    Worker,
+    failure_summary,
+    plan_summary,
+)
 from bazarr_scribe_adapter.settings import STATE_DIR
 from bazarr_scribe_adapter.storage.jobs import connect
 
@@ -158,6 +164,7 @@ async def _connect_lingarr(worker: Worker, stack: AsyncExitStack) -> None:
 
 
 async def scan(worker: Worker, kind: Kind) -> None:
+    SCANS[worker.instance.name, kind] = time.time()
     wanted: list[Ref] = []
     while True:
         refs, total = await worker.api.wanted(kind, len(wanted), PAGE)

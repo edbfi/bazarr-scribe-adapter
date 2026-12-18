@@ -1,6 +1,7 @@
 """Decide when to request source audio or translate an indexed subtitle."""
 
 import logging
+import math
 import time
 from collections import Counter
 from dataclasses import dataclass, field, replace
@@ -8,7 +9,12 @@ from typing import TYPE_CHECKING
 
 import httpx
 
-from bazarr_scribe_adapter.automation.lifecycle import Lifecycle, Observation, due
+from bazarr_scribe_adapter.automation.lifecycle import (
+    Lifecycle,
+    Observation,
+    backend_stopped,
+    due,
+)
 from bazarr_scribe_adapter.automation.queue import Queue
 from bazarr_scribe_adapter.profiles import (
     configured_languages,
@@ -29,6 +35,9 @@ if TYPE_CHECKING:
     from bazarr_scribe_adapter.settings import Instance, Settings
 
 logger = logging.getLogger(__name__)
+# When each instance's scan of each media kind last started, for the life of the service.
+# A probe held for the other kind waits until that kind has scanned.
+SCANS: dict[tuple[str, str], float] = {}
 UNSENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.UnsupportedProtocol)
 # Queue key for an item whose audio language must be checked first.
 UNKNOWN_AUDIO = "und"
@@ -119,6 +128,8 @@ class Worker:
     # The target whose backend failure is oldest, probed only if no other target probed
     # this pass, with when that failure happened.
     fallback: tuple[Item, Subtitle, str, float] | None = field(init=False, default=None)
+    # The same for targets that stopped on backend failures, probed only if neither could.
+    last_resort: tuple[Item, Subtitle, str, float] | None = field(init=False, default=None)
     # Whether Bazarr offers whisperai now. Checked once per pass.
     whisper: bool | None = field(init=False, default=None)
 
@@ -256,7 +267,14 @@ class Worker:
         queued = 0
         for target in targets:
             row = self.lifecycle.get(ref, target)
-            if target == source.language or not due(row, now):
+            if target == source.language:
+                continue
+            if backend_stopped(row):
+                assert row is not None
+                if self.last_resort is None or row.changed_at < self.last_resort[3]:
+                    self.last_resort = (item, source, target, row.changed_at)
+                continue
+            if not due(row, now):
                 continue
             # Even with no room to send, track what Lingarr is already doing.
             if self.lifecycle.follow(item, source, target, now, self.seen):
@@ -279,21 +297,32 @@ class Worker:
         return queued
 
     async def probe_fallback(self) -> None:
-        """Probe with the oldest backend failure's target when no other target could."""
-        if self.fallback is None or self.capacity <= 0:
+        """Probe with the oldest backend failure's target when no other target could.
+
+        With none, a target that stopped on backend failures probes, so an open breaker
+        always has one to see the recovery.
+        """
+        breaker = self.lifecycle.breaker()
+        candidate = self.fallback
+        if candidate is None and breaker.state != "closed":
+            candidate = self.last_resort
+        if candidate is None or self.capacity <= 0:
             return
         now = time.time()
-        item, source, target, failed_at = self.fallback
-        if not due(self.lifecycle.get(item.ref, target), now):
+        item, source, target, failed_at = candidate
+        row = self.lifecycle.get(item.ref, target)
+        if not (due(row, now) or backend_stopped(row)):
             return
         # The other media kind's scan probes its older target, or, on alternate probes, any
         # target it has that has not failed with the backend, which this scan cannot see.
-        # Two intervals hold a full scan of the other kind. Then this target probes, so one
-        # that no scan can send, such as one with incomplete metadata, never blocks it.
-        turn = ("movie", "episode")[self.lifecycle.breaker().opens % 2]
-        if (
-            item.ref.kind != turn or self.lifecycle.others_first(now, item.ref.kind, failed_at)
-        ) and now - self.lifecycle.deferred(now) < 2 * self.config.interval_seconds:
+        # This one waits until that kind has scanned. Then it probes, so a target that no
+        # scan can send, such as one with incomplete metadata, never blocks it.
+        kind = item.ref.kind
+        other = "movie" if kind == "episode" else "episode"
+        turn = ("movie", "episode")[breaker.opens % 2]
+        if (kind != turn or self.lifecycle.others_first(now, kind, failed_at)) and SCANS.get(
+            (self.instance.name, other), -math.inf
+        ) < self.lifecycle.deferred(now):
             return
         if self.lifecycle.admit(now):
             await self._dispatch(item, source, target, now)
@@ -326,14 +355,15 @@ class Worker:
             if code == 429:
                 # Bazarr queued nothing and asks for time. That is no fault of the target.
                 self.lifecycle.restore(ref, target, previous)
-                self.capacity = 0
                 logger.warning("%s · %s translation deferred · HTTP 429", label, target)
-                return
-            # Bazarr checks the request before it queues anything.
-            self.lifecycle.refused(ref, target, now, f"Bazarr refused it with {code}")
-            if self.lifecycle.breaker().state != "closed":
-                # A refused probe leaves nothing in flight. Probe again next pass, not now.
+            else:
+                # Bazarr checks the request before it queues anything.
+                self.lifecycle.refused(ref, target, now, f"Bazarr refused it with {code}")
+            if code == 429 or self.lifecycle.breaker().state != "closed":
+                # A refused probe leaves nothing in flight. Send nothing more this pass, and
+                # no probe from any scan of the instance before the next one.
                 self.capacity = 0
+                self.lifecycle.defer(now + self.config.interval_seconds)
         except (httpx.HTTPError, ValueError) as exc:
             # Bazarr drops an identical request while one is queued, so the next
             # pass can safely send it again if its queue does not show it.

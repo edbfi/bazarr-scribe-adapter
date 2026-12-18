@@ -20,7 +20,7 @@ from bazarr_scribe_adapter import cli, settings
 from bazarr_scribe_adapter.automation import lifecycle, queue, service, worker
 from bazarr_scribe_adapter.automation.client import Bazarr
 from bazarr_scribe_adapter.automation.lingarr import Lingarr
-from bazarr_scribe_adapter.automation.models import Item, Ref, Subtitle
+from bazarr_scribe_adapter.automation.models import Item, Kind, Ref, Subtitle
 from bazarr_scribe_adapter.gateway import detection
 from bazarr_scribe_adapter.profiles import Profile
 from bazarr_scribe_adapter.scribe.detect import Detection
@@ -81,6 +81,8 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         state = self.enterContext(tempfile.TemporaryDirectory())
         _ = self.enterContext(patch.object(settings, "STATE_DIR", Path(state)))
         _ = self.enterContext(patch("bazarr_scribe_adapter.scribe.pool._SPACING", 0.0))
+        worker.SCANS.clear()
+        self.addCleanup(worker.SCANS.clear)
         client = await self.enterAsyncContext(
             httpx.AsyncClient(
                 base_url="http://bazarr/api/", transport=httpx.MockTransport(self.reply)
@@ -156,6 +158,8 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                     ],
                 }
                 return httpx.Response(200, json={"data": [item]})
+            case "GET", "/api/movies/wanted":
+                return httpx.Response(200, json={"data": [], "total": 0})
             case "GET", "/api/movies":
                 return httpx.Response(200, json={"data": self.movies})
             case "GET", "/api/providers/episodes":
@@ -239,7 +243,9 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             )
         return cast("dict[str, str]", json.loads(response.content))["language_code"]
 
-    async def scan(self, mode: str, now: float = 1000, grace: int = 0) -> None:
+    async def scan(
+        self, mode: str, now: float = 1000, grace: int = 0, kinds: tuple[Kind, ...] | None = None
+    ) -> None:
         instance = replace(
             INSTANCE,
             sources=self.sources,
@@ -258,8 +264,11 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         ):
             queue.initialize(db)
             lifecycle.initialize(db)
-            scanner = worker.Worker(config, instance, self.api, db, True, self.lingarr)
-            await service.scan(scanner, "episode")
+            # Every pass scans episodes, then movies, each with its own worker. Only episodes
+            # are planned here, so a dry run of movies would only add an empty summary.
+            for kind in kinds or (("episode",) if mode == "dry-run" else ("episode", "movie")):
+                scanner = worker.Worker(config, instance, self.api, db, True, self.lingarr)
+                await service.scan(scanner, kind)
 
     async def test_dry_run_plans_both_paths_without_reserving_work(self) -> None:
         with self.assertLogs("bazarr_scribe_adapter", "DEBUG") as logs:
@@ -670,14 +679,14 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         await self.scan("translate", 2499)
         self.assertEqual(len(self.translations), 4)
         # On the movies' turn, a movie target that has not failed may probe first. With
-        # none, the episode target probes two intervals later.
+        # none, the episode target probes once the movies' scan had its chance.
         await self.scan("translate", 2500)
         self.assertEqual(len(self.translations), 4)
-        await self.scan("translate", 4300)
+        await self.scan("translate", 3400)
         self.assertEqual(self.translations[4:], [(SOURCE, "en")])
         self.run_job("en", "Completed")
         with self.assertLogs(lifecycle.logger, "INFO") as logs:
-            await self.scan("translate", 4500)
+            await self.scan("translate", 3600)
         self.assertIn("translation backend recovered", "".join(logs.output))
         self.assertEqual(self.breaker(), "closed")
         # Recovery releases the targets the outage held back.
@@ -693,17 +702,17 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             self.run_job(target, "Failed", error)
         await self.scan("translate", 1200)
         # Danish and English fail whatever the backend's state. Urdu would succeed.
-        # The second probe goes on the movies' turn, two intervals after it could.
-        for ready, at, target in ((1500, 1500, "da"), (2500, 4300, "en")):
+        # The second probe goes on the movies' turn, a pass after it could.
+        for ready, at, target in ((1500, 1500, "da"), (2500, 3400, "en")):
             await self.scan("translate", ready)
             await self.scan("translate", at)
             self.assertEqual(self.translations[-1], (SOURCE, target))
             self.run_job(target, "Failed", error)
             await self.scan("translate", at + 200)
-        await self.scan("translate", 5700)
+        await self.scan("translate", 4800)
         self.assertEqual(self.translations[-1], (SOURCE, "ur"))
         self.run_job("ur", "Completed")
-        await self.scan("translate", 5900)
+        await self.scan("translate", 5000)
         self.assertEqual(self.breaker(), "closed")
 
     async def test_a_finished_translation_is_forgotten_in_the_pass_that_settles_it(self) -> None:
@@ -906,10 +915,10 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         await self.scan("translate", 1200)
         self.assertEqual((self.breaker(), self.tracked()), ("open", {"da": ("retry", 0)}))
         # Hours later, no other target is due, so the failed probe's target probes again,
-        # two intervals later on the movies' turn.
+        # on the movies' turn once their scan had its chance.
         await self.scan("translate", 20_000)
         self.assertEqual(len(self.translations), 1)
-        await self.scan("translate", 21_800)
+        await self.scan("translate", 20_900)
         self.assertEqual(len(self.translations), 2)
 
     async def passes(
@@ -1027,14 +1036,62 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             lifecycle.initialize(db)
             for _ in range(lifecycle.BREAKER_THRESHOLD):
                 lifecycle.Lifecycle(db, INSTANCE.name).failure(0, "down")
-        # Bazarr asks for time. Nothing was queued, and no target pays for it.
+        # Bazarr asks for time. Nothing was queued, and no target pays for it. The movies'
+        # scan in the same pass sends nothing either.
         self.refuse = 429
         await self.scan("translate", 1000)
         self.assertEqual((len(self.translations), self.tracked()), (1, {}))
+        self.assertEqual(self.breaker(), "open")
         # Bazarr refuses the request itself. The target pays, and nothing else goes this pass.
         self.refuse = 400
         await self.scan("translate", 1900)
         self.assertEqual((len(self.translations), self.tracked()), (2, {"da": ("retry", 1)}))
+
+    async def test_an_open_breaker_probes_with_a_target_stopped_on_backend_failures(self) -> None:
+        self.indexed = ("tr",)
+        self.missing = ("da",)
+        stopped = Item(Ref("episode", 7, 3), VIDEO, ("tr",), ("da",), (Subtitle("tr", SOURCE, 1),))
+        with closing(jobs.connect()) as db:
+            lifecycle.initialize(db)
+            rows = lifecycle.Lifecycle(db, INSTANCE.name)
+            _ = rows.send(
+                stopped, stopped.subtitles[0], "da", 0, lifecycle.Observation(None, [], 0)
+            )
+            with db:
+                _ = db.execute(
+                    "UPDATE translations SET state='failed', attempts=8, reason=?",
+                    (f"gave up after 8 attempts · {lifecycle.SERVICES_FAILED}",),
+                )
+        # While translation runs, a stopped target stays stopped.
+        await self.scan("translate", 1000)
+        self.assertEqual(self.translations, [])
+        # An outage with nothing else to probe still sees the recovery.
+        with closing(jobs.connect()) as db:
+            for _ in range(lifecycle.BREAKER_THRESHOLD):
+                lifecycle.Lifecycle(db, INSTANCE.name).failure(1000, "down")
+        await self.scan("translate", 1300)
+        self.assertEqual(self.translations, [(SOURCE, "da")])
+        self.run_job("da", "Completed")
+        await self.scan("translate", 1500)
+        self.assertEqual((self.breaker(), self.missing, self.tracked()), ("closed", (), {}))
+
+    async def test_a_held_probe_waits_for_the_other_kinds_scan_however_long(self) -> None:
+        self.indexed = ("tr",)
+        self.missing = ("da",)
+        with closing(jobs.connect()) as db:
+            lifecycle.initialize(db)
+            for _ in range(lifecycle.BREAKER_THRESHOLD):
+                lifecycle.Lifecycle(db, INSTANCE.name).failure(0, "down")
+        down = ("Failed", "All configured batch translation services failed.")
+        _ = await self.passes(1000, 1001, lambda _: down)
+        await self.scan("translate", 1200)
+        # It is the movies' turn. However slow the movies' scan, the episode waits for it.
+        await self.scan("translate", 1800, kinds=("episode",))
+        await self.scan("translate", 50_000, kinds=("episode",))
+        self.assertEqual(len(self.translations), 1)
+        await self.scan("translate", 50_001, kinds=("movie",))
+        await self.scan("translate", 50_002, kinds=("episode",))
+        self.assertEqual(len(self.translations), 2)
 
     async def test_a_running_request_is_followed_even_without_a_free_slot(self) -> None:
         self.indexed = ("tr",)
@@ -1064,15 +1121,14 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         await self.scan("translate", 1000)
         self.run_job("da", "Failed", "All configured batch translation services failed.")
         await self.scan("translate", 1200)
-        # The movie's scan could probe first, so the episode waits two intervals, then probes.
+        # The movie's scan could probe first, so the episode waits for it, then probes.
         await self.scan("translate", 1800)
-        await self.scan("translate", 2700)
         self.assertEqual(len(self.translations), 1)
-        await self.scan("translate", 3600)
+        await self.scan("translate", 2700)
         self.assertEqual(len(self.translations), 2)
         # The same holds after a probe that ended without a verdict.
         self.run_job("da", "Failed", "All configured batch translation services failed.")
-        await self.scan("translate", 3800)
+        await self.scan("translate", 2900)
         with closing(jobs.connect()) as db:
             # A probe of that movie was admitted but never reached Lingarr.
             self.assertTrue(lifecycle.Lifecycle(db, INSTANCE.name).admit(5000))
@@ -1080,8 +1136,6 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         await self.scan("translate", 5900)
         self.assertEqual(len(self.translations), 2)
         await self.scan("translate", 5900 + 900)
-        self.assertEqual(len(self.translations), 2)
-        await self.scan("translate", 5900 + 1800)
         self.assertEqual(len(self.translations), 3)
 
     async def test_settled_translations_of_media_removed_from_bazarr_are_forgotten(self) -> None:
