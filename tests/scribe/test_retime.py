@@ -202,6 +202,8 @@ class RetimeRuleTests(unittest.TestCase):
         # It would start a cue at the slice end, so the ladder moves on instead.
         words = [spoken("bir", 0.5, 1.0), *stack("dur", 3.0, 8), *stack("dur", 10.0, 1)]
         self.assertIsNone(retime(words, 10.0))
+        # Within a millisecond the cue would still start at the end once rendered.
+        self.assertIsNone(retime(words, 10.00025))
         self.assertIsNotNone(retime(words[:-1], 10.0))
 
     def test_runs_at_the_slice_edges_use_the_edges(self) -> None:
@@ -387,6 +389,27 @@ class RetimeRuleTests(unittest.TestCase):
         unmoved = [*heard[:2], *(w for t in (3, 5, 7) for w in stack("Ah!", t, 7)), *heard[2:]]
         for theirs, expected in ((heard, False), (unmoved, True)):
             self.assertIs(agree(unmoved, theirs, {}), expected)
+        # Copies of the candidate's own spoken repeats beside the stack do not count.
+        said = [spoken("dur,", 5.3 + 0.1 * i, 5.38 + 0.1 * i) for i in range(4)]
+        words = [*heard[:2], *said, *stack("dur,", 7.3, 12), *heard[2:]]
+        spread = {6 + i: (5.68 + 0.19 * i, 5.87 + 0.19 * i) for i in range(12)}
+        self.assertFalse(agree(words, [*heard[:2], *said, *heard[2:]], spread))
+        self.assertTrue(agree(words, words, spread))
+        # A spread repeat must be heard repeating, even in a short stack.
+        phrase = [
+            *heard[:2],
+            *(w for _ in range(2) for w in stack("Ah!", 3.0, 1) + stack("Of!", 3.0, 1)),
+        ]
+        phrase += heard[2:]
+        spread = {2 + i: (2.0 + 0.25 * i, 2.25 + 0.25 * i) for i in range(4)}
+        once = [*heard[:2], spoken("Ah!", 3.0, 3.2), spoken("Of!", 3.2, 3.4), *heard[2:]]
+        self.assertFalse(agree(phrase, once, spread))
+        self.assertTrue(agree(phrase, phrase, spread))
+        # Casefolding a Turkish capital İ adds a combining dot that must not matter.
+        upper = [spoken("Gel", 0.0, 0.3), *stack("İyi,", 1.0, 8), spoken("bak", 3.0, 3.3)]
+        lower = [spoken("gel", 0.0, 0.3), *stack("iyi,", 1.0, 8), spoken("bak", 3.0, 3.3)]
+        moved = {1 + i: (0.5 + 0.25 * i, 0.75 + 0.25 * i) for i in range(8)}
+        self.assertTrue(agree(upper, lower, moved))
         # Combining marks are part of a word: these are different Hindi words.
         hindi = [spoken("कल", 0.0, 0.3), *stack("काला", 1.0, 8), spoken("आज", 3.0, 3.3)]
         other = [spoken("कल", 0.0, 0.3), *stack("कल", 1.0, 8), spoken("आज", 3.0, 3.3)]

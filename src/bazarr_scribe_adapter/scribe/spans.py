@@ -41,6 +41,7 @@ MIN_AGREEMENT = 0.8
 HEARD_ONE_IN = 3
 # Stamps are decimal seconds. Retiming cutoffs allow this much float rounding.
 ROUNDING_SECONDS = 1e-9
+SRT_RESOLUTION_SECONDS = 0.001
 # Soft signals: songs can hold a note and quiet speech can score poorly.
 LONG_WORD_SECONDS = 8.0
 LOW_LOGPROB = -1.0
@@ -213,10 +214,11 @@ def retime(words: Sequence[Word], length: float) -> dict[int, tuple[float, float
         for index, ((start, end), (low, high)) in enumerate(
             zip(groups, itertools.pairwise(edges), strict=True)
         ):
-            # A lone word keeps its stamp and bounds the stacks beside it. One at the slice
-            # end would start a cue there, so such a run cannot be spread.
+            # A lone word keeps its stamp and bounds the stacks beside it. One within a
+            # millisecond of the slice end would start a cue there, so such a run cannot
+            # be spread.
             if start == end:
-                if words[start].start + ROUNDING_SECONDS >= length:
+                if words[start].start >= length - SRT_RESOLUTION_SECONDS:
                     return None
                 continue
             if index and groups[index - 1][0] == groups[index - 1][1]:
@@ -241,9 +243,13 @@ def retime(words: Sequence[Word], length: float) -> dict[int, tuple[float, float
 
 
 def _bare(word: Word) -> str:
-    """Lowercase text without punctuation. Combining marks are part of the letter."""
-    text = unicodedata.normalize("NFC", word.text.casefold())
-    return "".join(c for c in text if unicodedata.category(c)[0] in "LMN")
+    """Lowercase text without punctuation, for comparison only.
+
+    Combining marks are part of the letter. Dotted and dotless i fold together, because
+    casefolding Turkish capitals adds a combining dot or drops the distinction.
+    """
+    text = unicodedata.normalize("NFC", word.text.casefold().replace("i\u0307", "i"))
+    return "".join(c for c in text.replace("ı", "i") if unicodedata.category(c)[0] in "LMN")
 
 
 def _stacks(words: Sequence[Word]) -> list[tuple[int, int]]:
@@ -270,9 +276,10 @@ def agree(
     least ``MIN_AGREEMENT`` once back-to-back repeats are collapsed, however often each
     repeats, and must share a word the retiming does not move. Collapsing hides how often
     a word repeats, so every stack in ``words``, moved or not, must also be heard by
-    ``other``: at least one in ``HEARD_ONE_IN`` of its words, starting within one
-    cluster window of where the stack ends up. Each word of ``other`` vouches for one
-    stack only. Agreeing on context alone, or on a repeat elsewhere, proves nothing.
+    ``other``: at least one in ``HEARD_ONE_IN`` of its words, and two if retiming spreads
+    a repeat, starting within one cluster window of where the stack ends up. Copies
+    ``words`` itself has there outside any stack add to the count, and each word of
+    ``other`` vouches for one stack only. Agreeing on context alone, or on a repeat elsewhere, proves nothing.
     """
     mine = [text for text, _ in itertools.groupby(map(_bare, words))]
     theirs = [text for text, _ in itertools.groupby(map(_bare, other))]
@@ -284,6 +291,14 @@ def agree(
     heard: dict[str, list[float]] = {}
     for word in other:
         heard.setdefault(_bare(word), []).append(word.start)
+    stacks = _stacks(words)
+    # The other model's copies of words ``words`` also says outside any stack prove
+    # nothing about the stack itself.
+    inside = {index for first, last in stacks for index in range(first, last + 1)}
+    own: dict[str, list[float]] = {}
+    for index, word in enumerate(words):
+        if index not in inside:
+            own.setdefault(_bare(word), []).append(word.start)
     windows = [
         (
             (times[first][0], times[last][1])
@@ -292,14 +307,16 @@ def agree(
             first,
             last,
         )
-        for first, last in _stacks(words)
+        for first, last in stacks
     ]
     used: set[tuple[str, int]] = set()
     # Earliest window end first, taking the earliest free words, assigns the most.
     for (low, high), first, last in sorted(windows, key=lambda item: item[0][1]):
         low, high = low - CLUSTER_WINDOW_SECONDS, high + CLUSTER_WINDOW_SECONDS
         for text, count in Counter(map(_bare, words[first : last + 1])).items():
-            needed = -(-count // HEARD_ONE_IN)
+            # A repeat that retiming spreads must be heard repeating.
+            needed = max(-(-count // HEARD_ONE_IN), 2 if first in times and count > 1 else 1)
+            needed += sum(low <= start <= high for start in own.get(text, []))
             free = [
                 (text, position)
                 for position, start in enumerate(heard.get(text, []))
