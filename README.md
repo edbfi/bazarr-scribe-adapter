@@ -93,7 +93,7 @@ through Bazarr again, and Bazarr ignores a request that matches one it has queue
 
 Retries wait 5 minutes, then double up to 6 hours, with jitter. Each target has 8
 attempts. Once they are spent, only an error Lingarr reports for the request that names
-no backend failure, or Bazarr refusing the request, stops the target. Any other failure,
+no backend or language-pair failure, or Bazarr refusing the request, stops the target. Any other failure,
 such as a backend outage, a Lingarr restart, or a job Bazarr lost, makes the target
 retry about once a day instead. So no outage leaves a target that needs an operator,
 and a subtitle that keeps failing that way costs one request a day. One that crashes

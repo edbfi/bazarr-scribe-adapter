@@ -124,8 +124,8 @@ class Worker:
     seen: Observation = field(init=False, default=Observation(None, None, None))
     # Translations this pass may still send under the instance's concurrency cap.
     capacity: int = field(init=False, default=0)
-    # The target whose backend failure is oldest, probed only if no other target probed
-    # this pass, with when that failure happened.
+    # The target tried before that went longest ago, probed only if no other target probed
+    # this pass, with when it last changed.
     fallback: tuple[Item, Subtitle, str, float] | None = field(init=False, default=None)
     # The best probe this scan could send, ranked as in OFFERS.
     offer: float | None = field(init=False, default=None)

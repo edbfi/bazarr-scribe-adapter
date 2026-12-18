@@ -28,10 +28,6 @@ SERVICES_FAILED = "all Lingarr services failed"
 UNREACHABLE = "lost while Lingarr was unreachable"
 LOST = "lost before reaching Lingarr"
 THROTTLED = "Bazarr asked to wait"
-# Outcomes that are not the subtitle's fault. While the breaker is open, such a target
-# waits its turn as a probe behind any other. All but THROTTLED also feed the breaker,
-# and recovery releases them.
-BACKEND = (SERVICES_FAILED, UNREACHABLE, LOST, THROTTLED)
 UNINDEXED = "translated but not indexed by Bazarr"
 ACTIVE = ("Pending", "InProgress")
 # Bazarr renames a running embedded translation while it extracts, so its pair is unknown.
