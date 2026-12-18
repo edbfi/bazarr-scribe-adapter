@@ -248,7 +248,9 @@ class RebuildTests(unittest.TestCase):
             return {**word(text, start, end), "logprob": logprob}
 
         # A zero-length loop around one stretched word ends in two normally timed but
-        # low-confidence tails. The next real line is confident.
+        # low-confidence tails. The next real line is confident. Media long enough that
+        # the window fits.
+        duration = 180.0
         original = {
             "language_code": "tur",
             "words": [
@@ -266,12 +268,12 @@ class RebuildTests(unittest.TestCase):
         empty = write(directory, "empty.json", {"language_code": "tur", "words": []})
         tail = write(directory, "tail.json", {"words": [word("Anne.", 5.0, 5.5)]})
         saved = [(0, 20 * RATE, head), (20 * RATE, 40 * RATE, empty), (40 * RATE, 50 * RATE, tail)]
-        result = rebuild(original, saved, DURATION, PROFILE)
+        result = rebuild(original, saved, duration, PROFILE)
         self.assertEqual(texts(result), ["Gel", "Anne."])
         self.assertEqual(starts(result), [1.0, 45.0])
         # An empty answer still cannot erase a confident original word.
         with self.assertRaisesRegex(ScribeError, "do not cover"):
-            _ = rebuild(original, [*saved[:2], (40 * RATE, 50 * RATE, empty)], DURATION, PROFILE)
+            _ = rebuild(original, [*saved[:2], (40 * RATE, 50 * RATE, empty)], duration, PROFILE)
 
     def test_first_valid_response_per_range_wins(self) -> None:
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
