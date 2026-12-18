@@ -175,22 +175,35 @@ class LifecycleTests(unittest.TestCase):
         seen = Observation(Counter(), orphans, 2, 0, Counter({"running": 2}), other)
         self.assertEqual(self.rows.busy(seen), 4)
 
-    def test_a_translation_in_the_same_pass_outweighs_its_failures(self) -> None:
-        for _ in range(lifecycle.BREAKER_THRESHOLD - 1):
-            self.rows.failure(0, "down")
-        self.send(EPISODE, 100)
-        self.send(MOVIE, 100)
-        last = lifecycle.MAX_ATTEMPTS - 1
-        _ = self.db.execute("UPDATE translations SET attempts=? WHERE kind='movie'", (last,))
+    def test_failures_beside_a_translation_are_their_subtitles_whatever_the_order(self) -> None:
+        other = Item(
+            Ref("episode", 8, 3),
+            "/tv/f.mkv",
+            ("tr",),
+            ("da",),
+            (Subtitle("tr", "/tv/f.tr.srt", 3),),
+        )
         error = "All configured batch translation services failed."
-        movie = replace(running(2, MOVIE), status="Failed", error=error)
-        done = replace(running(1, EPISODE), status="Completed")
-        # The movie may have failed before the episode's translation proved the backend works.
-        self.rows.settle(Observation(Counter(), [movie, done], 0, 1000), 1000)
-        self.assertEqual(self.rows.breaker().state, "closed")
-        row = self.rows.get(MOVIE.ref, "da")
-        assert row is not None
-        self.assertEqual((row.state, row.attempts, row.ready_at), ("retry", last, 0))
+        last = lifecycle.MAX_ATTEMPTS - 1
+        for done, failing in ((EPISODE, (other, MOVIE)), (MOVIE, (EPISODE, other))):
+            with self.subTest(done=done.ref):
+                _ = self.db.execute("DELETE FROM translations")
+                _ = self.db.execute("DELETE FROM breakers")
+                self.rows.failure(0, "down")
+                for item in (done, *failing):
+                    self.send(item, 100)
+                _ = self.db.execute("UPDATE translations SET attempts=?", (last,))
+                requests = [replace(running(1, done), status="Completed")] + [
+                    replace(running(i, item), status="Failed", error=error)
+                    for i, item in enumerate(failing, 2)
+                ]
+                # Either failure may have come first. The translation shows the backend works.
+                self.rows.settle(Observation(Counter(), requests, 0, 1000), 1000)
+                self.assertEqual(self.rows.breaker().state, "closed")
+                for item in failing:
+                    row = self.rows.get(item.ref, "da")
+                    assert row is not None
+                    self.assertEqual((row.state, row.attempts), ("failed", lifecycle.MAX_ATTEMPTS))
 
     def test_the_next_probe_prefers_another_target(self) -> None:
         for _ in range(lifecycle.BREAKER_THRESHOLD):

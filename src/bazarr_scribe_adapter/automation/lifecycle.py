@@ -469,19 +469,27 @@ class Lifecycle:
         # Bazarr's queue is shared by every row of the instance. Each job covers one row.
         jobs = seen.jobs.copy()
         unmatched: list[Translation] = []
-        translated = False
-        for row in self.rows():
-            # Requests sent after the observation are not in it.
-            if row.state not in (*IN_FLIGHT, "translated") or row.sent_at > seen.at:
-                continue
-            request = self._match(row, seen)
+        # Requests sent after the observation are not in it.
+        matched = [
+            (row, self._match(row, seen))
+            for row in self.rows()
+            if row.state in (*IN_FLIGHT, "translated") and row.sent_at <= seen.at
+        ]
+        if any(
+            request is not None and request.status == "Completed" and row.state != "translated"
+            for row, request in matched
+        ):
+            # A pass does not show which outcome came last. A translation proves the backend
+            # works, so every failure beside it is its own subtitle's, whatever the order.
+            self.success()
+        for row, request in matched:
             if request is not None and request.status in ("Pending", "InProgress"):
                 # Bazarr names a running embedded translation after its extraction.
                 pair = row.pair if jobs[row.pair] > 0 else ANY_PAIR
                 if jobs[pair] > 0:
                     jobs[pair] -= 1
             if request is not None:
-                translated = self._observed(row, request, now) or translated
+                self._observed(row, request, now)
             elif row.state == "translated":
                 self._waiting_for_index(row, now)
             else:
@@ -515,10 +523,6 @@ class Lifecycle:
                     # Bazarr lost the job, or it failed before Lingarr recorded it: against an
                     # unreachable Lingarr, or one Bazarr cannot reach although the adapter can.
                     self._backend(row, now, UNREACHABLE if seen.requests is None else LOST)
-        if translated:
-            # A pass does not show which outcome came last. A translation proves the backend
-            # works, so it decides after this pass's failures.
-            self.success()
 
     @staticmethod
     def _same(row: Translation, request: Request) -> bool:
@@ -539,8 +543,7 @@ class Lifecycle:
                 return request
         return None
 
-    def _observed(self, row: Translation, request: Request, now: float) -> bool:
-        """Apply a request's status to its row. Returns whether Lingarr just translated it."""
+    def _observed(self, row: Translation, request: Request, now: float) -> None:
         status = request.status
         if status in ("Pending", "InProgress"):
             # Pin the request, even an older one adopted here, so its outcome is read later.
@@ -548,16 +551,15 @@ class Lifecycle:
             if adopted != row:
                 with self.db:
                     self._write(replace(adopted, changed_at=now))
-            return False
+            return
         row = replace(row, lingarr_id=max(row.lingarr_id, request.id))
         if status == "Completed":
             if row.state == "translated":
                 self._waiting_for_index(row, now)
-                return False
+                return
             with self.db:
                 self._write(replace(row, state="translated", changed_at=now))
-            return True
-        if status == "Cancelled":
+        elif status == "Cancelled":
             self._fail(row, now, "cancelled in Lingarr")
         elif status == "Interrupted":
             self._retry(row, now, "interrupted by a Lingarr restart", count=True)
@@ -569,7 +571,6 @@ class Lifecycle:
                     self._backend(row, now, SERVICES_FAILED)
                 case "item":
                     self._retry(row, now, "failed in Lingarr", count=True)
-        return False
 
     def _backend(self, row: Translation, now: float, reason: str) -> None:
         """Retry after a failure that may be the backend's, and count it for the breaker."""
