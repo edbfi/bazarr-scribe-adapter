@@ -419,15 +419,15 @@ def _cover(
 
     Windows are taken in time order. After each one, every sample where a covering run can
     end is kept, because a run that ends later may already span the next window. A run may
-    continue from there or a new one may start at or after it. Runs through the fewest
-    ``fallbacks`` win; among those, earlier listed pieces are tried first. Returns the
-    chosen pieces and the windows no run can span.
+    continue from there or a new one may start at or after it. Runs that retime the least
+    audio through ``fallbacks`` win; among those, earlier listed pieces are tried first.
+    Returns the chosen pieces and the windows no run can span.
     """
     every = [*pieces, *fallbacks]
     retimed = {id(piece) for piece in fallbacks}
 
     def cost(chosen: list[Piece]) -> int:
-        return sum(id(piece) in retimed for piece in chosen)
+        return sum(piece.end - piece.first for piece in chosen if id(piece) in retimed)
 
     starts: defaultdict[int, list[Piece]] = defaultdict(list)
     for piece in every:

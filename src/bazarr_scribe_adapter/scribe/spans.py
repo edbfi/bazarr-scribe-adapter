@@ -33,6 +33,8 @@ MIN_RETIMED_WORD_SECONDS = 0.125
 MAX_RETIMED_WORD_SECONDS = 0.5
 # Stacks are retimed only beside at least one confident word this long.
 MIN_CREDIBLE_WORD_SECONDS = 0.1
+# Stamps are decimal seconds. Retiming cutoffs allow this much float rounding.
+ROUNDING_SECONDS = 1e-9
 # Soft signals: songs can hold a note and quiet speech can score poorly.
 LONG_WORD_SECONDS = 8.0
 LOW_LOGPROB = -1.0
@@ -162,8 +164,7 @@ def retime(words: Sequence[Word], length: float) -> dict[int, tuple[float, float
     never relaxes the character-rate, cluster or long-word rules.
     """
     if sum(map(_zero_length, words)) >= MAX_CLUSTER_WORDS or not any(
-        # Stamps are decimal seconds. Allow float rounding at the cutoff.
-        not suspicious(w) and w.end - w.start + 1e-9 >= MIN_CREDIBLE_WORD_SECONDS
+        not suspicious(w) and w.end - w.start + ROUNDING_SECONDS >= MIN_CREDIBLE_WORD_SECONDS
         for w in words
     ):
         return None
@@ -185,7 +186,7 @@ def retime(words: Sequence[Word], length: float) -> dict[int, tuple[float, float
         low = reach[first - 1] if first else 0.0
         high = words[last + 1].start if last + 1 < len(words) else length
         span = min(high - low, count * MAX_RETIMED_WORD_SECONDS)
-        if span < count * MIN_RETIMED_WORD_SECONDS:
+        if span + ROUNDING_SECONDS < count * MIN_RETIMED_WORD_SECONDS:
             return None
         centre = (run[0].start + run[-1].start) / 2
         begin = max(low, min(high - span, centre - span / 2))

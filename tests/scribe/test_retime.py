@@ -136,6 +136,9 @@ class RetimeRuleTests(unittest.TestCase):
                     words = [spoken("bir", 0.0, 1.0), *stack("dur", 1.0, count)]
                     words.append(spoken("iki", 1.0 + gap, 1.5 + gap))
                     self.assertIs(retime(words, LENGTH) is not None, expected)
+        # A gap of exactly one second fits eight words despite float rounding.
+        words = [spoken("bir", 0.0, 0.4), *stack("dur", 0.9, 8), spoken("iki", 1.4, 1.8)]
+        self.assertIsNotNone(retime(words, LENGTH))
 
     def test_a_run_must_be_stacked_within_one_cluster_window(self) -> None:
         for spacing, expected in ((CLUSTER_WINDOW_SECONDS / 7, True), (0.1, False), (4.0, False)):
@@ -461,3 +464,25 @@ class RebuildRetimeTests(unittest.TestCase):
         saved += [(99 * RATE, end, stacked)] * len(LADDER)
         result = rebuild(original, saved, 200.0, PROFILE)
         self.assertEqual(word_texts(result, 200.0), ["a", "bir", "b", "c", "bir", "iki", "d"])
+
+    def test_a_newer_wide_retimed_slice_does_not_take_a_valid_window(self) -> None:
+        words: list[dict[str, str | float]] = []
+        for at, before, after in ((100, "a", "b"), (130, "c", "d")):
+            words.append(word(before, at - 2, at - 1))
+            words.extend(word("hayır", at, at) for _ in range(9))
+            words.append(word(after, at + 1.5, at + 2))
+        original = {"language_code": "tur", "words": words}
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        small = [spoken("Haydi", 0.1, 0.4, -0.1), *stack("dur", 1.5, 8), spoken("git", 2.0, 2.3)]
+        stacked = write(directory, "stacked.json", response(tokens(small)))
+        head = write(directory, "head.json", response([word("bir", 0.5, 0.9)]))
+        end = round(131.4 * RATE)
+        # Only the second window has a valid slice. A narrow retimed slice covers the first,
+        # and a newer one spans both.
+        saved = [(129 * RATE, end, head)]
+        saved += [(99 * RATE, round(101.4 * RATE), stacked)] * len(LADDER)
+        saved += [(99 * RATE, end, stacked)] * len(LADDER)
+        result = rebuild(original, saved, 200.0, PROFILE)
+        self.assertEqual(
+            word_texts(result, 200.0), ["a", "Haydi", *["dur"] * 8, "git", "b", "c", "bir", "d"]
+        )
