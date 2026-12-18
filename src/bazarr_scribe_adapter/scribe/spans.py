@@ -179,7 +179,7 @@ def retime(words: Sequence[Word], length: float) -> dict[int, tuple[float, float
     for first, last in stacked(words):
         run = words[first : last + 1]
         count = len(run)
-        if run[-1].start - run[0].start > CLUSTER_WINDOW_SECONDS or any(
+        if run[-1].start - run[0].start > CLUSTER_WINDOW_SECONDS + ROUNDING_SECONDS or any(
             w.logprob is None or w.logprob < LOW_LOGPROB for w in run
         ):
             return None

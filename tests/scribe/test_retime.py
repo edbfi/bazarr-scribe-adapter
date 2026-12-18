@@ -147,6 +147,9 @@ class RetimeRuleTests(unittest.TestCase):
                 words.extend(stack("dur", 1.0 + i * spacing, 1)[0] for i in range(8))
                 words.append(spoken("iki", 40.0, 40.5))
                 self.assertIs(retime(words, 60.0) is not None, expected)
+        # Stamps exactly half a second apart are stacked despite float rounding.
+        words = [spoken("bir", 0.0, 0.5), *stack("dur", 0.6, 4), *stack("dur", 1.1, 4)]
+        self.assertIsNotNone(retime([*words, spoken("iki", 40.0, 40.5)], 60.0))
 
     def test_a_slice_stacks_fewer_words_than_one_cluster_fault(self) -> None:
         timed = spoken("bir", 0.0, 0.5)
@@ -480,9 +483,10 @@ class RebuildRetimeTests(unittest.TestCase):
         # Only the second window has a valid slice. A narrow retimed slice covers the first,
         # and a newer one spans both.
         saved = [(129 * RATE, end, head)]
-        saved += [(99 * RATE, round(101.4 * RATE), stacked)] * len(LADDER)
+        # The narrow one starts early, so it holds more audio than the newer one spanning both.
+        saved += [(68 * RATE, round(101.4 * RATE), stacked)] * len(LADDER)
         saved += [(99 * RATE, end, stacked)] * len(LADDER)
         result = rebuild(original, saved, 200.0, PROFILE)
         self.assertEqual(
-            word_texts(result, 200.0), ["a", "Haydi", *["dur"] * 8, "git", "b", "c", "bir", "d"]
+            word_texts(result, 200.0), ["Haydi", *["dur"] * 8, "git", "b", "c", "bir", "d"]
         )

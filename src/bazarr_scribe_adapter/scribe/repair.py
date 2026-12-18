@@ -376,7 +376,7 @@ def _reach(
     starts: Mapping[int, list[Piece]],
     need_first: int,
     need_end: int,
-    cost: Callable[[list[Piece]], int],
+    cost: Callable[[list[Piece]], tuple[int, int]],
 ) -> dict[int, list[Piece]]:
     """Return every sample a run spanning ``need_first`` can reach, with its cheapest pieces.
 
@@ -419,15 +419,25 @@ def _cover(
 
     Windows are taken in time order. After each one, every sample where a covering run can
     end is kept, because a run that ends later may already span the next window. A run may
-    continue from there or a new one may start at or after it. Runs that retime the least
-    audio through ``fallbacks`` win; among those, earlier listed pieces are tried first.
-    Returns the chosen pieces and the windows no run can span.
+    continue from there or a new one may start at or after it. Runs whose ``fallbacks``
+    cover the least window audio win, then those with the least ``fallbacks`` audio;
+    among those, earlier listed pieces are tried first. Returns the chosen pieces and the
+    windows no run can span.
     """
     every = [*pieces, *fallbacks]
-    retimed = {id(piece) for piece in fallbacks}
+    bounds = [_bounds(window, duration) for window in windows]
+    # Window audio each retimed piece covers, then its whole length.
+    retimed = {
+        id(piece): (
+            sum(max(0, min(piece.end, high) - max(piece.first, low)) for low, high in bounds),
+            piece.end - piece.first,
+        )
+        for piece in fallbacks
+    }
 
-    def cost(chosen: list[Piece]) -> int:
-        return sum(piece.end - piece.first for piece in chosen if id(piece) in retimed)
+    def cost(chosen: list[Piece]) -> tuple[int, int]:
+        weights = [retimed[id(piece)] for piece in chosen if id(piece) in retimed]
+        return sum(inside for inside, _ in weights), sum(length for _, length in weights)
 
     starts: defaultdict[int, list[Piece]] = defaultdict(list)
     for piece in every:
