@@ -653,7 +653,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.run_job("da", "Failed", "All configured batch translation services failed.")
         await self.scan("translate", 1900)
         self.assertEqual(self.breaker(), "open")
-        # A failed probe costs no attempt. It waits past the next probe, which tries another target.
+        # A failed probe costs no attempt. The next probe prefers another target.
         self.assertEqual(self.tracked()["da"], ("retry", 1))
         await self.scan("translate", 2499)
         self.assertEqual(len(self.translations), 4)
@@ -664,9 +664,8 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             await self.scan("translate", 2700)
         self.assertIn("translation backend recovered", "".join(logs.output))
         self.assertEqual(self.breaker(), "closed")
-        self.assertEqual(self.translations[5:], [(SOURCE, "ur")])
-        await self.scan("translate", 3100)
-        self.assertEqual(self.translations[6:], [(SOURCE, "da")])
+        # Recovery releases the targets the outage held back.
+        self.assertEqual(self.translations[5:], [(SOURCE, "da"), (SOURCE, "ur")])
 
     async def test_unreachable_lingarr_counts_lost_jobs_as_backend_failures(self) -> None:
         self.indexed = ("tr",)
@@ -841,3 +840,17 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.run_job("da", "Completed")
         await self.scan("translate", 1900)
         self.assertEqual([target for _, target in self.translations], ["da", "en"])
+
+    async def test_a_sole_target_still_probes_after_its_probe_failed(self) -> None:
+        self.indexed = ("tr",)
+        with closing(jobs.connect()) as db:
+            lifecycle.initialize(db)
+            for _ in range(lifecycle.BREAKER_THRESHOLD):
+                lifecycle.Lifecycle(db, INSTANCE.name).failure(0, "down")
+        await self.scan("translate", 1000)
+        self.run_job("da", "Failed", "All configured batch translation services failed.")
+        await self.scan("translate", 1200)
+        self.assertEqual((self.breaker(), self.tracked()), ("open", {"da": ("retry", 0)}))
+        # Hours later, no other target is due, so the failed probe's target probes again.
+        await self.scan("translate", 20_000)
+        self.assertEqual(len(self.translations), 2)

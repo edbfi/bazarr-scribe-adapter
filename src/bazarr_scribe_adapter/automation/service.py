@@ -191,6 +191,13 @@ async def scan(worker: Worker, kind: Kind) -> None:
                     "%s · action deferred · %s", worker.label(item.ref), failure_summary(exc)
                 )
             count += 1
+    if worker.config.mode != "dry-run":
+        try:
+            await worker.probe_fallback()
+        except UNSENT as exc:
+            logger.warning(
+                "%s · cannot reach Bazarr · %s", worker.instance.name, failure_summary(exc)
+            )
     if worker.config.mode == "dry-run":
         # One line per pass. Per-item plans are logged at DEBUG.
         logger.info(

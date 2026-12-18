@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 import httpx
 
-from bazarr_scribe_adapter.automation.lifecycle import Lifecycle, Observation, due
+from bazarr_scribe_adapter.automation.lifecycle import Lifecycle, Observation, due, key
 from bazarr_scribe_adapter.automation.queue import Queue
 from bazarr_scribe_adapter.profiles import (
     configured_languages,
@@ -114,6 +114,8 @@ class Worker:
     seen: Observation = field(init=False, default=Observation(None, None, None))
     # Translations this pass may still send under the instance's concurrency cap.
     capacity: int = field(init=False, default=0)
+    # The last failed probe's target, tried only if no other target probed this pass.
+    fallback: tuple[Item, Subtitle, str] | None = field(init=False, default=None)
     # Whether Bazarr offers whisperai now. Checked once per pass.
     whisper: bool | None = field(init=False, default=None)
 
@@ -247,50 +249,69 @@ class Worker:
                 continue
             if not due(self.lifecycle.get(ref, target), now):
                 continue
-            if self.capacity <= 0 or not self.lifecycle.admit(now):
-                return queued
-            # A 204 acknowledges enqueue only. Persist before sending, even if the
-            # connection is lost before we see the acknowledgement.
-            previous, active = self.lifecycle.send(item, source, target, now, self.seen)
-            self.capacity -= 1
-            if active:
+            if self.lifecycle.follow(item, source, target, now, self.seen):
                 # An earlier request for it still runs in Lingarr. Follow that one.
                 logger.info("%s · %s translation still running in Lingarr", label, target)
                 continue
+            if self.capacity <= 0:
+                return queued
+            admitted = self.lifecycle.admit(now, key(ref, target))
+            if admitted is None:
+                # The last probe failed on this target. Probe another one first.
+                self.fallback = self.fallback or (item, source, target)
+                continue
+            if not admitted:
+                return queued
             queued += 1
-            retry = f" · retry {previous.attempts + 1}" if previous else ""
-            logger.info(
-                "%s · requesting translation %s → %s%s", label, source.language, target, retry
-            )
-            try:
-                await self.api.translate(ref, source, target)
-            except UNSENT:
-                self.lifecycle.restore(ref, target, previous)
-                raise
-            except httpx.HTTPStatusError as exc:
-                if exc.response.is_server_error:
-                    # A proxy may answer after Bazarr queued it. Its queue tells next pass.
-                    logger.warning(
-                        "%s · %s translation unconfirmed · %s · checking Bazarr's queue next pass",
-                        label,
-                        target,
-                        failure_summary(exc),
-                    )
-                    continue
-                # Bazarr checks the request before it queues anything.
-                self.lifecycle.refused(
-                    ref, target, now, f"Bazarr refused it with {exc.response.status_code}"
-                )
-            except (httpx.HTTPError, ValueError) as exc:
-                # Bazarr drops an identical request while one is queued, so the next
-                # pass can safely send it again if its queue does not show it.
+            await self._dispatch(item, source, target, now)
+        return queued
+
+    async def probe_fallback(self) -> None:
+        """Probe with the last failed probe's target when no other target could."""
+        if self.fallback is None or self.capacity <= 0:
+            return
+        now = time.time()
+        item, source, target = self.fallback
+        if due(self.lifecycle.get(item.ref, target), now) and self.lifecycle.admit(now):
+            await self._dispatch(item, source, target, now)
+
+    async def _dispatch(self, item: Item, source: Subtitle, target: str, now: float) -> None:
+        ref = item.ref
+        label = self.label(ref)
+        # A 204 acknowledges enqueue only. Persist before sending, even if the
+        # connection is lost before we see the acknowledgement.
+        previous = self.lifecycle.send(item, source, target, now, self.seen)
+        self.capacity -= 1
+        retry = f" · retry {previous.attempts + 1}" if previous else ""
+        logger.info("%s · requesting translation %s → %s%s", label, source.language, target, retry)
+        try:
+            await self.api.translate(ref, source, target)
+        except UNSENT:
+            self.lifecycle.restore(ref, target, previous)
+            raise
+        except httpx.HTTPStatusError as exc:
+            if exc.response.is_server_error:
+                # A proxy may answer after Bazarr queued it. Its queue tells next pass.
                 logger.warning(
                     "%s · %s translation unconfirmed · %s · checking Bazarr's queue next pass",
                     label,
                     target,
                     failure_summary(exc),
                 )
-        return queued
+                return
+            # Bazarr checks the request before it queues anything.
+            self.lifecycle.refused(
+                ref, target, now, f"Bazarr refused it with {exc.response.status_code}"
+            )
+        except (httpx.HTTPError, ValueError) as exc:
+            # Bazarr drops an identical request while one is queued, so the next
+            # pass can safely send it again if its queue does not show it.
+            logger.warning(
+                "%s · %s translation unconfirmed · %s · checking Bazarr's queue next pass",
+                label,
+                target,
+                failure_summary(exc),
+            )
 
     def useful(self, item: Item, language: str) -> bool:
         """Whether a transcript in this language fills a target or feeds translation."""

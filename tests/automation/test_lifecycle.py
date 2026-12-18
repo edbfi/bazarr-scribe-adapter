@@ -67,8 +67,7 @@ class LifecycleTests(unittest.TestCase):
         # An earlier attempt still runs in Lingarr, which would refuse a duplicate.
         other = Request(10, "Completed", "Movie", "da", None, None)
         seen = Observation(Counter(), [other, running(5, EPISODE)], 1, 100)
-        _, active = self.rows.send(EPISODE, EPISODE.subtitles[0], "da", 100, seen)
-        self.assertTrue(active)
+        self.assertTrue(self.rows.follow(EPISODE, EPISODE.subtitles[0], "da", 100, seen))
         self.assertEqual(self.states(), {"episode": "running"})
         cancelled = Request(5, "Cancelled", "Episode", "da", running(5, EPISODE).source_file, None)
         self.rows.settle(Observation(Counter(), [other, cancelled], 0, 1000), 1000)
@@ -97,3 +96,26 @@ class LifecycleTests(unittest.TestCase):
         completed = Request(1, "Completed", "Episode", "da", running(1, EPISODE).source_file, None)
         _ = self.rows.reconcile(filled, Observation(Counter(), [completed], 0, 0))
         self.assertEqual(self.rows.breaker().state, "closed")
+
+    def test_busy_counts_both_queues_once(self) -> None:
+        # Bazarr extracts one source while Lingarr runs two requests from elsewhere.
+        seen = Observation(Counter(), [], 2, 0, Counter({"running": 1}))
+        self.assertEqual(self.rows.busy(seen), 3)
+        # Once Bazarr's job reaches Lingarr, it is the same work.
+        seen = Observation(Counter(), [running(5, EPISODE)], 3, 0, Counter({"running": 1}))
+        self.assertEqual(self.rows.busy(seen), 3)
+
+    def test_the_next_probe_prefers_another_target(self) -> None:
+        for _ in range(lifecycle.BREAKER_THRESHOLD):
+            self.rows.failure(0, "down")
+        self.assertTrue(self.rows.admit(10_000, "episode:7:da"))
+        self.send(EPISODE, 10_000)
+        source = running(1, EPISODE).source_file
+        failed = Request(
+            1, "Failed", "Episode", "da", source, "All configured translation services failed."
+        )
+        self.rows.settle(Observation(Counter(), [failed], 0, 20_000), 20_000)
+        # The probe failed on this target. It costs no attempt.
+        self.assertEqual([(r.state, r.attempts) for r in self.rows.rows()], [("retry", 0)])
+        self.assertIsNone(self.rows.admit(30_000, "episode:7:da"))
+        self.assertTrue(self.rows.admit(30_000, "movie:9:da"))

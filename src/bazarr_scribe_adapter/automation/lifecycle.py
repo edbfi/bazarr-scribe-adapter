@@ -57,7 +57,7 @@ def initialize(db: sqlite3.Connection) -> None:
         _ = db.execute("""
             CREATE TABLE IF NOT EXISTS breakers (
                 instance TEXT PRIMARY KEY, state TEXT NOT NULL, failures INTEGER NOT NULL,
-                opens INTEGER NOT NULL, ready_at REAL NOT NULL, reason TEXT
+                opens INTEGER NOT NULL, ready_at REAL NOT NULL, reason TEXT, probe TEXT
             )
         """)
 
@@ -150,6 +150,8 @@ class Breaker:
     opens: int
     ready_at: float
     reason: str | None
+    # The target of the last failed probe. The next probe prefers another one.
+    probe: str | None = None
 
 
 CLOSED = Breaker("closed", 0, 0, 0, None)
@@ -167,6 +169,10 @@ def classify(error: str | None) -> Literal["backend", "permanent", "item"]:
         # Lingarr tried every service. The backend is down, not this subtitle.
         return "backend"
     return "item"
+
+
+def key(ref: Ref, language: str) -> str:
+    return f"{ref.kind}:{ref.id}:{language}"
 
 
 def due(row: Translation | None, now: float) -> bool:
@@ -208,10 +214,12 @@ class Lifecycle:
     def busy(self, seen: Observation) -> int:
         """Translations queued or running for this instance, of any origin."""
         ours = sum(row.state in IN_FLIGHT for row in self.rows())
-        # Waiting in Bazarr, plus running: Bazarr's running jobs are in Lingarr's active
-        # count, which also holds requests that did not come through Bazarr.
         queue = seen.queue
-        return max(ours, queue["pending"] + max(seen.active or 0, queue["running"]))
+        # A running Bazarr job is also active in Lingarr once its content arrives there.
+        # Only Bazarr sends content requests, so those are the overlap.
+        sent = sum(r.status in ("Pending", "InProgress") for r in seen.requests or ())
+        both = min(queue["running"], sent)
+        return max(ours, queue.total() + (seen.active or 0) - both)
 
     def extracting(self, ref: Ref) -> bool:
         """Whether Bazarr may still be extracting an embedded source for this item."""
@@ -224,25 +232,39 @@ class Lifecycle:
             is not None
         )
 
+    def follow(
+        self, item: Item, source: Subtitle, target: str, now: float, seen: Observation
+    ) -> bool:
+        """Track an identical request already active in Lingarr instead of sending one.
+
+        Lingarr would refuse the duplicate. The active request's outcome counts.
+        """
+        row = self._row(item, source, target, now, "running", seen.newest)
+        request = self._match(row, seen)
+        if request is None or request.status not in ("Pending", "InProgress"):
+            return False
+        self._upsert(item, replace(row, lingarr_id=request.id - 1))
+        return True
+
     def send(
         self, item: Item, source: Subtitle, target: str, now: float, seen: Observation
-    ) -> tuple[Translation | None, bool]:
-        """Record a request before it is sent.
-
-        Returns the previous row, if any, and whether an identical request is already
-        active in Lingarr. That one is followed instead, and nothing should be sent.
-        """
+    ) -> Translation | None:
+        """Record a request before it is sent. Returns the previous row, if any."""
         previous = self.get(item.ref, target)
-        source_file = None if source.path is None else digest(source.path)
-        state: State = "queued"
         # Lingarr requests up to the newest one observed belong to earlier attempts.
-        baseline = seen.newest
-        pending = Translation(
+        self._upsert(item, self._row(item, source, target, now, "queued", seen.newest))
+        return previous
+
+    @staticmethod
+    def _row(
+        item: Item, source: Subtitle, target: str, now: float, state: State, baseline: int
+    ) -> Translation:
+        source_file = None if source.path is None else digest(source.path)
+        return Translation(
             item.ref, target, source.language, source_file, state, 0, now, now, now, baseline, None
         )
-        request = self._match(pending, seen)
-        if request is not None and request.status in ("Pending", "InProgress"):
-            state, baseline = "running", request.id - 1
+
+    def _upsert(self, item: Item, row: Translation) -> None:
         with self.db:
             _ = self.db.execute(
                 """
@@ -255,21 +277,20 @@ class Lifecycle:
                 """,
                 (
                     self.instance,
-                    item.ref.kind,
-                    item.ref.id,
-                    item.ref.series_id,
-                    target,
+                    row.ref.kind,
+                    row.ref.id,
+                    row.ref.series_id,
+                    row.language,
                     digest(item.path),
-                    source.language,
-                    source_file,
-                    state,
-                    now,
-                    now,
-                    now,
-                    baseline,
+                    row.source,
+                    row.source_file,
+                    row.state,
+                    row.sent_at,
+                    row.changed_at,
+                    row.ready_at,
+                    row.lingarr_id,
                 ),
             )
-        return previous, state == "running"
 
     def restore(self, ref: Ref, language: str, previous: Translation | None) -> None:
         """Undo send() for a request that never reached Bazarr."""
@@ -456,11 +477,11 @@ class Lifecycle:
                     probe = self.breaker().state == "probing"
                     self.failure(now, SERVICES_FAILED)
                     breaker = self.breaker()
+                    if probe:
+                        # The next probe prefers another target. It costs no attempt.
+                        self._save(replace(breaker, probe=key(row.ref, row.language)))
                     # While other requests succeed, the generic error is this subtitle's.
-                    isolated = breaker.state == "closed"
-                    # A failed probe waits past the next one, which tries another target.
-                    wait = 2 * (breaker.ready_at - now) if probe else None
-                    self._retry(row, now, SERVICES_FAILED, count=isolated, wait=wait)
+                    self._retry(row, now, SERVICES_FAILED, count=breaker.state == "closed")
                 case "item":
                     self._retry(row, now, "failed in Lingarr", count=True)
 
@@ -468,24 +489,13 @@ class Lifecycle:
         if now - row.changed_at >= INDEX_SECONDS:
             self._retry(row, now, "translated but not indexed by Bazarr", count=True)
 
-    def _retry(
-        self,
-        row: Translation,
-        now: float,
-        reason: str,
-        *,
-        count: bool = False,
-        wait: float | None = None,
-    ) -> None:
+    def _retry(self, row: Translation, now: float, reason: str, *, count: bool = False) -> None:
         row = replace(row, attempts=row.attempts + count, changed_at=now)
         if row.attempts >= MAX_ATTEMPTS:
             self._fail(row, now, f"gave up after {row.attempts} attempts · {reason}")
             return
-        if wait is None:
-            # Backend failures wait for the breaker, not for a per-item delay.
-            wait = (
-                backoff.delay(row.attempts, backoff.RETRY_BASE, backoff.RETRY_CAP) if count else 0
-            )
+        # Backend failures wait for the breaker, not for a per-item delay.
+        wait = backoff.delay(row.attempts, backoff.RETRY_BASE, backoff.RETRY_CAP) if count else 0
         with self.db:
             self._write(replace(row, state="retry", ready_at=now + wait, reason=reason))
         logger.info(
@@ -514,9 +524,10 @@ class Lifecycle:
 
     def breaker(self) -> Breaker:
         row = cast(
-            "tuple[BreakerState, int, int, float, str | None] | None",
+            "tuple[BreakerState, int, int, float, str | None, str | None] | None",
             self.db.execute(
-                "SELECT state, failures, opens, ready_at, reason FROM breakers WHERE instance=?",
+                """SELECT state, failures, opens, ready_at, reason, probe
+                FROM breakers WHERE instance=?""",
                 (self.instance,),
             ).fetchone(),
         )
@@ -525,9 +536,9 @@ class Lifecycle:
     def _save(self, breaker: Breaker) -> None:
         with self.db:
             _ = self.db.execute(
-                """INSERT INTO breakers VALUES (?,?,?,?,?,?) ON CONFLICT(instance) DO UPDATE SET
+                """INSERT INTO breakers VALUES (?,?,?,?,?,?,?) ON CONFLICT(instance) DO UPDATE SET
                 state=excluded.state, failures=excluded.failures, opens=excluded.opens,
-                ready_at=excluded.ready_at, reason=excluded.reason""",
+                ready_at=excluded.ready_at, reason=excluded.reason, probe=excluded.probe""",
                 (
                     self.instance,
                     breaker.state,
@@ -535,6 +546,7 @@ class Lifecycle:
                     breaker.opens,
                     breaker.ready_at,
                     breaker.reason,
+                    breaker.probe,
                 ),
             )
 
@@ -560,11 +572,22 @@ class Lifecycle:
         breaker = self.breaker()
         if breaker.state != "closed":
             logger.info("%s · translation backend recovered · translations resume", self.instance)
+            # Targets held back by the outage need not wait out their own delay.
+            with self.db:
+                _ = self.db.execute(
+                    "UPDATE translations SET ready_at=0 WHERE instance=? AND state='retry' "
+                    + "AND reason=?",
+                    (self.instance, SERVICES_FAILED),
+                )
         if breaker != CLOSED:
             self._save(CLOSED)
 
-    def admit(self, now: float) -> bool:
-        """Whether a translation may be sent now. When half-open, admits one probe."""
+    def admit(self, now: float, target: str | None = None) -> bool | None:
+        """Whether a translation may be sent now. When half-open, admits one probe.
+
+        Returns None for the target of the last failed probe while the breaker would
+        probe: the caller tries other targets first and this one only if none probed.
+        """
         breaker = self.breaker()
         if breaker.state == "closed":
             return True
@@ -573,6 +596,8 @@ class Lifecycle:
         if breaker.state == "probing" and any(row.state in IN_FLIGHT for row in self.rows()):
             # The probe is still queued or running. Its outcome decides.
             return False
+        if target is not None and target == breaker.probe:
+            return None
         # The cooldown has expired, or the probe ended without a verdict. One real request
         # is the only probe that covers every backend, and it fails fast while one is down.
         self._save(replace(breaker, state="probing"))
