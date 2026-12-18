@@ -113,6 +113,15 @@ adapter retries it at `temperature=0.2` and then with `scribe_v2`. A slice that 
 back otherwise valid but empty is rejected only if the original transcript had a normally
 timed, confident word in it. Clean episodes cost nothing extra.
 
+Scribe can also stack rapid repeats, such as a chanted word, on one instant. If all three
+attempts fail, the adapter takes the first response whose stacked runs it can respace.
+Each run is spread evenly across the silence between the words around it, at 0.125 to
+0.5 seconds per word. A run qualifies only if it has fewer than 24 words, every word is
+confident and the silence fits it at that pace. The respaced slice must still pass every
+other check, so loops that break the character-rate, cluster or long-word limits still
+fail. An offline re-render does the same, but only for slices with all three responses
+saved.
+
 Each repair window is limited to the smaller of 10 minutes and a third of the episode.
 Together the windows may cover 10% of the episode, or one full window if that is more.
 These retries may send each slice up to three times, and the billed repair audio of a

@@ -26,6 +26,11 @@ ZERO_LENGTH_SECONDS = 0.01
 MAX_ZERO_LENGTH_RUN = 8
 # Clean words stay under 5 s. Even a held sung note stays well below this.
 MAX_WORD_SECONDS = 20.0
+# Retiming. When every repair attempt stacks a short, confident run of words on one
+# instant, the words are spread across the silence around them at an ordinary speaking
+# rate instead of failing the slice. Runs as large as a cluster fault are loops.
+MIN_RETIMED_WORD_SECONDS = 0.125
+MAX_RETIMED_WORD_SECONDS = 0.5
 # Soft signals: songs can hold a note and quiet speech can score poorly.
 LONG_WORD_SECONDS = 8.0
 LOW_LOGPROB = -1.0
@@ -59,9 +64,13 @@ class Window:
         return self.right[1] - self.left[0]
 
 
+def speaks(word: Word) -> bool:
+    """Whether a token is a dialogue word with spoken content. Punctuation may share a timestamp."""
+    return not word.audio_event and any(c.isalnum() for c in word.text)
+
+
 def spoken(words: Sequence[Word]) -> list[Word]:
-    """Dialogue words that carry spoken content. Punctuation may share a timestamp."""
-    return [w for w in words if not w.audio_event and any(c.isalnum() for c in w.text)]
+    return [w for w in words if speaks(w)]
 
 
 def _characters(word: Word) -> int:
@@ -123,6 +132,51 @@ def faults(words: Sequence[Word]) -> set[int]:
             found.update(range(low, index + 1))
             covered = (low, index)
     return found
+
+
+def stacked(words: Sequence[Word]) -> list[tuple[int, int]]:
+    """Return ``(first, last)`` of every zero-length run long enough to be a fault."""
+    runs: list[tuple[int, int]] = []
+    first = 0
+    for index, word in enumerate([*words, None]):
+        if word is not None and _zero_length(word):
+            continue
+        if index - first >= MAX_ZERO_LENGTH_RUN:
+            runs.append((first, index - 1))
+        first = index + 1
+    return runs
+
+
+def retime(words: Sequence[Word], length: float) -> dict[int, tuple[float, float]] | None:
+    """Return new timing for every faulting zero-length run, or None if one is not credible.
+
+    Each run is spread evenly across the silence between the words around it, or the
+    slice edges, at no more than ``MAX_RETIMED_WORD_SECONDS`` per word and centred on its
+    stamps. A run qualifies only if it is shorter than a cluster fault, every word is
+    confident and the silence fits it at ``MIN_RETIMED_WORD_SECONDS`` per word. The
+    caller must still pass the result through ``faults``: retiming never relaxes the
+    character-rate, cluster or long-word rules.
+    """
+    reach = list(itertools.accumulate((word.end for word in words), max))
+    times: dict[int, tuple[float, float]] = {}
+    for first, last in stacked(words):
+        run = words[first : last + 1]
+        count = len(run)
+        if count >= MAX_CLUSTER_WORDS or any(
+            w.logprob is not None and w.logprob < LOW_LOGPROB for w in run
+        ):
+            return None
+        low = reach[first - 1] if first else 0.0
+        high = words[last + 1].start if last + 1 < len(words) else length
+        span = min(high - low, count * MAX_RETIMED_WORD_SECONDS)
+        if span < count * MIN_RETIMED_WORD_SECONDS:
+            return None
+        centre = (run[0].start + run[-1].start) / 2
+        begin = max(low, min(high - span, centre - span / 2))
+        step = span / count
+        for offset in range(count):
+            times[first + offset] = (begin + offset * step, begin + (offset + 1) * step)
+    return times
 
 
 def _seeds(indices: set[int]) -> list[tuple[int, int]]:

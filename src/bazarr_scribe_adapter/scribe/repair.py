@@ -19,10 +19,13 @@ from bazarr_scribe_adapter.scribe.spans import (
     Window,
     faults,
     plan,
+    retime,
+    speaks,
     spoken,
+    stacked,
     suspicious,
 )
-from bazarr_scribe_adapter.scribe.transcript import parse_tokens, parse_words
+from bazarr_scribe_adapter.scribe.transcript import parse_indexed, parse_tokens, parse_words
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
@@ -80,6 +83,45 @@ def accept(
     # The parser clamps late words to the slice end. They do not count as speech in it.
     length = (end - first) / pcm.SAMPLE_RATE
     return not faults(words) and (not speech or any(w.start < length for w in words))
+
+
+def retimed(transcript: object, first: int, end: int, profile: Profile) -> dict[str, object] | None:
+    """Return the slice response with its stacked runs retimed, or None if it has none.
+
+    Punctuation tokens between a run and the spoken words around it move with the run,
+    so token starts stay in order.
+    """
+    length = (end - first) / pcm.SAMPLE_RATE
+    try:
+        parsed = parse_indexed(transcript, length, profile)
+    except ScribeError:
+        return None
+    pairs = [(index, word) for index, word in parsed if speaks(word)]
+    words = [word for _, word in pairs]
+    times = retime(words, length)
+    if not times or not _is_mapping(transcript) or not _is_list(tokens := transcript.get("words")):
+        return None
+    moved = list(tokens)
+    dialogue = [index for index, word in parsed if not word.audio_event]
+    for run_first, run_last in stacked(words):
+        low = pairs[run_first - 1][0] if run_first else -1
+        high = pairs[run_last + 1][0] if run_last + 1 < len(pairs) else len(tokens)
+        clock = times[run_first][0]
+        position = run_first
+        for index in dialogue:
+            if not low < index < high:
+                continue
+            if position <= run_last and index == pairs[position][0]:
+                start, clock = times[position]
+                position += 1
+            else:
+                start = clock
+            moved[index] = {
+                **cast("Mapping[str, object]", tokens[index]),
+                "start": start,
+                "end": clock,
+            }
+    return {**transcript, "words": moved}
 
 
 def credible(words: Sequence[Word]) -> list[Word]:
@@ -257,6 +299,7 @@ def _repair_slice(
     audio: BinaryIO, first: int, end: int, profile: Profile, ledger: Ledger, speech: bool
 ) -> Piece:
     seconds = (end - first) / pcm.SAMPLE_RATE
+    responses: list[object] = []
     for params in LADDER:
         path = ledger.saved(first, end, params)
         if path is None:
@@ -276,10 +319,31 @@ def _repair_slice(
             response = None
         if accept(response, first, end, profile, speech=speech):
             return Piece(first, end, cast("Mapping[str, object]", response))
+        responses.append(response)
         logger.warning(
             "Timing repair · slice at %.1fs failed checks with %s", first / pcm.SAMPLE_RATE, params
         )
-    raise TimingFault("Timing repair did not produce valid timing")
+    piece = _fallback(responses, first, end, profile, speech)
+    if piece is None:
+        raise TimingFault("Timing repair did not produce valid timing")
+    logger.warning(
+        "Timing repair · slice at %.1fs keeps stacked words with spread timing",
+        first / pcm.SAMPLE_RATE,
+    )
+    return piece
+
+
+def _fallback(
+    responses: Sequence[object], first: int, end: int, profile: Profile, speech: bool
+) -> Piece | None:
+    """After every ladder rung failed, take the first response that passes once retimed."""
+    if len(responses) < len(LADDER):
+        return None
+    for response in responses:
+        transcript = retimed(response, first, end, profile)
+        if transcript is not None and accept(transcript, first, end, profile, speech=speech):
+            return Piece(first, end, transcript)
+    return None
 
 
 def _bounds(window: Window, duration: float) -> tuple[int, int]:
@@ -361,6 +425,9 @@ def rebuild(
 ) -> object:
     """Offline: splice saved slices, taking the first valid response per slice in ladder order.
 
+    A slice with a saved response for every rung and none valid falls back to retiming,
+    as a live repair does.
+
     ``saved`` is in request order. Each planned window must be spanned by valid slices from
     any mix of plans, so a window widened by a newer detector can use its own repair. Slices
     from later plans are tried first. Other valid slices that overlap nothing chosen are
@@ -373,17 +440,28 @@ def rebuild(
     latest = {(first, end): index for index, (first, end, _) in enumerate(requests)}
     # The sort is stable, so responses for the same slice keep their ladder order.
     requests.sort(key=lambda request: -latest[request[0], request[1]])
-    valid: dict[tuple[int, int], Piece] = {}
+    responses: dict[tuple[int, int], list[object]] = {}
     for first, end, path in requests:
-        if (first, end) in valid:
-            continue
         try:
             response = load_response(path)
         except ScribeError:
-            continue
-        if accept(response, first, end, profile, speech=had_speech(words, first, end, duration)):
-            valid[first, end] = Piece(first, end, cast("Mapping[str, object]", response))
-    pieces = list(valid.values())
+            response = None
+        responses.setdefault((first, end), []).append(response)
+    pieces: list[Piece] = []
+    for (first, end), answers in responses.items():
+        speech = had_speech(words, first, end, duration)
+        piece = next(
+            (
+                Piece(first, end, cast("Mapping[str, object]", response))
+                for response in answers
+                if accept(response, first, end, profile, speech=speech)
+            ),
+            None,
+        )
+        # A slice whose whole ladder failed may keep stacked words, as a live repair does.
+        piece = piece or _fallback(answers, first, end, profile, speech)
+        if piece is not None:
+            pieces.append(piece)
     chosen, missing = _cover(pieces, windows, duration)
     if missing:
         raise TimingFault("Saved repairs do not cover every timing fault")
