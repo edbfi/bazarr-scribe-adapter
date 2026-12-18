@@ -40,7 +40,7 @@ IN_FLIGHT: tuple[State, ...] = ("queued", "running")
 # open they cost no attempt, and they never stop an item, so no outage can leave a target
 # with nothing to retry it, or the breaker with nothing to probe.
 MAX_ATTEMPTS = 8
-# How often a target retries once failures the backend may have caused used up its attempts.
+# How often a target retries once failures that may not be its own used up its attempts.
 EXHAUSTED_SECONDS = 86_400
 # Bazarr enqueues before it acknowledges, but allow it a moment before calling a job lost.
 SETTLE_SECONDS = 120
@@ -574,7 +574,8 @@ class Lifecycle:
         elif status == "Cancelled":
             self._fail(row, now, "cancelled in Lingarr")
         elif status == "Interrupted":
-            self._retry(row, now, "interrupted by a Lingarr restart", count=True)
+            # Lingarr's restart, not the subtitle's fault, so it never stops a target.
+            self._retry(row, now, "interrupted by a Lingarr restart", count=True, transient=True)
         else:
             match classify(request.error):
                 case "permanent":
@@ -595,7 +596,7 @@ class Lifecycle:
         # most one probe an hour, taking turns. No failure of this kind stops a target, as
         # none tells the subtitle's fault from the backend's. One that keeps failing past
         # its attempts retries once a day instead, so it is still there after any outage.
-        self._retry(row, now, reason, count=start.state == "closed", backend=True)
+        self._retry(row, now, reason, count=start.state == "closed", transient=True)
 
     def _waiting_for_index(self, row: Translation, now: float) -> None:
         if now - row.changed_at >= INDEX_SECONDS:
@@ -608,10 +609,12 @@ class Lifecycle:
         reason: str,
         *,
         count: bool = False,
-        backend: bool = False,
+        transient: bool = False,
     ) -> None:
         row = replace(row, attempts=row.attempts + count, changed_at=now)
-        if row.attempts >= MAX_ATTEMPTS and not backend:
+        # A failure that may not be the target's own never stops it. Past its attempts, it
+        # retries once a day instead.
+        if row.attempts >= MAX_ATTEMPTS and not transient:
             self._fail(row, now, f"gave up after {row.attempts} attempts · {reason}")
             return
         if row.attempts >= MAX_ATTEMPTS:
@@ -715,7 +718,7 @@ class Lifecycle:
         breaker = self.breaker()
         if breaker.state == "closed":
             return 0
-        if (breaker.state == "open" and now < breaker.ready_at) or any(
+        if now < breaker.ready_at or any(
             row.state in IN_FLIGHT and not self.stalled(row, now) for row in self.rows()
         ):
             # No probe could go now anyway. The clock starts when one could.
@@ -735,7 +738,9 @@ class Lifecycle:
         breaker = self.breaker()
         if breaker.state == "closed":
             return True
-        if breaker.state == "open" and now < breaker.ready_at:
+        if now < breaker.ready_at:
+            # Cooling down, or a probe went less than its wait ago and ended without a
+            # verdict, such as one Bazarr refused or a Lingarr restart interrupted.
             return False
         if any(row.state in IN_FLIGHT and not self.stalled(row, now) for row in self.rows()):
             # A probe or an earlier request is still queued or running. Its outcome decides,
@@ -745,6 +750,8 @@ class Lifecycle:
             return None
         # The cooldown has expired, or the probe ended without a verdict. One real request
         # is the only probe that covers every backend, and it fails fast while one is down.
-        self._save(replace(breaker, state="probing", deferred=None))
+        # The next probe waits as long as this one did, whatever its outcome.
+        wait = backoff.ceiling(breaker.opens, backoff.PROBE_BASE, backoff.PROBE_CAP)
+        self._save(replace(breaker, state="probing", ready_at=now + wait, deferred=None))
         logger.info("%s · probing the translation backend with one request", self.instance)
         return True

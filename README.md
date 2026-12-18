@@ -95,20 +95,20 @@ own, a target stops and is reported. Three backend failures in a row pause trans
 for the whole instance. Each of them costs its target an attempt, like any failure while
 translation runs. While translation is paused, backend failures cost nothing. After 5
 minutes, then doubling to an hour between probes, the worker sends one request. Once the
-wait reaches an hour, it stays hourly for as long as probes fail. When a translation
-succeeds, translation resumes and every target the outage held back with attempts left
-is due again. Probes go to targets that have not failed with the backend first, then take
-turns, starting with the target that failed longest ago. Episodes and movies take turns
-too: on the other kind's turn, a probe waits until that kind has scanned. A backend
-failure never stops a target, since nothing tells the backend's fault from the
-subtitle's. A target whose attempts such failures used up retries once a day instead,
-even after a recovery, so a subtitle that always fails costs one request a day. However
-long an outage lasts, it is probed at most once an hour after the first hour, and no
-operator has to restart anything. A target that fails only with the backend and has
-attempts left, with nothing else to probe, keeps that hourly probe until it succeeds. Jobs that Bazarr loses before Lingarr records them
-also count as backend failures, so a Bazarr restart can pause translation until the
-next probe. If Bazarr refuses a probe, translation waits for the next pass. Settled
-targets of media removed from Bazarr are forgotten.
+wait reaches an hour, probes stay an hour apart for as long as they fail, or end without
+a verdict, for example when Bazarr refuses one. When a translation succeeds, translation
+resumes and every target the outage held back with attempts left is due again. Probes
+go to targets that have not failed with the backend first, then take turns, preferring
+the target that failed longest ago. For a target that failed with the backend, episodes
+and movies take turns: on the other kind's turn, its probe waits until that kind has
+scanned. Neither a backend failure nor a Lingarr restart stops a target, since neither
+is the subtitle's fault for certain. A target whose attempts such failures used up
+retries once a day instead, even after a recovery, so a subtitle that always fails costs
+one request a day. However long an outage lasts, the targets it held back are still
+there when it ends, and no operator has to restart anything. Jobs that Bazarr loses
+before Lingarr records them also count as backend failures, so a Bazarr restart can
+pause translation until the next probe. Settled targets of media removed from Bazarr are
+forgotten.
 
 At most `max_translations` translations are queued or running at once per instance.
 The count includes requests Lingarr is running for anyone else. Bazarr runs only a few

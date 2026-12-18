@@ -250,7 +250,9 @@ class LifecycleTests(unittest.TestCase):
             self.rows.failure(0, "down")
         error = "All configured batch translation services failed."
         sent: list[float] = []
-        # Two days of probes that all fail, the two targets taking turns.
+        # Two days of probes that all fail, the two targets taking turns. Probes wait without
+        # jitter, so the cap holds them a full hour apart.
+        _ = self.enterContext(patch("random.random", return_value=0.0))
         for number, item in enumerate([EPISODE, MOVIE] * 30, 1):
             now = self.rows.breaker().ready_at
             self.assertFalse(self.rows.admit(now - 1))
@@ -293,17 +295,14 @@ class LifecycleTests(unittest.TestCase):
             {r.ready_at for r in self.rows.rows()}, {1000 + lifecycle.EXHAUSTED_SECONDS}
         )
 
-    def test_probes_wait_without_jitter_up_to_a_full_hour(self) -> None:
-        waits: list[float] = []
-        with patch("random.random", return_value=0.0):
-            for _ in range(lifecycle.BREAKER_THRESHOLD):
-                self.rows.failure(0, "down")
-            for _ in range(5):
-                now = self.rows.breaker().ready_at
-                self.assertTrue(self.rows.admit(now))
-                self.rows.failure(now, "down")
-                waits.append(self.rows.breaker().ready_at - now)
-        self.assertEqual(waits, [600, 1200, 2400, 3600, 3600])
+    def test_a_lingarr_restart_never_stops_a_target(self) -> None:
+        self.send(EPISODE, 100)
+        _ = self.db.execute("UPDATE translations SET attempts=?", (lifecycle.MAX_ATTEMPTS,))
+        interrupted = replace(running(1, EPISODE), status="Interrupted")
+        self.rows.settle(Observation(Counter(), [interrupted], 0, 1000), 1000)
+        row = self.rows.get(EPISODE.ref, "da")
+        assert row is not None
+        self.assertEqual((row.state, row.ready_at), ("retry", 1000 + lifecycle.EXHAUSTED_SECONDS))
 
     def test_subtitles_that_always_fail_retry_once_a_day_after_their_attempts(self) -> None:
         error = "All configured batch translation services failed."

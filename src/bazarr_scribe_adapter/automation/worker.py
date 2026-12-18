@@ -30,12 +30,9 @@ if TYPE_CHECKING:
     from bazarr_scribe_adapter.settings import Instance, Settings
 
 logger = logging.getLogger(__name__)
-# When each instance's scan of each media kind last started, for the life of the service.
+# When each instance's scan of each media kind last ended, for the life of the service.
 # A probe held for the other kind waits until that kind has scanned.
 SCANS: dict[tuple[str, str], float] = {}
-# The media kind whose scan Bazarr last refused a probe in, and when, by instance. No
-# scan of the instance sends a translation until that kind scans again.
-REFUSED: dict[str, tuple[str, float]] = {}
 UNSENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.UnsupportedProtocol)
 # Queue key for an item whose audio language must be checked first.
 UNKNOWN_AUDIO = "und"
@@ -185,13 +182,6 @@ class Worker:
         # other work could not be counted. Translation waits until both can be read.
         unseen = seen.jobs is None or seen.requests is None or seen.active is None
         self.capacity = 0 if unseen else self.instance.max_translations - self.lifecycle.busy(seen)
-        refused = REFUSED.get(self.instance.name)
-        if refused is not None:
-            if SCANS.get((self.instance.name, refused[0]), -math.inf) > refused[1]:
-                del REFUSED[self.instance.name]
-            else:
-                # Bazarr refused a probe in this scheduler pass. Wait for the next one.
-                self.capacity = 0
 
     async def whisper_ready(self) -> bool:
         """Wait out a whisperai throttle in Bazarr instead of searching into it."""
@@ -347,11 +337,10 @@ class Worker:
             else:
                 # Bazarr checks the request before it queues anything.
                 self.lifecycle.refused(ref, target, now, f"Bazarr refused it with {code}")
-            if code == 429 or self.lifecycle.breaker().state != "closed":
-                # A refused probe leaves nothing in flight. No scan of the instance sends
-                # again before this media kind's next scan.
+            if code == 429:
+                # Bazarr is throttling. A refused probe already holds the next one until
+                # its wait is over, like a failed one.
                 self.capacity = 0
-                REFUSED[self.instance.name] = (ref.kind, now)
         except (httpx.HTTPError, ValueError) as exc:
             # Bazarr drops an identical request while one is queued, so the next
             # pass can safely send it again if its queue does not show it.

@@ -81,9 +81,8 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         state = self.enterContext(tempfile.TemporaryDirectory())
         _ = self.enterContext(patch.object(settings, "STATE_DIR", Path(state)))
         _ = self.enterContext(patch("bazarr_scribe_adapter.scribe.pool._SPACING", 0.0))
-        for state in (worker.SCANS, worker.REFUSED):
-            state.clear()
-            self.addCleanup(state.clear)
+        worker.SCANS.clear()
+        self.addCleanup(worker.SCANS.clear)
         client = await self.enterAsyncContext(
             httpx.AsyncClient(
                 base_url="http://bazarr/api/", transport=httpx.MockTransport(self.reply)
@@ -268,10 +267,10 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             # Every pass scans episodes, then movies, each with its own worker. Only episodes
             # are planned here, so a dry run of movies would only add an empty summary.
             for kind in kinds or (("episode",) if mode == "dry-run" else ("episode", "movie")):
-                # As the service records each scan before it starts.
-                worker.SCANS[instance.name, kind] = now
                 scanner = worker.Worker(config, instance, self.api, db, True, self.lingarr)
                 await service.scan(scanner, kind)
+                # As the service records each scan once it ends.
+                worker.SCANS[instance.name, kind] = now
 
     async def test_dry_run_plans_both_paths_without_reserving_work(self) -> None:
         with self.assertLogs("bazarr_scribe_adapter", "DEBUG") as logs:
@@ -1032,7 +1031,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row.ready_at, 2800 + lifecycle.EXHAUSTED_SECONDS)
         self.assertEqual((self.breaker(), self.missing), ("closed", ("da",)))
 
-    async def test_a_refused_probe_waits_for_the_next_pass(self) -> None:
+    async def test_a_refused_probe_waits_like_a_failed_one(self) -> None:
         self.indexed = ("tr",)
         self.missing = ("da", "en", "ur")
         self.targets = ()
@@ -1040,18 +1039,20 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             lifecycle.initialize(db)
             for _ in range(lifecycle.BREAKER_THRESHOLD):
                 lifecycle.Lifecycle(db, INSTANCE.name).failure(0, "down")
-        # Bazarr asks for time. Nothing was queued, and no target pays for it. The hold
-        # outlasts the movies' scan in the same pass, however late it runs, and ends only
-        # with the next episode scan.
+        # Bazarr asks for time. Nothing was queued, and no target pays for it. The next probe
+        # waits as long as a failed one would, here 5 minutes, from any scan.
         self.refuse = 429
-        await self.scan("translate", 1000, kinds=("episode",))
-        await self.scan("translate", 100_000, kinds=("movie",))
+        for at in (1000, 1100, 1299):
+            await self.scan("translate", at)
         self.assertEqual((len(self.translations), self.tracked()), (1, {}))
-        self.assertEqual(worker.REFUSED, {INSTANCE.name: ("episode", 1000)})
-        # Bazarr refuses the request itself. The target pays, and nothing else goes this pass.
+        # Bazarr refuses the request itself. The target pays, and the next probe waits too.
         self.refuse = 400
-        await self.scan("translate", 1900)
+        await self.scan("translate", 1300)
+        await self.scan("translate", 1599)
         self.assertEqual((len(self.translations), self.tracked()), (2, {"da": ("retry", 1)}))
+        self.refuse = None
+        await self.scan("translate", 1600)
+        self.assertEqual(len(self.translations), 3)
 
     async def test_a_held_probe_waits_for_the_other_kinds_scan_however_long(self) -> None:
         self.indexed = ("tr",)
@@ -1110,10 +1111,12 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         with closing(jobs.connect()) as db:
             # A probe of that movie was admitted but never reached Lingarr.
             self.assertTrue(lifecycle.Lifecycle(db, INSTANCE.name).admit(5000))
-        # The wait starts when a scan first holds the probe back, not when it could go.
+        # The next probe waits as long as that one did, 20 minutes, to 6200. The hold for
+        # the movie starts when a scan first holds the probe back, not when it could go.
         await self.scan("translate", 5900)
+        await self.scan("translate", 6800)
         self.assertEqual(len(self.translations), 2)
-        await self.scan("translate", 5900 + 900)
+        await self.scan("translate", 7700)
         self.assertEqual(len(self.translations), 3)
 
     async def test_settled_translations_of_media_removed_from_bazarr_are_forgotten(self) -> None:

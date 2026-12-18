@@ -106,8 +106,6 @@ async def _scan(
     config: Settings, instance: Instance, kind: Kind, db: sqlite3.Connection
 ) -> tuple[bool, bool]:
     """Whether the queue took a grant, and whether it found the job slot busy."""
-    # Even a scan that fails gives up a probe held for it.
-    SCANS[instance.name, kind] = time.time()
     worker = None
     try:
         key = (await asyncio.to_thread(instance.key_file.read_text, encoding="utf-8")).strip()
@@ -129,6 +127,9 @@ async def _scan(
     except Exception as exc:
         # Isolate a broken instance without losing this pass's grant rotation.
         logger.warning("%s · %s scan deferred · %s", instance.name, kind, failure_summary(exc))
+    # A finished scan, even a failed one, had its chance at a probe held for it, including
+    # a hold it started itself.
+    SCANS[instance.name, kind] = time.time()
     # A late reconciliation error cannot undo a grant already committed.
     return (worker is not None and worker.granted, worker is not None and worker.held)
 
