@@ -111,7 +111,7 @@ class Session:
             raise SetupError("That Lingarr was already added. Select its number when pairing.")
         _, key = questions.credential(ui, files, "Lingarr API key", optional=True)
         client = self.client(address, key)
-        ui.say("Reading scheduler and translation service requirements…")
+        ui.say("Reading scheduler, batch translation and translation service requirements…")
         plan = lingarr.plan(client)
         ui.say(
             f"Found {plan.service_count} translation service(s). At least one has all required fields.",
@@ -123,6 +123,25 @@ class Session:
             )
             if ui.yes("Stop scheduled translation across ALL libraries on this Lingarr?"):
                 plan = plan.without_automation()
+        if not plan.batching_ready and plan.batch_translation:
+            ui.say(
+                f"Lingarr batch translation is on with a batch size of {plan.max_batch_size}. Small batches can outlast Bazarr's timeout. Very large ones, or 0 for a whole subtitle, can hit Lingarr's request timeout or the model's output limit."
+            )
+            if ui.yes(f"Set the batch size to {plan.proposed_batch_size}?", default=True):
+                plan = plan.with_batching()
+        elif not plan.batching_ready:
+            ui.say(
+                "Lingarr batch translation sends many subtitle lines per model request. Without it, long subtitles can outlast Bazarr's timeout."
+            )
+            if plan.batch_support == "some":
+                ui.say(
+                    "Only some of your services support batches. Batch mode uses only those. If they all fail, Lingarr does not fall back to the others."
+                )
+            if ui.yes(
+                f"Turn on batch translation with up to {plan.proposed_batch_size} lines per request?",
+                default=plan.batch_support == "all",
+            ):
+                plan = plan.with_batching()
         for warning in plan.warnings:
             ui.note(warning)
         translator = Translator(Remote(label, client, plan), address, key, first_pair)

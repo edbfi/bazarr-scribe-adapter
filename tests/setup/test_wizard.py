@@ -1,9 +1,10 @@
 """Drive the whole prompt sequence against stateful HTTP fixtures."""
 
 import io
+import json
 from collections import deque
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 from urllib.parse import parse_qs
 
 import httpx
@@ -20,10 +21,24 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
 
+_LINGARR_DEFAULTS = {
+    "auth_enabled": "true",
+    "automation_enabled": "true",
+    "use_batch_translation": "false",
+    "max_batch_size": "0",
+}
+_LINGARR_APPLIED = {
+    "auth_enabled": "true",
+    "automation_enabled": "false",
+    "use_batch_translation": "true",
+    "max_batch_size": "100",
+}
+
+
 class Services:
     def __init__(self) -> None:
         self.providers: dict[str, dict[str, dict[str, object]]] = {}
-        self.scheduled: dict[str, str] = {}
+        self.lingarrs: dict[str, dict[str, str]] = {}
         self.writes: list[str] = []
         self.failure: int | None = None
         self.drift: bool = False
@@ -109,20 +124,24 @@ class Services:
         return httpx.Response(204)
 
     def lingarr(self, host: str, request: httpx.Request) -> httpx.Response:
-        enabled = self.scheduled.setdefault(host, "true")
+        # Lingarr 1.5.0 seeds batching off with size 0. Automation is on in these fixtures.
+        settings = self.lingarrs.setdefault(host, dict(_LINGARR_DEFAULTS))
         path = request.url.path
         if path.endswith("/Setting/multiple/get"):
-            return httpx.Response(200, json={"auth_enabled": "true", "automation_enabled": enabled})
+            assert json.loads(request.content) == list(_LINGARR_DEFAULTS)
+            return httpx.Response(200, json=settings)
         if path.endswith("/TranslationService"):
-            return httpx.Response(200, json=[{"provider": "google", "id": 2}])
-        if path.endswith("/Plugin/google/status"):
+            return httpx.Response(200, json=[{"provider": "localai", "id": 2}])
+        if path.endswith("/Plugin/localai/status"):
             assert request.url.params["serviceId"] == "2"
             return httpx.Response(
-                200, json={"provider": "google", "configured": True, "missingFields": []}
+                200, json={"provider": "localai", "configured": True, "missingFields": []}
             )
         assert path.endswith("/Setting/multiple/set") and request.method == "POST"
         self.writes.append(host)
-        self.scheduled[host] = "false"
+        body = cast("dict[str, str]", json.loads(request.content))
+        assert set(body) <= set(_LINGARR_DEFAULTS) - {"auth_enabled"}
+        settings.update(body)
         return httpx.Response(200)
 
 
@@ -155,7 +174,11 @@ def connection(
         "y",
         "y",
         *([str(lingarr) if reuse else "0"] if index > 1 else []),
-        *([] if reuse else [f"https://l{lingarr}.private/prefix", f"private-key-l{lingarr}", "y"]),
+        *(
+            []
+            if reuse
+            else [f"https://l{lingarr}.private/prefix", f"private-key-l{lingarr}", "y", "y"]
+        ),
         "y",
     ]
 
@@ -213,6 +236,8 @@ def test_multiple_instances_and_shared_translator(
     assert ui.summary.status == "verified"
     assert services.writes == ["l1.private", "l2.private", "b1.private", "b2.private", "b3.private"]
     assert len(ui.summary.verified) == 6
+    assert services.lingarrs == {"l1.private": _LINGARR_APPLIED, "l2.private": _LINGARR_APPLIED}
+    assert "batch translation is off" not in ui.summary.json()
     for number, translator in ((1, 1), (2, 2), (3, 1)):
         remote = services.providers[f"b{number}.private"]
         assert remote["general"]["enabled_providers"] == ["first", "whisperai"]
@@ -362,6 +387,7 @@ def test_mounted_keys_and_translate_only_keep_whisper_and_schedule(home: Path) -
         paths[2],
         "n",
         "n",
+        "n",
         "https://other.private",
         "n",
         "n",
@@ -371,7 +397,8 @@ def test_mounted_keys_and_translate_only_keep_whisper_and_schedule(home: Path) -
     assert services.writes == ["b1.private"]
     assert "sampled movie" in ui.summary.json()
     assert "alternate route" in ui.summary.json()
-    assert services.scheduled == {"l1.private": "true"}
+    assert "batch translation is off" in ui.summary.json()
+    assert services.lingarrs == {"l1.private": _LINGARR_DEFAULTS}
     data = services.providers["b1.private"]
     assert data["whisperai"]["pass_video_name"] is False
     assert data["translator"]["lingarr_url"] == "https://other.private"
