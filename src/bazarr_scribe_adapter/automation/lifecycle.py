@@ -29,6 +29,10 @@ UNREACHABLE = "lost while Lingarr was unreachable"
 LOST = "lost before reaching Lingarr"
 # Failures that may be the backend's rather than the subtitle's. They feed the breaker.
 BACKEND = (SERVICES_FAILED, UNREACHABLE, LOST)
+# A target its retries ran out on while the breaker was open. It gets one more on recovery.
+OUTAGE = "stopped during a backend outage"
+UNINDEXED = "translated but not indexed by Bazarr"
+ACTIVE = ("Pending", "InProgress")
 # Bazarr renames a running embedded translation while it extracts, so its pair is unknown.
 ANY_PAIR = ("*", "*")
 # Requested from Bazarr and not yet finished in Lingarr.
@@ -64,7 +68,7 @@ def initialize(db: sqlite3.Connection) -> None:
         _ = db.execute("""
             CREATE TABLE IF NOT EXISTS breakers (
                 instance TEXT PRIMARY KEY, state TEXT NOT NULL, failures INTEGER NOT NULL,
-                opens INTEGER NOT NULL, ready_at REAL NOT NULL, reason TEXT
+                opens INTEGER NOT NULL, ready_at REAL NOT NULL, reason TEXT, deferred REAL
             )
         """)
 
@@ -160,6 +164,8 @@ class Breaker:
     opens: int
     ready_at: float
     reason: str | None
+    # When a scan first held its fallback probe for the other media kind's older target.
+    deferred: float | None = None
 
 
 CLOSED = Breaker("closed", 0, 0, 0, None)
@@ -177,10 +183,6 @@ def classify(error: str | None) -> Literal["backend", "permanent", "item"]:
         # Lingarr tried every service. The backend is down, not this subtitle.
         return "backend"
     return "item"
-
-
-def key(ref: Ref, language: str) -> str:
-    return f"{ref.kind}:{ref.id}:{language}"
 
 
 def due(row: Translation | None, now: float) -> bool:
@@ -221,7 +223,14 @@ class Lifecycle:
 
     def busy(self, seen: Observation) -> int:
         """Translations queued or running for this instance, of any origin."""
-        ours = sum(row.state in IN_FLIGHT for row in self.rows())
+        flight = [row for row in self.rows() if row.state in IN_FLIGHT]
+        # Lingarr times out a translation in half an hour. A request it still reports
+        # active after hours is stuck there, and must not hold a slot forever.
+        stalled = [row for row in flight if self.stalled(row, seen.at)]
+        stuck = sum(
+            (r := self._match(row, seen)) is not None and r.status in ACTIVE for row in stalled
+        )
+        ours = len(flight) - len(stalled)
         # A running Bazarr job is also active in Lingarr once its content arrives there.
         # Both report the same source path, so only matching pairs are the same work.
         sent = Counter(
@@ -233,7 +242,12 @@ class Lifecycle:
         for (source, target), count in seen.sources.items():
             jobs[source, _LINGARR_CODES.get(target, target)] += count
         both = (jobs & sent).total()
-        return max(ours, seen.queue.total() + (seen.active or 0) - both)
+        return max(ours, seen.queue.total() + (seen.active or 0) - stuck - both)
+
+    @staticmethod
+    def stalled(row: Translation, now: float) -> bool:
+        """Whether a request has been in flight for longer than any real translation takes."""
+        return row.state in IN_FLIGHT and now - row.sent_at >= QUEUE_SECONDS
 
     def others_first(self, now: float, kind: Kind, failed_at: float) -> bool:
         """Whether the other media kind has a due target to probe before this one.
@@ -468,22 +482,30 @@ class Lifecycle:
                 # Give Bazarr a moment before calling a request lost.
                 if seen.at - row.sent_at < SETTLE_SECONDS:
                     continue
-                # Bazarr lost the job, or it failed before Lingarr recorded it: against an
-                # unreachable Lingarr, or one Bazarr cannot reach although the adapter can.
-                self._backend(row, now, UNREACHABLE if seen.requests is None else LOST)
+                if any(self._same(row, r) and r.status == "Completed" for r in seen.requests or ()):
+                    # Lingarr answered from a stored translation without recording a request,
+                    # and Bazarr lost the result again. That is this target's problem.
+                    self._retry(row, now, UNINDEXED, count=True)
+                else:
+                    # Bazarr lost the job, or it failed before Lingarr recorded it: against an
+                    # unreachable Lingarr, or one Bazarr cannot reach although the adapter can.
+                    self._backend(row, now, UNREACHABLE if seen.requests is None else LOST)
+
+    @staticmethod
+    def _same(row: Translation, request: Request) -> bool:
+        """Whether a Lingarr request translates this row's source to its target."""
+        return (
+            row.source_file is not None
+            and request.source_file == row.source_file
+            and request.target == _LINGARR_CODES.get(row.language, row.language)
+            and request.media_type == ("Episode" if row.ref.kind == "episode" else "Movie")
+        )
 
     def _match(self, row: Translation, seen: Observation) -> Request | None:
-        if row.source_file is None:
-            return None
-        target = _LINGARR_CODES.get(row.language, row.language)
-        media_type = "Episode" if row.ref.kind == "episode" else "Movie"
         for request in seen.requests or ():  # Newest first.
-            if (
-                request.source_file == row.source_file
-                and request.target == target
-                and request.media_type == media_type
-                # Lingarr refuses a duplicate of an active request, so that one is ours.
-                and (request.id > row.lingarr_id or request.status in ("Pending", "InProgress"))
+            # Lingarr refuses a duplicate of an active request, so that one is ours.
+            if self._same(row, request) and (
+                request.id > row.lingarr_id or request.status in ACTIVE
             ):
                 return request
         return None
@@ -529,16 +551,25 @@ class Lifecycle:
         count = breaker.state == "closed" or (
             probe and backoff.capped(breaker.opens, backoff.PROBE_BASE, backoff.PROBE_CAP)
         )
-        self._retry(row, now, reason, count=count)
+        stopped = None if breaker.state == "closed" else OUTAGE
+        self._retry(row, now, reason, count=count, stopped=stopped)
 
     def _waiting_for_index(self, row: Translation, now: float) -> None:
         if now - row.changed_at >= INDEX_SECONDS:
-            self._retry(row, now, "translated but not indexed by Bazarr", count=True)
+            self._retry(row, now, UNINDEXED, count=True)
 
-    def _retry(self, row: Translation, now: float, reason: str, *, count: bool = False) -> None:
+    def _retry(
+        self,
+        row: Translation,
+        now: float,
+        reason: str,
+        *,
+        count: bool = False,
+        stopped: str | None = None,
+    ) -> None:
         row = replace(row, attempts=row.attempts + count, changed_at=now)
         if row.attempts >= MAX_ATTEMPTS:
-            self._fail(row, now, f"gave up after {row.attempts} attempts · {reason}")
+            self._fail(row, now, stopped or f"gave up after {row.attempts} attempts · {reason}")
             return
         # Backend failures wait for the breaker, not for a per-item delay.
         wait = backoff.delay(row.attempts, backoff.RETRY_BASE, backoff.RETRY_CAP) if count else 0
@@ -570,9 +601,9 @@ class Lifecycle:
 
     def breaker(self) -> Breaker:
         row = cast(
-            "tuple[BreakerState, int, int, float, str | None] | None",
+            "tuple[BreakerState, int, int, float, str | None, float | None] | None",
             self.db.execute(
-                """SELECT state, failures, opens, ready_at, reason
+                """SELECT state, failures, opens, ready_at, reason, deferred
                 FROM breakers WHERE instance=?""",
                 (self.instance,),
             ).fetchone(),
@@ -582,9 +613,9 @@ class Lifecycle:
     def _save(self, breaker: Breaker) -> None:
         with self.db:
             _ = self.db.execute(
-                """INSERT INTO breakers VALUES (?,?,?,?,?,?) ON CONFLICT(instance) DO UPDATE SET
+                """INSERT INTO breakers VALUES (?,?,?,?,?,?,?) ON CONFLICT(instance) DO UPDATE SET
                 state=excluded.state, failures=excluded.failures, opens=excluded.opens,
-                ready_at=excluded.ready_at, reason=excluded.reason""",
+                ready_at=excluded.ready_at, reason=excluded.reason, deferred=excluded.deferred""",
                 (
                     self.instance,
                     breaker.state,
@@ -592,6 +623,7 @@ class Lifecycle:
                     breaker.opens,
                     breaker.ready_at,
                     breaker.reason,
+                    breaker.deferred,
                 ),
             )
 
@@ -617,15 +649,31 @@ class Lifecycle:
         breaker = self.breaker()
         if breaker.state != "closed":
             logger.info("%s · translation backend recovered · translations resume", self.instance)
-            # Targets held back by the outage need not wait out their own delay.
+            # Targets held back by the outage need not wait out their own delay. Those it
+            # stopped get one more attempt. Failing again with the breaker closed stops them.
             with self.db:
                 _ = self.db.execute(
                     "UPDATE translations SET ready_at=0 WHERE instance=? AND state='retry' "
                     + f"AND reason IN ({','.join('?' * len(BACKEND))})",
                     (self.instance, *BACKEND),
                 )
+                _ = self.db.execute(
+                    "UPDATE translations SET state='retry', attempts=?, ready_at=0 "
+                    + "WHERE instance=? AND state='failed' AND reason=?",
+                    (MAX_ATTEMPTS - 1, self.instance, OUTAGE),
+                )
         if breaker != CLOSED:
             self._save(CLOSED)
+
+    def deferred(self, now: float) -> float:
+        """When scans began holding the probe for the other media kind. Starts the clock."""
+        breaker = self.breaker()
+        if breaker.state == "closed":
+            return 0
+        if breaker.deferred is None:
+            self._save(replace(breaker, deferred=now))
+            return now
+        return breaker.deferred
 
     def admit(self, now: float, row: Translation | None = None) -> bool | None:
         """Whether a translation may be sent now. When half-open, admits one probe.
@@ -639,7 +687,7 @@ class Lifecycle:
             return True
         if breaker.state == "open" and now < breaker.ready_at:
             return False
-        if any(row.state in IN_FLIGHT and now - row.sent_at < QUEUE_SECONDS for row in self.rows()):
+        if any(row.state in IN_FLIGHT and not self.stalled(row, now) for row in self.rows()):
             # A probe or an earlier request is still queued or running. Its outcome decides,
             # unless Lingarr has reported it running for hours. It still takes a slot.
             return False
@@ -647,6 +695,6 @@ class Lifecycle:
             return None
         # The cooldown has expired, or the probe ended without a verdict. One real request
         # is the only probe that covers every backend, and it fails fast while one is down.
-        self._save(replace(breaker, state="probing"))
+        self._save(replace(breaker, state="probing", deferred=None))
         logger.info("%s · probing the translation backend with one request", self.instance)
         return True

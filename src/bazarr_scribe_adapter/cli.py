@@ -6,6 +6,7 @@ import math
 import os
 import shlex
 import sqlite3
+import time
 from collections import Counter
 from contextlib import closing
 from datetime import UTC, datetime
@@ -63,6 +64,7 @@ def pipeline_status(db: sqlite3.Connection, instances: Iterable[str]) -> dict[st
     initialize(db)
     names = sorted({*instances, *(name for (name,) in _instances(db))})
     report: dict[str, object] = {}
+    now = time.time()
     for name in names:
         lifecycle = Lifecycle(db, name)
         breaker = lifecycle.breaker()
@@ -84,6 +86,8 @@ def pipeline_status(db: sqlite3.Connection, instances: Iterable[str]) -> dict[st
                     "attempts": row.attempts,
                     "since": _time(row.changed_at),
                     **({"next_retry": _time(row.ready_at)} if row.state == "retry" else {}),
+                    # In flight for longer than any translation takes. Lingarr may be stuck.
+                    **({"stalled": True} if Lifecycle.stalled(row, now) else {}),
                     **({"reason": row.reason} if row.reason else {}),
                 }
                 for row in rows

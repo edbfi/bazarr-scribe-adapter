@@ -284,18 +284,16 @@ class Worker:
             return
         now = time.time()
         item, source, target, failed_at = self.fallback
-        breaker = self.lifecycle.breaker()
-        # The other media kind's scan probes first if its target is older. A due row that no
-        # scan can send, such as one with incomplete metadata, holds the probe for at most
-        # one interval after the breaker could probe. A probe in flight is refused anyway.
-        waited = (
-            breaker.state != "closed" and now - breaker.ready_at >= self.config.interval_seconds
-        )
+        if not due(self.lifecycle.get(item.ref, target), now):
+            return
+        # The other media kind's scan probes its older target. One that no scan can send,
+        # such as one with incomplete metadata, holds the probe for one interval.
         if (
-            due(self.lifecycle.get(item.ref, target), now)
-            and (waited or not self.lifecycle.others_first(now, item.ref.kind, failed_at))
-            and self.lifecycle.admit(now)
+            self.lifecycle.others_first(now, item.ref.kind, failed_at)
+            and now - self.lifecycle.deferred(now) < self.config.interval_seconds
         ):
+            return
+        if self.lifecycle.admit(now):
             await self._dispatch(item, source, target, now)
 
     async def _dispatch(self, item: Item, source: Subtitle, target: str, now: float) -> None:

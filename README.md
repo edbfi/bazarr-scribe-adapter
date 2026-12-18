@@ -95,9 +95,10 @@ own, a target stops and is reported. Three backend failures in a row pause trans
 for the whole instance. After 5 minutes, then up to an hour between probes, the worker
 sends one request. When a translation succeeds, translation resumes. Probes take turns,
 starting with the target that failed longest ago. Failed probes cost no retry while they
-back off. Once they are hourly, each failed probe costs its target one, so subtitles that
-always fail stop after 8 each instead of probing forever. The price is that an outage of
-more than about 8 hours per waiting target stops those targets too. Jobs that Bazarr
+back off. Once they are hourly, each failed probe costs its target one and that target's
+own retry delay, so subtitles that always fail stop after 8 each instead of probing
+forever. A long outage can stop good targets the same way. When the backend recovers,
+each of them gets one more attempt, and only failing again stops it for good. Jobs that Bazarr
 loses before Lingarr records them also count as backend failures, so a Bazarr restart
 can pause translation until the next probe. Settled targets of media removed from Bazarr
 are forgotten.
@@ -111,6 +112,9 @@ While Bazarr throttles whisperai, for example for 5 minutes after the adapter re
 the worker waits and searches on a later pass.
 
 The `--status` command prints each instance's breaker and tracked translations as JSON.
+A translation still in flight after 6 hours is marked `stalled`: Lingarr may be stuck on
+it, and it no longer takes a slot. Restarting Lingarr marks it interrupted, and the
+worker retries it.
 To retry a stopped target, clear it with `--forget-translation INSTANCE KIND MEDIA_ID LANGUAGE`.
 
 ## Untagged audio

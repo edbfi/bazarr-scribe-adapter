@@ -937,7 +937,10 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         with closing(jobs.connect()) as db:
             # A probe of that movie was admitted but never reached Lingarr.
             self.assertTrue(lifecycle.Lifecycle(db, INSTANCE.name).admit(5000))
-        await self.scan("translate", 5000 + 900)
+        # The wait starts when a scan first holds the probe back, not when it could go.
+        await self.scan("translate", 5900)
+        self.assertEqual(len(self.translations), 2)
+        await self.scan("translate", 5900 + 900)
         self.assertEqual(len(self.translations), 3)
 
     async def test_settled_translations_of_media_removed_from_bazarr_are_forgotten(self) -> None:

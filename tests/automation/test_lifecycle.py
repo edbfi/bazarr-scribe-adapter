@@ -149,6 +149,11 @@ class LifecycleTests(unittest.TestCase):
         jobs = Counter({"running": 1})
         seen = Observation(Counter(), [running(5, EPISODE)], 3, 0, jobs, Counter([(source, "da")]))
         self.assertEqual(self.rows.busy(seen), 3)
+        # A request still in flight hours later is stuck in Lingarr. It frees its slot.
+        self.send(EPISODE, 0)
+        late = Observation(Counter(), [running(5, EPISODE)], 1, lifecycle.QUEUE_SECONDS)
+        self.assertEqual(self.rows.busy(late), 0)
+        _ = self.db.execute("DELETE FROM translations")
         # Requests Bazarr no longer waits for are not the jobs it is running, even for the
         # same source when the target differs.
         orphans = [running(5, EPISODE), running(6, MOVIE)]
@@ -196,27 +201,49 @@ class LifecycleTests(unittest.TestCase):
         # Three probes back off to hourly for free. From then on each costs an attempt.
         self.assertEqual(sent, 3 + 2 * lifecycle.MAX_ATTEMPTS)
 
-    def test_a_target_that_alone_fails_every_probe_eventually_stops(self) -> None:
+    def test_targets_an_outage_stopped_get_one_more_attempt_on_recovery(self) -> None:
         for _ in range(lifecycle.BREAKER_THRESHOLD):
             self.rows.failure(0, "down")
-        source = running(1, EPISODE).source_file
-        now = 0.0
+        error = "All configured batch translation services failed."
         sent = 0
+        now = 0.0
         row = None
         while sent < 40 and (row is None or row.state != "failed"):
-            now = max(now, self.rows.breaker().ready_at, row.ready_at if row else 0) + 1
-            # The only target left probes, early batches spend tokens, then it fails.
-            self.assertIsNot(self.rows.admit(now), False)
+            now = max(self.rows.breaker().ready_at, row.ready_at if row else 0) + 1
+            self.assertTrue(self.rows.admit(now))
             self.send(EPISODE, now)
             sent += 1
-            error = "All configured batch translation services failed."
-            failed = Request(sent, "Failed", "Episode", "da", source, error)
+            failed = replace(running(sent, EPISODE), status="Failed", error=error)
             self.rows.settle(Observation(Counter(), [failed], 0, now + 1), now + 1)
             row = self.rows.get(EPISODE.ref, "da")
         assert row is not None
-        self.assertEqual((row.state, row.attempts), ("failed", lifecycle.MAX_ATTEMPTS))
-        # Three probes back off to hourly for free. From then on each costs an attempt.
-        self.assertEqual(sent, 3 + lifecycle.MAX_ATTEMPTS)
+        self.assertEqual((row.state, row.reason), ("failed", lifecycle.OUTAGE))
+        # Another target proves the backend works again.
+        self.rows.success()
+        row = self.rows.get(EPISODE.ref, "da")
+        assert row is not None
+        self.assertEqual((row.state, row.attempts, row.ready_at), ("retry", 7, 0))
+        # It fails once more with the backend healthy, so it stops for good.
+        self.send(EPISODE, now + 10)
+        failed = replace(running(sent + 1, EPISODE), status="Failed", error=error)
+        self.rows.settle(Observation(Counter(), [failed], 0, now + 11), now + 11)
+        self.rows.success()
+        row = self.rows.get(EPISODE.ref, "da")
+        assert row is not None
+        self.assertEqual(row.state, "failed")
+        self.assertNotEqual(row.reason, lifecycle.OUTAGE)
+
+    def test_a_resend_lingarr_answers_from_its_store_is_not_a_backend_failure(self) -> None:
+        # Lingarr translated it before. A resend reuses that without a new request.
+        done = replace(running(1, EPISODE), status="Completed")
+        _ = self.rows.send(
+            EPISODE, EPISODE.subtitles[0], "da", 1000, Observation(Counter(), [done], 0, 1000)
+        )
+        self.rows.settle(Observation(Counter(), [done], 0, 2000), 2000)
+        row = self.rows.get(EPISODE.ref, "da")
+        assert row is not None
+        self.assertEqual((row.state, row.attempts, row.reason), ("retry", 1, lifecycle.UNINDEXED))
+        self.assertEqual(self.rows.breaker().failures, 0)
 
     def test_due_targets_of_the_other_media_type_take_the_probe_first(self) -> None:
         self.send(MOVIE, 0)
