@@ -84,7 +84,7 @@ through Bazarr again, and Bazarr ignores a request that matches one it has queue
 | Observation | Action |
 | --- | --- |
 | Queued in Bazarr or running in Lingarr | Wait |
-| Gone from Bazarr's queue before Lingarr recorded it, for example after a restart | Retry, and count it as a backend failure |
+| Gone from Bazarr's queue before Lingarr recorded it, for example after a restart | Retry, and count it as a backend failure. With another translator, retry with backoff |
 | Lingarr finished, but Bazarr lost the result | Retry. Lingarr reuses its stored translation |
 | Lingarr failed or was interrupted by a restart | Retry with backoff |
 | All Lingarr services failed, or Lingarr is unreachable | Pause translation for the instance |

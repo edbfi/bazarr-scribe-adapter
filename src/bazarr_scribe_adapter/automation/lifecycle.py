@@ -491,14 +491,12 @@ class Lifecycle:
         for row, request in matched:
             if request is not None and request.status in ACTIVE:
                 # Only Bazarr's running job for this source is this request. Lingarr keeps
-                # running requests a restarted Bazarr no longer waits for.
+                # running requests a restarted Bazarr no longer waits for. An embedded one,
+                # renamed after its extraction, may cover another row until it ends.
                 source = (row.source_file or "", row.language)
                 if sources[source] > 0 and jobs[row.pair] > 0:
                     sources[source] -= 1
                     jobs[row.pair] -= 1
-                elif jobs[ANY_PAIR] > 0 and not self.stalled(row, seen.at):
-                    # Bazarr names a running embedded translation after its extraction.
-                    jobs[ANY_PAIR] -= 1
             if request is not None:
                 self._observed(row, request, now, start)
             elif row.state == "translated":

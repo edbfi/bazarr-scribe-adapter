@@ -72,10 +72,13 @@ class LifecycleTests(unittest.TestCase):
     def test_a_request_bazarr_no_longer_runs_covers_no_queued_job(self) -> None:
         self.send(EPISODE, 100)
         self.send(MOVIE, 200)
-        # Bazarr restarted. Lingarr still runs the episode, and the movie waits in Bazarr.
-        seen = Observation(Counter({("tr", "da"): 1}), [running(1, EPISODE)], 1, 1000)
-        self.rows.settle(seen, 1000)
-        self.assertEqual(self.states(), {"episode": "running", "movie": "queued"})
+        # Bazarr restarted. Lingarr still runs the episode, and the movie waits in Bazarr,
+        # perhaps extracting an embedded source.
+        for job in (("tr", "da"), ANY_PAIR):
+            with self.subTest(job=job):
+                seen = Observation(Counter({job: 1}), [running(1, EPISODE)], 1, 1000)
+                self.rows.settle(seen, 1000)
+                self.assertEqual(self.states(), {"episode": "running", "movie": "queued"})
 
     def test_without_lingarr_a_job_that_ended_unindexed_is_the_targets_failure(self) -> None:
         self.send(EPISODE, 100)
