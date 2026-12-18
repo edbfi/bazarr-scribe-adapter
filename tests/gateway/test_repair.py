@@ -136,10 +136,7 @@ class RepairTests(GatewayCase):
 
     def test_caps_block_before_any_repair_request(self) -> None:
         jobs.arm(VIDEO, 30)
-        with (
-            patch.object(spans, "REPAIR_FRACTION", 0.01),
-            patch.object(spans, "MIN_REPAIR_ALLOWANCE_SECONDS", 1.0),
-        ):
+        with patch.object(spans, "repair_allowance", return_value=1.0):
             self.assertEqual(self.asr(AUDIO).status_code, 502)
         self.assertEqual((self.slices, self.records()), ([], []))
         # Another path cannot repair this job, so it cannot retire this path's block.

@@ -35,10 +35,10 @@ LONG_GAP_SECONDS = 2.0
 PAUSE_SEARCH_SECONDS = 2.0
 PAUSE_MARGIN_SECONDS = 0.05
 MERGE_GAP_SECONDS = 10.0
-# Repair caps. Exceeding either blocks the job for review.
+# Repair caps. Exceeding either blocks the job for review. The allowance never drops
+# below one maximal window, so a window the planner permits always fits the episode.
 MAX_WINDOW_SECONDS = 600.0
 REPAIR_FRACTION = 0.10
-MIN_REPAIR_ALLOWANCE_SECONDS = 120.0
 
 
 class TimingFault(ScribeError):
@@ -229,4 +229,5 @@ def plan(words: Sequence[Word], duration: float) -> list[Window]:
 
 
 def repair_allowance(duration: float) -> float:
-    return max(duration * REPAIR_FRACTION, MIN_REPAIR_ALLOWANCE_SECONDS)
+    """Repair audio one plan may cover: one maximal window, or a fraction of long media."""
+    return max(duration * REPAIR_FRACTION, MAX_WINDOW_SECONDS)

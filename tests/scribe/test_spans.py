@@ -2,6 +2,7 @@ import unittest
 from typing import final
 
 from bazarr_scribe_adapter.scribe.spans import (
+    MAX_WINDOW_SECONDS,
     PAUSE_MARGIN_SECONDS,
     TimingFault,
     Window,
@@ -209,20 +210,36 @@ class CapTests(unittest.TestCase):
         self.assertGreater(window.longest, 550.0)
 
     def test_total_over_allowance_raises(self) -> None:
-        words = [w for base in (10, 110, 210) for w in island(base, 40)]
+        # Long media: ten percent of 8000 s outgrows one maximal window.
+        words = [w for base in (10, 1000) for w in island(base, 420)]
         with self.assertRaisesRegex(TimingFault, "allowance"):
-            _ = plan(words, 1000.0)
+            _ = plan(words, 8000.0)
 
     def test_total_just_under_allowance_passes(self) -> None:
-        words = [w for base in (10, 110, 210) for w in island(base, 38)]
-        windows = plan(words, 1000.0)
-        self.assertEqual(len(windows), 3)
-        self.assertLess(total(windows), repair_allowance(1000.0))
-        self.assertGreater(total(windows), 0.99 * repair_allowance(1000.0))
+        words = [w for base in (10, 1000) for w in island(base, 395)]
+        windows = plan(words, 8000.0)
+        self.assertEqual(len(windows), 2)
+        self.assertLess(total(windows), repair_allowance(8000.0))
+        self.assertGreater(total(windows), 0.99 * repair_allowance(8000.0))
 
-    def test_allowance_scales_with_long_media(self) -> None:
-        words = [w for base in (10, 110, 210) for w in island(base, 40)]
-        self.assertEqual(len(plan(words, 3000.0)), 3)
+    def test_allowance_never_drops_below_one_maximal_window(self) -> None:
+        for duration in (60.0, 600.0, 2880.0, 6000.0):
+            self.assertEqual(repair_allowance(duration), MAX_WINDOW_SECONDS)
+        self.assertEqual(repair_allowance(8000.0), 800.0)
+
+    def test_any_permitted_window_fits_a_short_episode(self) -> None:
+        # Ten percent of a 48-minute episode is 288 s. A window the planner allows must fit.
+        (window,) = plan(island(10, 590), 2880.0)
+        self.assertGreater(window.longest, 0.10 * 2880.0)
+        self.assertLessEqual(window.longest, MAX_WINDOW_SECONDS)
+        windows = plan([w for base in (10, 1000) for w in island(base, 145)], 2880.0)
+        self.assertEqual(len(windows), 2)
+        self.assertGreater(total(windows), 0.10 * 2880.0)
+
+    def test_short_episode_total_over_one_window_raises(self) -> None:
+        words = [w for base in (10, 1000) for w in island(base, 300)]
+        with self.assertRaisesRegex(TimingFault, "allowance"):
+            _ = plan(words, 1800.0)
 
 
 @final

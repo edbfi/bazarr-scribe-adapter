@@ -81,8 +81,9 @@ and splices them in. Each slice is at most 60 seconds. If a slice still fails, t
 adapter retries it at `temperature=0.2` and then with `scribe_v2`. Clean episodes cost
 nothing extra.
 
-Repair windows are limited to 10 minutes each and to 10% of the episode, or 2 minutes if
-that is more. Retries may bill each window up to three times. Repairs of automatic jobs
+Each repair window is at most 10 minutes. Together they may cover 10% of the episode, or
+one full 10-minute window if that is more, so any window the planner accepts can be
+repaired. Retries may bill each window up to three times. Repairs of automatic jobs
 count against the automatic budget. Every repair request is recorded before it is sent,
 and its response is saved before it is used.
 
