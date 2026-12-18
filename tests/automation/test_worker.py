@@ -1,10 +1,13 @@
+import hashlib
+import io
+import json
 import os
 import tempfile
 import unittest
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
-from typing import override
+from typing import cast, override
 from unittest.mock import patch
 from urllib.parse import parse_qs
 
@@ -13,13 +16,19 @@ import httpx
 from bazarr_scribe_adapter import settings
 from bazarr_scribe_adapter.automation import queue, service, worker
 from bazarr_scribe_adapter.automation.client import Bazarr
+from bazarr_scribe_adapter.gateway import detection
+from bazarr_scribe_adapter.profiles import Profile
+from bazarr_scribe_adapter.scribe.detect import Detection
 from bazarr_scribe_adapter.settings import Instance, Settings, Sources
-from bazarr_scribe_adapter.storage import budget, jobs
+from bazarr_scribe_adapter.storage import budget, detections, jobs
 
 VIDEO = "/library/episode.mkv"
 SOURCE = "/library/episode.tr.srt"
 INSTANCE = Instance("main", "http://bazarr", Path("/unused"), targets=("en", "da"))
 LIMITS = budget.Limits(max_seconds=2, daily_seconds=3, monthly_seconds=4)
+# Room for one language check of at most two 32-second excerpts.
+CHECK_LIMITS = budget.Limits(max_seconds=2, daily_seconds=70, monthly_seconds=700)
+PCM = b"\x05\x00" * 32_000
 
 
 class WorkerTests(unittest.IsolatedAsyncioTestCase):
@@ -39,11 +48,18 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.duration: float = 2
         self.languages: str = "tr:tur"
         self.sources: Sources = ()
+        self.limits: budget.Limits = LIMITS
+        # Scribe's answers to language checks, and whether Bazarr still asks for them.
+        self.answers: list[Detection] = []
+        self.checks: int = 0
+        self.bazarr_asks: bool = True
+        self.slow_search: bool = False
 
     @override
     async def asyncSetUp(self) -> None:
         state = self.enterContext(tempfile.TemporaryDirectory())
         _ = self.enterContext(patch.object(settings, "STATE_DIR", Path(state)))
+        _ = self.enterContext(patch("bazarr_scribe_adapter.scribe.pool._SPACING", 0.0))
         client = await self.enterAsyncContext(
             httpx.AsyncClient(
                 base_url="http://bazarr/api/", transport=httpx.MockTransport(self.reply)
@@ -74,6 +90,10 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                 self.searches += 1
                 if self.change_during_search:
                     self.indexed = ("tr",)
+                if self.slow_search:
+                    raise httpx.ReadTimeout("Bazarr is still encoding")
+                if not self.audio and (not self.bazarr_asks or self.language_check() != "tr"):
+                    return httpx.Response(200, json={"data": []})
                 candidate = {
                     "provider": "whisperai",
                     "language": "tr",
@@ -104,7 +124,11 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                 # Simulate Bazarr calling back before the download request returns.
                 with jobs.exclusive_job() as acquired, closing(jobs.connect()) as conn:
                     self.assertTrue(acquired)
-                    self.claims.append(jobs.claim(conn, "pcm", VIDEO, self.duration).status)
+                    self.claims.append(
+                        jobs.claim(
+                            conn, hashlib.sha256(PCM).hexdigest(), VIDEO, self.duration
+                        ).status
+                    )
                 return httpx.Response(204)
             case "PATCH", "/api/subtitles":
                 form = parse_qs(request.content.decode())
@@ -115,9 +139,22 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             case _:
                 self.fail(f"unexpected {request.method} {request.url}")
 
+    def language_check(self) -> str:
+        """Bazarr uploads untagged audio and reads the adapter's answer."""
+
+        def identify(_excerpt: bytes) -> Detection:
+            self.checks += 1
+            return self.answers.pop(0)
+
+        with patch.object(detection, "identify", identify):
+            response = detection.detect_audio(
+                io.BytesIO(PCM), len(PCM), hashlib.sha256(PCM).digest(), VIDEO
+            )
+        return cast("dict[str, str]", json.loads(response.content))["language_code"]
+
     async def scan(self, mode: str, now: int = 1000, grace: int = 0) -> None:
         instance = replace(INSTANCE, sources=self.sources)
-        config = Settings((instance,), mode=mode, grace_seconds=grace, limits=LIMITS)
+        config = Settings((instance,), mode=mode, grace_seconds=grace, limits=self.limits)
         # Reopen state each time to exercise persistence across worker restarts.
         with (
             closing(jobs.connect()) as db,
@@ -219,7 +256,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_ambiguous_or_disabled_audio_never_starts_provider_search(self) -> None:
         self.missing = ("tr", "en", "da")
-        for self.audio in ((), ("en",), ("en", "ar")):
+        for self.audio in (("en",), ("en", "ar")):
             await self.scan("automatic")
         self.languages = "tr:tur,en:eng"
         self.audio = ("tr", "en")
@@ -307,3 +344,192 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.claims, [])
         await self.scan("automatic", 8200)
         self.assertEqual(self.claims, [202])
+
+    async def test_dry_run_counts_untagged_audio_without_checking(self) -> None:
+        self.audio = ()
+        self.limits = CHECK_LIMITS
+        with self.assertLogs(service.logger, "INFO") as logs:
+            await self.scan("dry-run")
+            await self.scan("translate")
+        self.assertEqual(
+            [line.rpartition(" · ")[2] for line in logs.output],
+            ["would detect audio language 1"],
+        )
+        self.assertEqual((self.searches, self.checks), (0, 0))
+
+    async def test_untagged_audio_is_checked_after_grace_then_transcribed(self) -> None:
+        self.audio = ()
+        self.limits = CHECK_LIMITS
+        self.answers = [Detection("tur", 0.97)]
+        await self.scan("automatic", 1000, 10)
+        self.assertEqual(self.searches, 0)
+        await self.scan("automatic", 1010, 10)
+        self.assertEqual((self.searches, self.checks, self.claims), (1, 1, []))
+        with closing(jobs.connect()) as db:
+            self.assertFalse(detections.active(db, 1010))
+        # The next pass treats the audio as Turkish. Bazarr's later upload is a cache hit.
+        await self.scan("automatic", 1011, 10)
+        self.assertEqual((self.searches, self.checks, self.claims), (2, 1, [202]))
+        self.indexed = ("tr",)
+        await self.scan("automatic", 1012, 10)
+        self.assertEqual(self.translations, [(SOURCE, "da")])
+
+    async def test_other_or_uncertain_language_is_checked_once(self) -> None:
+        self.audio = ()
+        self.limits = CHECK_LIMITS
+        self.answers = [Detection("ara", 0.99)]
+        for now in (1000, 5000, 9000):
+            await self.scan("automatic", now)
+        self.assertEqual((self.searches, self.checks, self.claims), (1, 1, []))
+
+    async def test_check_waits_while_bazarr_remembers_an_earlier_answer(self) -> None:
+        self.audio = ()
+        self.limits = CHECK_LIMITS
+        self.bazarr_asks = False
+        await self.scan("automatic", 1000)
+        await self.scan("automatic", 1001)
+        self.assertEqual((self.searches, self.checks), (1, 0))
+        with closing(jobs.connect()) as db:
+            self.assertFalse(detections.active(db, 1001))
+        self.bazarr_asks = True
+        self.answers = [Detection("tur", 0.97)]
+        await self.scan("automatic", 4600)
+        await self.scan("automatic", 4601)
+        self.assertEqual((self.searches, self.checks, self.claims), (3, 1, [202]))
+
+    async def test_check_needs_room_for_one_excerpt(self) -> None:
+        self.audio = ()
+        self.limits = budget.Limits(max_seconds=2, daily_seconds=31, monthly_seconds=700)
+        await self.scan("automatic")
+        self.assertEqual((self.searches, self.checks), (0, 0))
+        self.limits = budget.Limits(max_seconds=2, daily_seconds=34, monthly_seconds=700)
+        self.answers = [Detection("tur", 0.97)]
+        await self.scan("automatic")
+        self.assertEqual((self.searches, self.checks), (1, 1))
+
+    async def test_check_for_an_indexed_subtitle_to_translate(self) -> None:
+        self.audio = ()
+        self.limits = CHECK_LIMITS
+        self.missing = ("da",)
+        self.indexed = ("tr",)
+        await self.scan("translate")
+        self.assertEqual((self.searches, self.translations), (0, []))
+        self.answers = [Detection("tur", 0.97)]
+        await self.scan("automatic")
+        self.assertEqual((self.searches, self.checks), (1, 1))
+        await self.scan("translate")
+        self.assertEqual(self.translations, [(SOURCE, "da")])
+
+    async def test_unreachable_or_failing_bazarr_releases_the_grant(self) -> None:
+        self.audio = ()
+        self.limits = CHECK_LIMITS
+        request = httpx.Request("GET", "http://bazarr/api/providers/episodes")
+
+        def failure(status: int) -> httpx.HTTPStatusError:
+            response = httpx.Response(status)
+            return httpx.HTTPStatusError(str(status), request=request, response=response)
+
+        for now, error, pending in (
+            (1000, httpx.ConnectError("offline"), False),
+            (4600, failure(500), False),
+            # A proxy gave up while Bazarr may still upload. The grant lapses on its own.
+            (8200, failure(504), True),
+        ):
+            with patch.object(Bazarr, "candidates", side_effect=error):
+                await self.scan("automatic", now)
+            with closing(jobs.connect()) as db:
+                self.assertEqual(detections.active(db, now), pending)
+
+    async def test_operator_check_does_not_skip_automatic_grace(self) -> None:
+        self.audio = ()
+        self.limits = CHECK_LIMITS
+        self.languages = "tr:tur,en:eng"
+        # An operator armed English and checked the audio. It is Turkish.
+        jobs.arm(VIDEO, 2, Profile("en", "eng"))
+        self.answers = [Detection("tur", 0.97)]
+        self.assertEqual(self.check_as_bazarr(900), "tr")
+        await self.scan("automatic", 1000, 60)
+        self.assertEqual(self.claims, [])
+        await self.scan("automatic", 1060, 60)
+        self.assertEqual(self.claims, [202])
+
+    def check_as_bazarr(self, now: float = 1000) -> str:
+        """A language check that arrives outside a worker search."""
+        config = Settings(mode="automatic", limits=self.limits)
+        with (
+            patch.object(settings, "load_settings", return_value=config),
+            patch.dict(os.environ, SCRIBE_LANGUAGES=self.languages, SCRIBE_CAPTIONS="false"),
+            patch("time.time", return_value=now),
+        ):
+            return self.language_check()
+
+    async def test_grant_outlives_a_search_that_times_out(self) -> None:
+        self.audio = ()
+        self.limits = CHECK_LIMITS
+        self.slow_search = True
+        await self.scan("automatic", 1000, 10)
+        await self.scan("automatic", 1010, 10)
+        # Bazarr finishes encoding and uploads after the worker gave up waiting.
+        self.answers = [Detection("tur", 0.97)]
+        self.assertEqual(self.check_as_bazarr(1100), "tr")
+        with closing(jobs.connect()) as db:
+            self.assertFalse(detections.active(db, 1100))
+        # Grace already passed before the check. The transcription search starts at once.
+        self.slow_search = False
+        await self.scan("automatic", 1101, 10)
+        self.assertEqual((self.checks, self.claims), (1, [202]))
+
+    async def test_tag_added_while_waiting_keeps_grace(self) -> None:
+        self.audio = ()
+        self.limits = CHECK_LIMITS
+        await self.scan("automatic", 1000, 60)
+        # Bazarr learns the audio tag before the language check is due.
+        self.audio = ("tr",)
+        await self.scan("automatic", 1001, 60)
+        self.assertEqual((self.searches, self.claims), (0, []))
+        await self.scan("automatic", 1061, 60)
+        self.assertEqual(self.claims, [202])
+
+    async def test_cached_answer_for_a_renamed_file_keeps_grace(self) -> None:
+        self.audio = ()
+        self.limits = CHECK_LIMITS
+        self.seed_answer()
+        self.assertEqual(self.check_as_bazarr(950), "tr")
+        await self.scan("automatic", 1000, 60)
+        self.assertEqual(self.claims, [])
+        await self.scan("automatic", 1060, 60)
+        self.assertEqual((self.checks, self.claims), (0, [202]))
+
+    async def test_worker_check_answered_from_cache_keeps_served_grace(self) -> None:
+        self.audio = ()
+        self.limits = CHECK_LIMITS
+        self.seed_answer()
+        await self.scan("automatic", 1000, 60)
+        await self.scan("automatic", 1060, 60)
+        self.assertEqual((self.searches, self.checks, self.claims), (1, 0, []))
+        await self.scan("automatic", 1061, 60)
+        self.assertEqual(self.claims, [202])
+
+    async def test_late_cache_answer_after_a_timeout_keeps_served_grace(self) -> None:
+        self.audio = ()
+        self.limits = CHECK_LIMITS
+        self.seed_answer()
+        self.slow_search = True
+        await self.scan("automatic", 1000, 10)
+        await self.scan("automatic", 1010, 10)
+        # Bazarr uploads after the worker gave up. The cache answers it.
+        self.assertEqual(self.check_as_bazarr(1100), "tr")
+        self.slow_search = False
+        await self.scan("automatic", 1101, 10)
+        self.assertEqual((self.checks, self.claims), (0, [202]))
+
+    def seed_answer(self) -> None:
+        """Another path already paid for this audio's check."""
+        fingerprint = hashlib.sha256(PCM).hexdigest()
+        paid = detections.Funding("permit:original", metered=False)
+        with closing(jobs.connect()) as db:
+            with db:
+                _ = db.execute("BEGIN IMMEDIATE")
+                sequence = detections.begin(db, fingerprint, "/library/old.mkv", paid, 1, 900)
+            assert sequence is not None
+            detections.finish(db, fingerprint, sequence, "done", Detection("tur", 0.97))

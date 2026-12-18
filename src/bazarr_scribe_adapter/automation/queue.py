@@ -75,6 +75,14 @@ class Queue:
             )
             return bool(row.rowcount)
 
+    def discard(self, ref: Ref, language: str) -> None:
+        with self.db:
+            _ = self.db.execute(
+                """DELETE FROM automation WHERE instance=? AND kind=? AND media_id=?
+                AND action='source' AND language=?""",
+                (self.instance, ref.kind, ref.id, language),
+            )
+
     def pending_extraction(self, ref: Ref) -> bool:
         return (
             self.db.execute(

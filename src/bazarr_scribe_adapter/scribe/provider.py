@@ -93,6 +93,19 @@ def transcribe(
     return load_response(submit(audio, duration_seconds, profile, _Primary(review_path), Params()))
 
 
+def select(duration_seconds: float) -> pool.Selection:
+    """Choose the account for one request, or raise NotSubmitted before any paid I/O."""
+    config = load_settings()
+    try:
+        return (
+            pool.select_account(config.accounts, duration_seconds, REVIEW_DIR.parent)
+            if config.accounts
+            else pool.select_single(config.key_file or KEY_PATH, REVIEW_DIR.parent)
+        )
+    except pool.PoolUnavailable as error:
+        raise NotSubmitted(str(error)) from None
+
+
 def submit(
     audio: BinaryIO | bytes,
     duration_seconds: float,
@@ -101,16 +114,7 @@ def submit(
     params: Params,
 ) -> Path:
     """Send one request and return the path of its complete, privately saved response."""
-    config = load_settings()
-    try:
-        selected = (
-            pool.select_account(config.accounts, duration_seconds, REVIEW_DIR.parent)
-            if config.accounts
-            else pool.select_single(config.key_file or KEY_PATH, REVIEW_DIR.parent)
-        )
-    except pool.PoolUnavailable as error:
-        raise NotSubmitted(str(error)) from None
-
+    selected = select(duration_seconds)
     review_path = recorder.begin(selected.name)
     try:
         staging, temporary = _open_review_staging(review_path)
@@ -181,7 +185,7 @@ def _open_review_staging(path: Path) -> tuple[BinaryIO, Path]:
     return os.fdopen(descriptor, "wb"), pending
 
 
-def _throttled(response: httpx.Response) -> bool:
+def throttled(response: httpx.Response) -> bool:
     # Only an explicit provider rejection permits a new claim. Unknown or
     # truncated responses (including intermediary errors) stay blocked.
     body = bytearray()
@@ -232,7 +236,7 @@ def _receive_response(
             ) as response,
         ):
             pool.record_response(REVIEW_DIR.parent, selected.name, response)
-            if response.status_code == 429 and _throttled(response):
+            if response.status_code == 429 and throttled(response):
                 raise NotSubmitted("ElevenLabs declined the request due to throttling")
             if not response.is_success:
                 logger.warning("Scribe returned HTTP %d", response.status_code)

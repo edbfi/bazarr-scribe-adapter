@@ -61,14 +61,45 @@ that can mean thousands of translations. Either way, an item is translated only 
 eligible subtitles share one language.
 
 The worker transcribes a missing subtitle only when exactly one enabled language
-matches the audio tracks, and only if the result fills a target or can be
-translated. Bazarr's WhisperAI provider then sends the matching stream.
+matches the audio tracks, or a [language check](#untagged-audio) found one, and only if
+the result fills a target or can be translated. Bazarr's WhisperAI provider then sends the matching stream.
 This relies on standard three-letter track tags, such as `tur`. Bazarr falls back to the
 first track when no tag matches. Languages with two ISO 639-2 codes, such as French
 (`fre`/`fra`), therefore still need a single audio track.
 
 Dry runs log one summary per instance and media type on each pass. Set `SCRIBE_LOG_LEVEL=DEBUG`
 to log each planned action.
+
+## Untagged audio
+
+When a file's audio has no language tag, or its only tag is `und`, Bazarr uploads the
+first track to `/detect-language` before it offers a transcription. The adapter answers from its
+cache, or it pays Scribe to identify a short excerpt. The excerpt is four 8-second windows
+near 20, 40, 60 and 80% of the audio. Each window is the most speech-like stretch within
+45 seconds of its point, so cold opens, title music and credits are skipped. If Scribe is
+less than 80% sure, one more excerpt from other scenes is sent. A check bills at most
+64 seconds of audio, about 20 credits. Audio of 32 seconds or less is sent whole.
+
+A check needs funding:
+
+- `--arm PATH SECONDS`, for any enabled language, funds one check. The permit still pays
+  for a transcription if the check finds its language. Arming the path again funds
+  another check.
+- In automatic mode, after the grace period, the worker lets each untagged item be checked
+  once. The excerpts count against the budget. A cached answer also covers a renamed file.
+  The worker sees untagged audio only if Bazarr reads the tags from the file itself. In
+  Bazarr's language settings, turn on **Deep analyze media file to get audio tracks
+  language** and leave **Treat unknown language audio track as** empty.
+
+| Answer | Meaning |
+| --- | --- |
+| An enabled code, such as `tr` | Bazarr offers a Scribe transcription in that language |
+| `und` | Another language, or Scribe was unsure. No transcription is offered |
+| Empty | No check was funded, it failed, or a transcription was pending. Restart Bazarr, or wait, before you search again |
+
+Answers are stored per audio fingerprint, so a restart or a repeated upload never pays
+again. Bazarr's provider remembers each answer for up to 12 hours. If Bazarr already asked
+about a path, restart Bazarr after arming it, or wait, before you search again.
 
 ## Timing repair
 
@@ -110,7 +141,7 @@ offline. `--recheck` leaves subtitles published with `--import-srt` alone.
 
 | Command | Effect |
 | --- | --- |
-| `--arm PATH SECONDS` | Authorizes a new job, or a repair-only retry of a rejected or marked one |
+| `--arm PATH SECONDS` | Authorizes a new job and one language check, or a repair-only retry of a rejected or marked job |
 | `--rerender PATH` | Rebuilds a rejected job's subtitle offline from saved responses |
 | `--recheck PATH` | Marks a delivered job for a repair-only retry if current checks find new faults |
 | `--import-srt PATH FILE` | Publishes a reviewed subtitle for a rejected job |

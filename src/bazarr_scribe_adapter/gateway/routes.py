@@ -11,6 +11,7 @@ from litestar.datastructures import State
 from litestar.exceptions import HTTPException
 
 from bazarr_scribe_adapter import settings
+from bazarr_scribe_adapter.gateway.detection import detect_audio
 from bazarr_scribe_adapter.gateway.transcription import PCM_BYTES_PER_SECOND, process_audio
 from bazarr_scribe_adapter.gateway.upload import InvalidUpload, UploadTooLarge, read_audio_upload
 from bazarr_scribe_adapter.profiles import (
@@ -57,9 +58,45 @@ async def healthz() -> Response[str]:
     return Response("", status_code=200 if ready else 503)
 
 
-@post("/detect-language")
-async def detect_language() -> Response[str]:
-    return Response("", status_code=422)
+@post("/detect-language", status_code=200, request_max_body_size=None)
+async def detect_language(request: GatewayRequest) -> Response[str]:
+    params = cast("MultiDict[str]", request.query_params)
+    video_file = params.get("video_file", "")
+    if (
+        any(len(params.getall(name, ())) != 1 for name in ("encode", "video_file"))
+        or params.get("encode") != "false"
+        or not video_file.startswith("/")
+        or not request.headers.get("content-type", "").lower().startswith("multipart/form-data;")
+    ):
+        return Response("", status_code=400)
+    try:
+        declared_size = int(request.headers.get("content-length", "0"))
+    except ValueError:
+        return Response("", status_code=400)
+    if declared_size > MAX_PCM_BYTES + MULTIPART_OVERHEAD:
+        return Response("", status_code=413)
+
+    try:
+        async with read_audio_upload(
+            request,
+            max_pcm_bytes=MAX_PCM_BYTES,
+            multipart_overhead=MULTIPART_OVERHEAD,
+            timeout_seconds=UPLOAD_TIMEOUT_SECONDS,
+        ) as (audio, size, digest):
+            if size < MIN_PCM_BYTES or size % 2:
+                return Response("", status_code=400)
+            return await run_sync(detect_audio, audio, size, digest, video_file)
+    except TimeoutError:
+        return Response("", status_code=408)
+    except UploadTooLarge:
+        return Response("", status_code=413)
+    except InvalidUpload, ValueError:
+        return Response("", status_code=400)
+    except sqlite3.Error:
+        return Response("", status_code=503)
+    except Exception as error:
+        logger.warning("Language check failed: %s", type(error).__name__)
+        return Response("", status_code=500)
 
 
 @post("/asr", status_code=200, request_max_body_size=None)

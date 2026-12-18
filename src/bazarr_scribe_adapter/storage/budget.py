@@ -90,7 +90,7 @@ def _state(conn: sqlite3.Connection, key: str, now: float) -> str | None:
 
 
 def fits(conn: sqlite3.Connection, now: float, limits: Limits, samples: int) -> bool:
-    """Check daily and monthly limits, counting primary audio and every billed repair slice."""
+    """Check daily and monthly limits, counting primary audio, billed repair slices and language checks."""
     today = datetime.fromtimestamp(now, UTC).date()
     month = today.replace(day=1).isoformat()
     return (
@@ -104,6 +104,9 @@ def fits(conn: sqlite3.Connection, now: float, limits: Limits, samples: int) -> 
                     UNION ALL
                     SELECT day, end_sample - first_sample FROM repairs
                     WHERE status != 'unsent' AND day >= ?
+                    UNION ALL
+                    SELECT day, samples FROM detections
+                    WHERE metered = 1 AND status != 'unsent' AND day >= ?
                 )
             )
             """,
@@ -113,6 +116,7 @@ def fits(conn: sqlite3.Connection, now: float, limits: Limits, samples: int) -> 
                 limits.daily_seconds * _SAMPLE_RATE,
                 samples,
                 limits.monthly_seconds * _SAMPLE_RATE,
+                month,
                 month,
                 month,
             ),
