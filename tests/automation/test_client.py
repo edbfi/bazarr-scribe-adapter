@@ -3,6 +3,7 @@ from urllib.parse import parse_qs
 
 import httpx
 
+from bazarr_scribe_adapter.automation import models
 from bazarr_scribe_adapter.automation.client import Bazarr
 from bazarr_scribe_adapter.automation.models import Item, Ref, Subtitle
 
@@ -76,9 +77,24 @@ class BazarrTests(unittest.IsolatedAsyncioTestCase):
                         ("da",),
                         (Subtitle("tr", SOURCE, 80), Subtitle("tr", None, 81)),
                     ),
-                    Item(refs[2], "/other.mkv", (), (), ()),
+                    Item(refs[2], "/other.mkv", (), (), (), untagged=True),
                 ],
             )
+
+    def test_only_missing_audio_languages_count_as_untagged(self) -> None:
+        row = {"sonarrEpisodeId": 1, "sonarrSeriesId": 2, "path": VIDEO}
+        row |= {"missing_subtitles": [], "subtitles": []}
+        for audio, untagged in (
+            (None, True),
+            ([], True),
+            ({"name": None, "code2": None}, True),
+            # Bazarr's provider reads this tag itself and never asks for a language check.
+            ([{"name": "Filipino", "code2": None}], False),
+            ([{"name": "Turkish", "code2": "tr"}], False),
+        ):
+            with self.subTest(audio=audio):
+                item = models.parse_item("episode", row | {"audio_language": audio})
+                self.assertEqual(item.untagged, untagged)
 
     async def test_separate_regular_matches_from_transcription_candidates(self) -> None:
         def reply(request: httpx.Request) -> httpx.Response:

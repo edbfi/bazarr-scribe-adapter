@@ -3,14 +3,20 @@
 import logging
 import time
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 import httpx
 
 from bazarr_scribe_adapter.automation.queue import Queue, forget
-from bazarr_scribe_adapter.profiles import configured_languages, default_captions, profile_for
-from bazarr_scribe_adapter.storage import budget, jobs
+from bazarr_scribe_adapter.profiles import (
+    configured_languages,
+    default_captions,
+    enabled_language,
+    profile_for,
+)
+from bazarr_scribe_adapter.scribe.speech import FIRST_SAMPLES
+from bazarr_scribe_adapter.storage import budget, detections, jobs
 
 if TYPE_CHECKING:
     import sqlite3
@@ -22,6 +28,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 UNSENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.UnsupportedProtocol)
+# Queue key for an item whose audio language must be checked first.
+UNKNOWN_AUDIO = "und"
 # Bazarr selects among several audio tracks by the ISO 639-2/B tag and otherwise
 # falls back to the first track. Files may tag these languages with the T code.
 AMBIGUOUS_TAGS = frozenset(
@@ -70,7 +78,7 @@ def source_for(item: Item, scope: Container[str] | None = None) -> Subtitle | No
 
 def plan_summary(planned: Counter[tuple[str, str]]) -> str:
     groups: list[str] = []
-    for action in ("transcribe", "translate"):
+    for action in ("detect", "transcribe", "translate"):
         counts = sorted(
             ((count, pair) for (kind, pair), count in planned.items() if kind == action),
             key=lambda entry: (-entry[0], entry[1]),
@@ -116,11 +124,23 @@ class Worker:
             return None
         return scope or configured_languages()
 
+    def resolved(self, item: Item) -> Item:
+        """Use a confident paid check for audio without a language tag."""
+        if item.audio or not item.untagged:
+            return item
+        found = detections.for_path(self.db, item.path)
+        language = enabled_language(found.language) if found and found.confident else None
+        return replace(item, audio=(language,)) if language else item
+
     async def process(self, item: Item, remaining: int) -> int:
         # Reconcile queued jobs even if the item has left Wanted.
         if self.config.mode != "dry-run":
             for language in self.queue.reconcile(item):
                 logger.info("%s · indexed %s", self.label(item.ref), language)
+        item = self.resolved(item)
+        if self.config.mode != "dry-run" and (item.audio or not item.untagged):
+            # No check is needed. A waiting one would only skew the queue order.
+            self.queue.discard(item.ref, UNKNOWN_AUDIO)
         targets = self.targets(item)
         if not targets or remaining <= 0:
             return 0
@@ -171,7 +191,25 @@ class Worker:
                     )
         return queued
 
+    def useful(self, item: Item, language: str) -> bool:
+        """Whether a transcript in this language fills a target or feeds translation."""
+        label = self.label(item.ref)
+        if language not in item.missing:
+            logger.debug("%s · Bazarr does not request %s source subtitles", label, language)
+            return False
+        scope = self.sources()
+        # Without a single eligible source today, a transcript feeds translation only if
+        # no other in-scope subtitle language is indexed.
+        others = {s.language for s in eligible(item, scope)} - {language}
+        feeds = (scope is None or language in scope) and not others
+        if language not in self.targets(item) and not feeds:
+            logger.debug("%s · %s would fill no target or translation source", label, language)
+            return False
+        return True
+
     async def _transcribe(self, item: Item) -> int:
+        if not item.audio:
+            return await self._detect(item) if item.untagged else 0
         ref = item.ref
         label = self.label(ref)
         now = time.time()
@@ -183,16 +221,7 @@ class Worker:
             logger.debug("%s · no unambiguous enabled audio language", label)
             return 0
         language = enabled[0]
-        if language not in item.missing:
-            logger.debug("%s · Bazarr does not request %s source subtitles", label, language)
-            return 0
-        scope = self.sources()
-        # Without a single eligible source today, a transcript feeds translation only if
-        # no other in-scope subtitle language is indexed.
-        others = {s.language for s in eligible(item, scope)} - {language}
-        feeds = (scope is None or language in scope) and not others
-        if language not in self.targets(item) and not feeds:
-            logger.debug("%s · %s would fill no target or translation source", label, language)
+        if not self.useful(item, language):
             return 0
         if self.config.mode == "dry-run":
             logger.debug("%s · would seek %s transcription after grace", label, language)
@@ -200,10 +229,13 @@ class Worker:
             return 0
 
         # Give normal Bazarr provider searches a head start. Never hold a transaction
-        # while waiting on Bazarr or while it calls back into /asr.
-        _ = self.queue.remember(item, "source", language, now + self.config.grace_seconds)
+        # while waiting on Bazarr or while it calls back into /asr. The worker grants a
+        # language check only after grace, so an item it checked may search at once.
+        checked = detections.granted(self.db, item.path)
+        ready = now if checked else now + self.config.grace_seconds
+        _ = self.queue.remember(item, "source", language, ready)
         due = self.queue.due(ref, language, now)
-        if due is None or budget.active(self.db, now):
+        if due is None or budget.active(self.db, now) or detections.active(self.db, now):
             return 0
         limits = self.config.limits
         permit = profile_for(language, default_captions()).permit_key(item.path)
@@ -220,6 +252,81 @@ class Worker:
             self.queue.defer(ref, language, time.time())
             raise
 
+    async def _detect(self, item: Item) -> int:
+        """Have Bazarr upload untagged audio once so the adapter can check its language."""
+        ref = item.ref
+        label = self.label(ref)
+        now = time.time()
+        if detections.attempted(self.db, item.path):
+            logger.debug("%s · audio language unknown after a language check", label)
+            if self.config.mode != "dry-run":
+                self.queue.discard(ref, UNKNOWN_AUDIO)
+            return 0
+        # Check only if an enabled language would lead to a transcription or translation.
+        scope = self.sources()
+        if not any(
+            source_for(heard, scope) or self.useful(heard, language)
+            for language in configured_languages()
+            for heard in (replace(item, audio=(language,)),)
+        ):
+            return 0
+        if self.config.mode == "dry-run":
+            logger.debug("%s · would check audio language after grace", label)
+            self.planned["detect", "audio language"] += 1
+            return 0
+
+        _ = self.queue.remember(item, "source", UNKNOWN_AUDIO, now + self.config.grace_seconds)
+        limits = self.config.limits
+        if (
+            self.queue.due(ref, UNKNOWN_AUDIO, now) is None
+            or budget.active(self.db, now)
+            or detections.active(self.db, now)
+        ):
+            return 0
+        if limits is None or not budget.fits(self.db, now, limits, FIRST_SAMPLES):
+            logger.debug("%s · no automatic headroom for a language check", label)
+            return 0
+        with jobs.exclusive_job() as idle:
+            if not idle:
+                return 0
+        self.queue.defer(ref, UNKNOWN_AUDIO, now)
+        with self.db:
+            _ = self.db.execute("BEGIN IMMEDIATE")
+            if not detections.authorize(self.db, item.path, now):
+                return 1
+        granted, self.granted = self.granted, True
+        logger.info("%s · checking audio language via Bazarr", label)
+        # Bazarr's provider search uploads untagged audio to /detect-language. Encoding a
+        # long episode can outlast this request, so after a timeout the single-use grant
+        # lapses on its own.
+        pending = False
+        try:
+            _ = await self.api.candidates(item, item.missing[0])
+        except UNSENT:
+            self.granted = granted
+            raise
+        except httpx.HTTPStatusError as error:
+            # A proxy may give up while Bazarr is still encoding.
+            pending = error.response.status_code in (502, 503, 504)
+            raise
+        except httpx.TransportError:
+            pending = True
+            raise
+        finally:
+            if not pending:
+                with self.db:
+                    detections.revoke(self.db, item.path)
+        found = self.resolved(item)
+        if found.audio:
+            logger.info("%s · audio language %s", label, found.audio[0])
+        elif not detections.attempted(self.db, item.path):
+            logger.info("%s · Bazarr sent no language check · retrying later", label)
+            return 1
+        else:
+            logger.info("%s · audio language not enabled or uncertain", label)
+        self.queue.discard(ref, UNKNOWN_AUDIO)
+        return 1
+
     async def _search(
         self, item: Item, language: str, prior_score: int | None, permit: str, limits: budget.Limits
     ) -> int:
@@ -227,7 +334,7 @@ class Worker:
         label = self.label(ref)
         candidates = await self.api.candidates(item, language)
         # Provider search can be slow and can itself refresh the index.
-        if await self.api.items([ref]) != [item]:
+        if [self.resolved(i) for i in await self.api.items([ref])] != [item]:
             logger.info("%s · media changed during provider search, deferring", label)
             return 1
         score = candidates.regular_score
@@ -250,6 +357,7 @@ class Worker:
                 now = time.time()
                 if (
                     budget.active(self.db, now)
+                    or detections.active(self.db, now)
                     or not budget.eligible(self.db, permit, limits, now)
                     or not budget.authorize(self.db, permit, now)
                 ):

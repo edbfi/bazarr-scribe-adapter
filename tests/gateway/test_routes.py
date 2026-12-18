@@ -20,7 +20,7 @@ class RoutesTests(GatewayCase):
             response = self.asr(**{key: value})
             self.assertEqual((response.status_code, response.content), (400, b""))
         response = self.client.post("/detect-language")
-        self.assertEqual((response.status_code, response.content), (422, b""))
+        self.assertEqual((response.status_code, response.content), (400, b""))
         self.assertEqual(self.client.get("/healthz").status_code, 200)
         status = cast("object", self.client.get("/status").json())
         self.assertIsInstance(status, dict)

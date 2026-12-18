@@ -1,0 +1,344 @@
+"""Paid language checks, cached by PCM fingerprint, and what may fund them.
+
+- A confident answer is reused for the same audio forever, so restarts and Bazarr's
+  repeated uploads never pay twice.
+- An unused operator permit for the path, in any enabled language, funds one check.
+  Re-arming the path funds another. The permit stays available for the transcription.
+- In automatic mode the worker grants one path at a time. The check consumes the grant
+  and its excerpts count against the daily and monthly limits.
+- One check sends at most ``MAX_ATTEMPTS`` excerpts. Each is recorded before it is sent.
+- Each path maps to the audio Bazarr last uploaded for it. The worker reads answers through
+  that mapping, so a rename keeps its answer and a replaced file is checked again.
+"""
+
+import fcntl
+import hashlib
+import logging
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, cast
+
+from bazarr_scribe_adapter import settings
+from bazarr_scribe_adapter.scribe.detect import Detection
+from bazarr_scribe_adapter.storage import budget
+
+if TYPE_CHECKING:
+    import sqlite3
+    from collections.abc import Generator, Iterable
+
+    from bazarr_scribe_adapter.profiles import Profile
+
+MAX_ATTEMPTS = 2
+GRANT_SECONDS = 600
+logger = logging.getLogger(__name__)
+
+
+def _day(now: float) -> str:
+    return datetime.fromtimestamp(now, UTC).date().isoformat()
+
+
+def initialize(conn: sqlite3.Connection) -> None:
+    _ = conn.execute("""
+        CREATE TABLE IF NOT EXISTS detections (
+            fingerprint TEXT NOT NULL, sequence INTEGER NOT NULL, path_hash TEXT NOT NULL,
+            funding TEXT NOT NULL, metered INTEGER NOT NULL, samples INTEGER NOT NULL,
+            day TEXT NOT NULL, status TEXT NOT NULL, language TEXT, probability REAL,
+            PRIMARY KEY (fingerprint, sequence)
+        )
+    """)
+    _ = conn.execute("CREATE INDEX IF NOT EXISTS detections_path ON detections(path_hash)")
+    _ = conn.execute("CREATE INDEX IF NOT EXISTS detections_day ON detections(day)")
+    _ = conn.execute("""
+        CREATE TABLE IF NOT EXISTS path_audio (
+            path_hash TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, granted INTEGER NOT NULL
+        )
+    """)
+    _ = conn.execute("""
+        CREATE TABLE IF NOT EXISTS detection_grants (
+            path_hash TEXT PRIMARY KEY, expires REAL NOT NULL
+        )
+    """)
+
+
+def path_key(path: str) -> str:
+    return hashlib.sha256(b"detect\0" + path.encode("utf-8")).hexdigest()
+
+
+@contextmanager
+def exclusive() -> Generator[None]:
+    """Serialize checks so concurrent uploads of the same audio pay once."""
+    settings.STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with (settings.STATE_DIR / "detect.lock").open("a+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _answer(conn: sqlite3.Connection, column: str, value: str) -> Detection | None:
+    """Return the newest confident answer, else the newest completed one."""
+    # Completed rows always carry a language (possibly empty) and a probability.
+    rows = cast(
+        "list[tuple[str, float]]",
+        conn.execute(
+            f"""
+            SELECT language, probability FROM detections
+            WHERE {column} = ? AND status = 'done' ORDER BY rowid DESC
+            """,
+            (value,),
+        ).fetchall(),
+    )
+    found = [Detection(language, probability) for language, probability in rows]
+    return next((d for d in found if d.confident), found[0] if found else None)
+
+
+def cached(conn: sqlite3.Connection, fingerprint: str) -> Detection | None:
+    return _answer(conn, "fingerprint", fingerprint)
+
+
+def seen(conn: sqlite3.Connection, path: str, fingerprint: str, permit_keys: Iterable[str]) -> None:
+    """Remember the audio Bazarr last sent for this path, such as after a rename.
+
+    If the audio changed, pending automatic transcriptions of the path are revoked: the
+    worker chose their language for the old audio.
+    """
+    with conn:
+        _ = conn.execute("BEGIN IMMEDIATE")
+        latest = _latest(conn, path)
+        _ = conn.execute(
+            """
+            INSERT INTO path_audio VALUES (?, ?, 0) ON CONFLICT(path_hash) DO UPDATE SET
+                fingerprint = excluded.fingerprint, granted = 0
+            WHERE fingerprint != excluded.fingerprint
+            """,
+            (path_key(path), fingerprint),
+        )
+        if latest is not None and latest[0] != fingerprint:
+            for key in permit_keys:
+                budget.revoke(conn, key)
+
+
+def replaced(conn: sqlite3.Connection, path: str, fingerprint: str) -> bool:
+    """Record new audio uploaded for a path that was checked. The caller owns the transaction.
+
+    Returns True if the replaced audio had a confident answer, which may have chosen the
+    transcription language. The worker then checks the new audio.
+    """
+    latest = _latest(conn, path)
+    if latest is None or latest[0] == fingerprint:
+        return False
+    _ = conn.execute(
+        "UPDATE path_audio SET fingerprint = ?, granted = 0 WHERE path_hash = ?",
+        (fingerprint, path_key(path)),
+    )
+    previous = cached(conn, latest[0])
+    if previous is None or not previous.confident:
+        return False
+    logger.warning("Automatic transcription declined · audio changed since its language check")
+    return True
+
+
+def _latest(conn: sqlite3.Connection, path: str) -> tuple[str, int] | None:
+    return cast(
+        "tuple[str, int] | None",
+        conn.execute(
+            "SELECT fingerprint, granted FROM path_audio WHERE path_hash = ?", (path_key(path),)
+        ).fetchone(),
+    )
+
+
+def for_path(conn: sqlite3.Connection, path: str) -> Detection | None:
+    """Return the answer for the audio Bazarr last sent with this path."""
+    latest = _latest(conn, path)
+    return None if latest is None else cached(conn, latest[0])
+
+
+def attempted(conn: sqlite3.Connection, path: str) -> bool:
+    """Whether the path's current audio has an answer or a check that may have been billed."""
+    latest = _latest(conn, path)
+    return (
+        latest is not None
+        and conn.execute(
+            "SELECT 1 FROM detections WHERE fingerprint = ? AND status != 'unsent' LIMIT 1",
+            (latest[0],),
+        ).fetchone()
+        is not None
+    )
+
+
+def granted(conn: sqlite3.Connection, path: str) -> bool:
+    """Whether a worker grant was used for the path's current audio, so grace has passed."""
+    latest = _latest(conn, path)
+    return latest is not None and bool(latest[1])
+
+
+def _use_grant(conn: sqlite3.Connection, path: str, now: float) -> bool:
+    key = path_key(path)
+    grant = conn.execute(
+        "DELETE FROM detection_grants WHERE path_hash = ? AND expires > ?", (key, now)
+    )
+    if grant.rowcount:
+        _ = conn.execute("UPDATE path_audio SET granted = 1 WHERE path_hash = ?", (key,))
+    return bool(grant.rowcount)
+
+
+def answered(conn: sqlite3.Connection, path: str, now: float) -> None:
+    """Spend a worker grant on an answer the cache already holds."""
+    with conn:
+        _ = _use_grant(conn, path, now)
+
+
+@dataclass(frozen=True)
+class Funding:
+    """Names one authorization. Every excerpt it pays for records this name."""
+
+    name: str
+    metered: bool
+
+
+def _spent(conn: sqlite3.Connection, name: str) -> int:
+    return cast(
+        "tuple[int]",
+        conn.execute(
+            "SELECT COUNT(*) FROM detections WHERE funding = ? AND status != 'unsent'", (name,)
+        ).fetchone(),
+    )[0]
+
+
+def fund(
+    conn: sqlite3.Connection,
+    fingerprint: str,
+    path: str,
+    duration: float,
+    profiles: Iterable[Profile],
+    now: float,
+) -> Funding | None:
+    """Find an unused authorization for a new check. The caller holds the write lock."""
+    for profile in profiles:
+        key = profile.permit_key(path)
+        # Only a permit that can still pay for a new transcription funds a check, not one
+        # re-armed to repair a rejected or rechecked job.
+        row = cast(
+            "tuple[float] | None",
+            conn.execute(
+                """
+                SELECT expires FROM permits
+                WHERE path_hash = ? AND claimed = 0 AND expires >= ? AND max_seconds >= ?
+                  AND NOT EXISTS (SELECT 1 FROM jobs WHERE path_hash = ? AND status = 'failed')
+                  AND NOT EXISTS (
+                    SELECT 1 FROM jobs JOIN repair_blocks AS b
+                      ON b.fingerprint = jobs.fingerprint AND b.revision = jobs.revision
+                    WHERE jobs.path_hash = ? AND b.reason = 'recheck'
+                  )
+                """,
+                (key, now, duration, key, key),
+            ).fetchone(),
+        )
+        if row is None:
+            continue
+        # Arming sets a new expiry, so each arm funds its own check.
+        name = f"permit:{key}:{row[0]!r}"
+        if not _spent(conn, name):
+            return Funding(name, metered=False)
+    config = settings.load_settings()
+    limits = config.limits
+    if config.mode != "automatic" or limits is None:
+        return None
+    key = path_key(path)
+    if not _use_grant(conn, path, now):
+        return None
+    name = f"grant:{key}:{now!r}"
+    if not 0 < duration <= limits.max_seconds:
+        logger.warning("Automatic language check declined · exceeds per-file duration limit")
+        # A free final row stops the worker from asking Bazarr for this audio again.
+        _ = conn.execute(
+            """
+            INSERT INTO detections
+            SELECT ?, COALESCE(MAX(sequence), 0) + 1, ?, ?, 0, 0, ?, 'declined', NULL, NULL
+            FROM detections WHERE fingerprint = ?
+            """,
+            (fingerprint, key, name, _day(now), fingerprint),
+        )
+        return None
+    return Funding(name, metered=True)
+
+
+def begin(
+    conn: sqlite3.Connection,
+    fingerprint: str,
+    path: str,
+    funding: Funding,
+    samples: int,
+    now: float,
+) -> int | None:
+    """Record one excerpt before it is sent, or return None if the funding cannot pay."""
+    if _spent(conn, funding.name) >= MAX_ATTEMPTS:
+        return None
+    config = settings.load_settings()
+    if funding.metered and (
+        config.limits is None or not budget.fits(conn, now, config.limits, samples)
+    ):
+        return None
+    sequence = cast(
+        "tuple[int]",
+        conn.execute(
+            "SELECT COALESCE(MAX(sequence), 0) + 1 FROM detections WHERE fingerprint = ?",
+            (fingerprint,),
+        ).fetchone(),
+    )[0]
+    _ = conn.execute(
+        "INSERT INTO detections VALUES (?, ?, ?, ?, ?, ?, ?, 'sending', NULL, NULL)",
+        (
+            fingerprint,
+            sequence,
+            path_key(path),
+            funding.name,
+            int(funding.metered),
+            samples,
+            _day(now),
+        ),
+    )
+    return sequence
+
+
+def finish(
+    conn: sqlite3.Connection,
+    fingerprint: str,
+    sequence: int,
+    status: str,
+    found: Detection | None = None,
+) -> None:
+    with conn:
+        _ = conn.execute(
+            """
+            UPDATE detections SET status = ?, language = ?, probability = ?
+            WHERE fingerprint = ? AND sequence = ?
+            """,
+            (
+                status,
+                None if found is None else found.language,
+                None if found is None else found.probability,
+                fingerprint,
+                sequence,
+            ),
+        )
+
+
+def active(conn: sqlite3.Connection, now: float) -> bool:
+    return (
+        conn.execute("SELECT 1 FROM detection_grants WHERE expires > ? LIMIT 1", (now,)).fetchone()
+        is not None
+    )
+
+
+def authorize(conn: sqlite3.Connection, path: str, now: float) -> bool:
+    """Let the next check for this path spend from the automatic budget."""
+    _ = conn.execute("DELETE FROM detection_grants WHERE expires <= ?", (now,))
+    grant = conn.execute(
+        "INSERT INTO detection_grants VALUES (?, ?) ON CONFLICT(path_hash) DO NOTHING",
+        (path_key(path), now + GRANT_SECONDS),
+    )
+    return bool(grant.rowcount)
+
+
+def revoke(conn: sqlite3.Connection, path: str) -> None:
+    _ = conn.execute("DELETE FROM detection_grants WHERE path_hash = ?", (path_key(path),))

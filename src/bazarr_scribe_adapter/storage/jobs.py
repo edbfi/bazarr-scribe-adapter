@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, cast
 
 from bazarr_scribe_adapter import settings
 from bazarr_scribe_adapter.profiles import DEFAULT_LEGACY_PROFILE, Profile
-from bazarr_scribe_adapter.storage import budget, repairs
+from bazarr_scribe_adapter.storage import budget, detections, repairs
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -50,6 +50,7 @@ def connect() -> sqlite3.Connection:
         """)
         budget.initialize(conn)
         repairs.initialize(conn)
+        detections.initialize(conn)
     return conn
 
 
@@ -113,6 +114,7 @@ def arm(path: str, max_seconds: float, profile: Profile = DEFAULT_LEGACY_PROFILE
         if not permit.rowcount:
             raise ValueError("permit already used")
         budget.revoke(conn, key)
+        detections.revoke(conn, path)
 
 
 @dataclass(frozen=True)
@@ -194,11 +196,13 @@ def claim(
         )
         if not permit.rowcount:
             config = settings.load_settings()
-            if (
-                config.mode != "automatic"
-                or config.limits is None
-                or not budget.consume(conn, permit_key, duration, config.limits, time.time())
-            ):
+            if config.mode != "automatic" or config.limits is None:
+                return Claim(403)
+            if detections.replaced(conn, video_file, fingerprint):
+                # The worker chose this language for audio that has since been replaced.
+                budget.revoke(conn, permit_key)
+                return Claim(403)
+            if not budget.consume(conn, permit_key, duration, config.limits, time.time()):
                 return Claim(403)
         _ = conn.execute(
             "INSERT INTO jobs VALUES (?, ?, 'claimed', NULL, ?, ?)",

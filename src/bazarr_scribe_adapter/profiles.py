@@ -59,6 +59,19 @@ def configured_languages() -> tuple[str, ...]:
     return tuple(_language_map())
 
 
+def enabled_language(code: str) -> str | None:
+    """Return the enabled Whisper code matching a Whisper or Scribe language code."""
+    code = code.lower()
+    return next(
+        (
+            language
+            for language, provider in _language_map().items()
+            if code in (language, provider)
+        ),
+        None,
+    )
+
+
 def profile_for(language: str, captions: bool = False) -> Profile:
     language = language.lower()
     provider_code = _language_map().get(language)

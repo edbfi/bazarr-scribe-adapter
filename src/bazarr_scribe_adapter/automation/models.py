@@ -38,6 +38,8 @@ class Item:
     audio: tuple[str, ...]
     missing: tuple[str, ...]
     subtitles: tuple[Subtitle, ...]
+    # Bazarr reported no audio language at all, so its WhisperAI provider checks it.
+    untagged: bool = False
 
 
 def is_row(value: object) -> TypeGuard[Row]:
@@ -99,6 +101,10 @@ def _audio(value: object) -> tuple[str, ...]:
     return tuple(dict.fromkeys(_language(row) for row in tracks))
 
 
+def _untagged(value: object) -> bool:
+    return value is None or value == [] or (is_row(value) and value.get("code2") is None)
+
+
 def _path(value: object) -> str:
     if not isinstance(value, str) or not value.startswith("/"):
         raise ValueError("expected a Bazarr absolute path")
@@ -131,6 +137,7 @@ def parse_item(kind: Kind, row: Row) -> Item:
             if not _flag(sub, "forced") and not _flag(sub, "hi")
         ),
         tuple(_subtitle(sub) for sub in rows(row.get("subtitles"))),
+        _untagged(row.get("audio_language")),
     )
 
 
