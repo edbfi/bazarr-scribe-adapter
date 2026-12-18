@@ -137,8 +137,9 @@ class Observation:
     at: float = 0
     # Bazarr translation jobs of any origin by status, "pending" or "running".
     queue: Counter[str] = field(default_factory=Counter[str])
-    # Digests of the source paths running Bazarr jobs report.
-    sources: Counter[str] = field(default_factory=Counter[str])
+    # Running Bazarr translation jobs by the digest of the source path they report, and
+    # by target language.
+    sources: Counter[tuple[str, str]] = field(default_factory=Counter[tuple[str, str]])
 
     @property
     def newest(self) -> int:
@@ -222,11 +223,14 @@ class Lifecycle:
         # A running Bazarr job is also active in Lingarr once its content arrives there.
         # Both report the same source path, so only matching pairs are the same work.
         sent = Counter(
-            r.source_file
+            (r.source_file, r.target)
             for r in seen.requests or ()
             if r.source_file and r.status in ("Pending", "InProgress")
         )
-        both = (seen.sources & sent).total()
+        jobs = Counter[tuple[str, str]]()
+        for (source, target), count in seen.sources.items():
+            jobs[source, _LINGARR_CODES.get(target, target)] += count
+        both = (jobs & sent).total()
         return max(ours, seen.queue.total() + (seen.active or 0) - both)
 
     def others_due(self, now: float, kind: Kind) -> bool:
@@ -344,12 +348,11 @@ class Lifecycle:
     def reconcile(self, item: Item, seen: Observation) -> list[str]:
         """Settle rows against Bazarr's index. Returns tracked targets that are now indexed.
 
-        A target Lingarr translated for this worker proves the backend works again.
-        Another provider may fill a target first, which proves nothing.
+        A row Lingarr has a request for settles first, so its outcome reaches the breaker.
+        Another provider may fill a target, which proves nothing about the backend.
         """
         key = (self.instance, item.ref.kind, item.ref.id)
         indexed: list[str] = []
-        delivered = False
         with self.db:
             # The file was replaced or moved. Plan its subtitles again.
             _ = self.db.execute(
@@ -374,9 +377,7 @@ class Lifecycle:
                     row.state in IN_FLIGHT and row.source_file is None
                 ):
                     continue
-                request = self._match(row, seen) if row.state in IN_FLIGHT else None
-                if request is not None and request.status in ("Pending", "InProgress"):
-                    # Its outcome is still evidence for the breaker. It settles first.
+                if row.state in IN_FLIGHT and self._match(row, seen) is not None:
                     continue
                 if row.language not in subtitles:
                     # Bazarr no longer wants this target. Let a request in flight finish.
@@ -385,10 +386,6 @@ class Lifecycle:
                     continue
                 self._delete(row)
                 indexed.append(row.language)
-                # A row already `translated` was credited when Lingarr completed it.
-                delivered |= request is not None and request.status == "Completed"
-        if delivered:
-            self.success()
         return indexed
 
     def _delete(self, row: Translation) -> None:
@@ -455,9 +452,9 @@ class Lifecycle:
             if covered and seen.at - row.sent_at < QUEUE_SECONDS:
                 jobs[covered[0]] -= 1
             elif covered:
-                # A job of its pair may still be this request behind a long queue. Bazarr
-                # drops an identical job, so sending it again is free and costs no attempt.
-                self._retry(row, now, "unconfirmed in Bazarr's queue")
+                # A job of its pair may still be this request behind a long queue, and Bazarr
+                # drops an identical one. The attempt still counts, so this cannot loop.
+                self._retry(row, now, "unconfirmed in Bazarr's queue", count=True)
             else:
                 # Give Bazarr a moment before calling a request lost.
                 if seen.at - row.sent_at < SETTLE_SECONDS:

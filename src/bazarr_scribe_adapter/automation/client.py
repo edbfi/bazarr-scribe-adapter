@@ -133,15 +133,15 @@ class Bazarr:
 
     async def translation_jobs(
         self,
-    ) -> tuple[Counter[tuple[str, str]], Counter[str], Counter[str]]:
+    ) -> tuple[Counter[tuple[str, str]], Counter[str], Counter[tuple[str, str]]]:
         """Pending and running translation jobs by language pair, by status and by source.
 
         A running Lingarr job reports its source path, the one Lingarr records, as its
-        progress message. Only its digest is kept.
+        progress message. Only its digest is kept, with the job's target language.
         """
         counts = Counter[tuple[str, str]]()
         statuses = Counter[str]()
-        sources = Counter[str]()
+        sources = Counter[tuple[str, str]]()
         for row in models.rows((await self._get("system/jobs")).get("data")):
             name = row.get("job_name")
             status = row.get("status")
@@ -151,14 +151,14 @@ class Bazarr:
                 continue
             if match := _TRANSLATION_JOB.match(name):
                 counts[match[1].lower(), match[2].lower()] += 1
+                message = row.get("progress_message")
+                if status == "running" and isinstance(message, str) and message:
+                    sources[models.digest(message), match[2].lower()] += 1
             elif status == "running" and _EXTRACTION_JOB.match(name):
                 counts[ANY_PAIR] += 1
             else:
                 continue
             statuses[status] += 1
-            message = row.get("progress_message")
-            if status == "running" and isinstance(message, str) and message:
-                sources[models.digest(message)] += 1
         return counts, statuses, sources
 
     async def provider_status(self, name: str) -> tuple[str, str] | None:

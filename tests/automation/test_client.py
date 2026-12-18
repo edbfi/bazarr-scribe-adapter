@@ -241,7 +241,7 @@ class BazarrTests(unittest.IsolatedAsyncioTestCase):
             pairs, statuses, sources = await api.translation_jobs()
             self.assertEqual(dict(pairs), {("tr", "da"): 2, ("tr", "en"): 1})
             self.assertEqual(dict(statuses), {"pending": 1, "running": 2})
-            self.assertEqual(dict(sources), {digest("/tv/e.tr.srt"): 1})
+            self.assertEqual(dict(sources), {(digest("/tv/e.tr.srt"), "da"): 1})
             self.assertEqual(
                 await api.provider_status("whisperai"), ("ConnectionError", "in 4 minutes")
             )

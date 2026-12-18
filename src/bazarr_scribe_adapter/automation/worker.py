@@ -154,7 +154,7 @@ class Worker:
         at = time.time()
         jobs = None
         queue = Counter[str]()
-        sources = Counter[str]()
+        sources = Counter[tuple[str, str]]()
         requests, active = (None, None) if self.uses_lingarr else ((), 0)
         try:
             jobs, queue, sources = await self.api.translation_jobs()

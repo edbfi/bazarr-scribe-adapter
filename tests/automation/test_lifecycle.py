@@ -58,10 +58,9 @@ class LifecycleTests(unittest.TestCase):
         # A stream of other jobs for the same pair, or of extractions, never ends.
         seen = Observation(Counter({("tr", "da"): 1, ANY_PAIR: 1}), [], 0, late)
         self.rows.settle(seen, late)
-        # Bazarr drops a resend while the job is still queued, so it costs no attempt.
         row = self.rows.get(EPISODE.ref, "da")
         assert row is not None
-        self.assertEqual((row.state, row.attempts, row.ready_at), ("retry", 0, late))
+        self.assertEqual((row.state, row.attempts), ("retry", 1))
 
     def test_requests_sent_after_the_observation_are_not_judged_by_it(self) -> None:
         # An earlier attempt was cancelled just before this one was sent.
@@ -103,15 +102,30 @@ class LifecycleTests(unittest.TestCase):
         active = Observation(Counter(), [running(1, EPISODE)], 1, 0)
         self.assertEqual(self.rows.reconcile(filled, active), [])
         self.assertFalse(self.rows.admit(20_000))
-        # Bazarr lost the probe instead.
+        # The probe's failure still reaches the breaker before the row goes.
+        error = "All configured batch translation services failed."
+        failed = Observation(
+            Counter(), [replace(running(1, EPISODE), status="Failed", error=error)], 0, 10_100
+        )
+        self.assertEqual(self.rows.reconcile(filled, failed), [])
+        self.rows.settle(failed, 10_100)
+        self.assertEqual(self.rows.breaker().state, "open")
+        self.assertEqual(self.rows.reconcile(filled, failed), ["da"])
+        # Bazarr loses the next probe.
+        self.assertTrue(self.rows.admit(20_000))
+        self.send(EPISODE, 20_000)
         self.assertEqual(self.rows.reconcile(filled, Observation(Counter(), [], 0, 0)), ["da"])
         self.assertEqual(self.rows.breaker().state, "probing")
         # That probe ended without a verdict, so the next one goes at once.
-        self.assertTrue(self.rows.admit(20_000))
-        self.send(EPISODE, 20_000)
-        completed = Request(1, "Completed", "Episode", "da", running(1, EPISODE).source_file, None)
-        _ = self.rows.reconcile(filled, Observation(Counter(), [completed], 0, 0))
+        self.assertTrue(self.rows.admit(30_000))
+        self.send(EPISODE, 30_000)
+        completed = Observation(
+            Counter(), [replace(running(2, EPISODE), status="Completed")], 0, 30_100
+        )
+        self.assertEqual(self.rows.reconcile(filled, completed), [])
+        self.rows.settle(completed, 30_100)
         self.assertEqual(self.rows.breaker().state, "closed")
+        self.assertEqual(self.rows.reconcile(filled, completed), ["da"])
 
     def test_no_second_probe_while_one_is_in_flight(self) -> None:
         for _ in range(lifecycle.BREAKER_THRESHOLD):
@@ -133,11 +147,13 @@ class LifecycleTests(unittest.TestCase):
         source = running(5, EPISODE).source_file
         assert source is not None
         jobs = Counter({"running": 1})
-        seen = Observation(Counter(), [running(5, EPISODE)], 3, 0, jobs, Counter([source]))
+        seen = Observation(Counter(), [running(5, EPISODE)], 3, 0, jobs, Counter([(source, "da")]))
         self.assertEqual(self.rows.busy(seen), 3)
-        # Requests Bazarr no longer waits for are not the jobs it is running.
+        # Requests Bazarr no longer waits for are not the jobs it is running, even for the
+        # same source when the target differs.
         orphans = [running(5, EPISODE), running(6, MOVIE)]
-        seen = Observation(Counter(), orphans, 2, 0, Counter({"running": 2}), Counter(["x"]))
+        other = Counter([("x", "da"), (source, "en")])
+        seen = Observation(Counter(), orphans, 2, 0, Counter({"running": 2}), other)
         self.assertEqual(self.rows.busy(seen), 4)
 
     def test_the_next_probe_prefers_another_target(self) -> None:
