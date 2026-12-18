@@ -336,17 +336,16 @@ class Worker:
                 return
             code = exc.response.status_code
             if code == 429:
+                # Bazarr is throttling. Wait for the next pass, held before anything else can
+                # fail. A refused probe also holds the next one until its wait is over.
+                self.capacity = 0
+                THROTTLED.add(self.instance.name)
                 # Bazarr queued nothing and asks for time. That is no fault of the target.
                 self.lifecycle.restore(ref, target, previous)
                 logger.warning("%s · %s translation deferred · HTTP 429", label, target)
             else:
                 # Bazarr checks the request before it queues anything.
                 self.lifecycle.refused(ref, target, now, f"Bazarr refused it with {code}")
-            if code == 429:
-                # Bazarr is throttling. Wait for the next pass. A refused probe also holds
-                # the next one until its wait is over, like a failed one.
-                self.capacity = 0
-                THROTTLED.add(self.instance.name)
         except (httpx.HTTPError, ValueError) as exc:
             # Bazarr drops an identical request while one is queued, so the next
             # pass can safely send it again if its queue does not show it.
