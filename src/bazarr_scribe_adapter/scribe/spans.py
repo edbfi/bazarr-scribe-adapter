@@ -266,6 +266,36 @@ def _stacks(words: Sequence[Word]) -> list[tuple[int, int]]:
     return found
 
 
+def _paired(mine: Sequence[float], theirs: Sequence[float]) -> list[int]:
+    """Return positions in ``theirs`` paired one to one with starts in ``mine``.
+
+    Pairs start within one cluster window of each other. The pairing is the largest
+    possible, and the closest overall among those. Pairs never cross in time, which
+    loses nothing on a line.
+    """
+    mine = sorted(mine)
+    order = sorted(range(len(theirs)), key=theirs.__getitem__)
+    best = [[(0, 0.0)] * (len(order) + 1) for _ in range(len(mine) + 1)]
+    for i, mine_start in enumerate(mine, 1):
+        for j, position in enumerate(order, 1):
+            gap = abs(mine_start - theirs[position])
+            count, distance = best[i - 1][j - 1]
+            pair = (count + 1, distance - gap)
+            fits = gap <= CLUSTER_WINDOW_SECONDS + ROUNDING_SECONDS
+            best[i][j] = max(best[i - 1][j], best[i][j - 1], *([pair] if fits else []))
+    positions: list[int] = []
+    i, j = len(mine), len(order)
+    while i and j:
+        if best[i][j] == best[i - 1][j]:
+            i -= 1
+        elif best[i][j] == best[i][j - 1]:
+            j -= 1
+        else:
+            positions.append(order[j - 1])
+            i, j = i - 1, j - 1
+    return positions
+
+
 def agree(
     words: Sequence[Word], other: Sequence[Word], times: Mapping[int, tuple[float, float]]
 ) -> bool:
@@ -278,7 +308,7 @@ def agree(
     a word repeats, so every stack in ``words``, moved or not, must also be heard by
     ``other``: at least one in ``HEARD_ONE_IN`` of its words, and two if retiming spreads
     a repeat, starting within one cluster window of where the stack ends up. Each word
-    of ``other`` vouches for one stack only, and none that matches a word ``words`` says
+    of ``other`` vouches for one stack only, and none paired with a word ``words`` says
     outside any stack. Agreeing on context alone, or on a repeat elsewhere, proves nothing.
     """
     mine = [text for text, _ in itertools.groupby(map(_bare, words))]
@@ -293,24 +323,15 @@ def agree(
         heard.setdefault(_bare(word), []).append(word.start)
     stacks = _stacks(words)
     inside = {index for first, last in stacks for index in range(first, last + 1)}
-    used: set[tuple[str, int]] = set()
-    # The other model's copy of each word ``words`` says outside any stack proves nothing
-    # about a stack, so set aside the nearest one within a cluster window first.
+    said: dict[str, list[float]] = {}
     for index, word in enumerate(words):
-        if index in inside:
-            continue
-        text = _bare(word)
-        nearest = min(
-            (
-                (abs(start - word.start), position)
-                for position, start in enumerate(heard.get(text, []))
-                if (text, position) not in used
-                and abs(start - word.start) <= CLUSTER_WINDOW_SECONDS + ROUNDING_SECONDS
-            ),
-            default=None,
-        )
-        if nearest is not None:
-            used.add((text, nearest[1]))
+        if index not in inside:
+            said.setdefault(_bare(word), []).append(word.start)
+    # The other model's copies of words ``words`` says outside any stack prove nothing
+    # about a stack, so set aside as many of them as can be paired first.
+    used = {
+        (text, position) for text in said for position in _paired(said[text], heard.get(text, []))
+    }
     windows = [
         (
             (times[first][0], times[last][1])

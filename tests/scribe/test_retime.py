@@ -401,6 +401,13 @@ class RetimeRuleTests(unittest.TestCase):
         words = [*heard[:2], *said, *stack("dur,", 5.0, 12), *heard[2:]]
         spread = {6 + i: (3.85 + 0.19 * i, 4.04 + 0.19 * i) for i in range(12)}
         self.assertFalse(agree(words, [*heard[:2], *later, *heard[2:]], spread))
+        # Every copy that can be paired with the candidate's own words is set aside, even
+        # where pairing each with its nearest copy would leave some over.
+        said = [spoken("dur,", t, t + 0.06) for t in (3.0, 3.08, 3.16, 3.28, 3.38, 3.48)]
+        copies = [spoken("dur,", t, t + 0.04) for t in (2.6, 2.65, 2.7, 3.1, 3.15, 3.2)]
+        words = [*heard[:2], *stack("dur,", 2.5, 8), *said, *heard[2:]]
+        spread = {2 + i: (1.5 + 0.125 * i, 1.625 + 0.125 * i) for i in range(8)}
+        self.assertFalse(agree(words, [*heard[:2], *copies, *heard[2:]], spread))
         # A word both models say between two stacks is set aside once, not per stack.
         between = spoken("dur,", 3.5, 3.6)
         words = [*heard[:2], *stack("dur,", 3.0, 8), between, *stack("dur,", 4.0, 8), *heard[2:]]
