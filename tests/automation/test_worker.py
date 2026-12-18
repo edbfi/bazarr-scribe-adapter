@@ -243,6 +243,11 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
     async def test_no_paid_transcription_outside_targets_and_sources(self) -> None:
         self.sources = ("ar",)
         await self.scan("automatic")
+        # Two indexed sources would keep translation ambiguous after transcription.
+        self.sources = "all"
+        self.audio = ("tr", "ar", "en")
+        self.indexed = ("ar", "en")
+        await self.scan("automatic")
         self.assertEqual(self.searches, 0)
 
     async def test_translation_sources_default_to_transcription_languages(self) -> None:

@@ -182,9 +182,16 @@ class Worker:
             logger.debug("%s · Bazarr does not request %s source subtitles", label, language)
             return 0
         scope = self.sources()
-        if language not in self.targets(item) and scope is not None and language not in scope:
-            # The transcript would neither fill a target nor feed a translation.
-            logger.debug("%s · %s is neither a target nor a translation source", label, language)
+        # Without a single eligible source today, a transcript feeds translation only if
+        # no other in-scope subtitle language is indexed.
+        others = {
+            s.language
+            for s in item.subtitles
+            if not s.forced and s.language in item.audio and (scope is None or s.language in scope)
+        } - {language}
+        feeds = (scope is None or language in scope) and not others
+        if language not in self.targets(item) and not feeds:
+            logger.debug("%s · %s would fill no target or translation source", label, language)
             return 0
         if self.config.mode == "dry-run":
             logger.debug("%s · would seek %s transcription after grace", label, language)

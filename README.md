@@ -61,7 +61,7 @@ that can mean thousands of translations. Either way, an item is translated only 
 eligible subtitles share one language.
 
 The worker transcribes a missing subtitle only when exactly one enabled language
-matches the audio tracks. Bazarr's WhisperAI provider then sends the matching stream.
+matches the audio tracks, and only if the result fills a target or can be translated. Bazarr's WhisperAI provider then sends the matching stream.
 This relies on standard three-letter track tags, such as `tur`. Bazarr falls back to the
 first track when no tag matches. Languages with two ISO 639-2 codes, such as French
 (`fre`/`fra`), therefore still need a single audio track.
