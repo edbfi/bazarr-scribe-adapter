@@ -21,6 +21,8 @@ from bazarr_scribe_adapter.setup.model import Change, SetupError
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from bazarr_scribe_adapter.settings import Instance
+
 
 def render(config: Settings) -> str:
     data: dict[str, object] = {
@@ -47,6 +49,7 @@ def render(config: Settings) -> str:
                 "url": item.url,
                 "key_file": str(item.key_file),
                 **({"targets": item.targets} if item.targets else {}),
+                **({"sources": item.sources} if item.sources else {}),
             }
             for item in config.instances
         ]
@@ -64,6 +67,13 @@ def render(config: Settings) -> str:
     if parse_settings(text) != config:
         raise SetupError("Could not round-trip the proposed configuration.")
     return text
+
+
+def _sources(item: Instance) -> str:
+    scope = item.sources
+    if isinstance(scope, str):
+        return "All audio languages"
+    return ", ".join(scope) or "Enabled transcription languages"
 
 
 def _changes(old: Settings, new: Settings) -> list[Change]:
@@ -162,6 +172,12 @@ def _changes(old: Settings, new: Settings) -> list[Change]:
             (", ".join(previous.targets) or "All") if previous else "",
             ", ".join(item.targets) or "All",
             "Filter missing ordinary profile languages for this worker.",
+        )
+        add(
+            f"{label} translation sources",
+            _sources(previous) if previous else "",
+            _sources(item),
+            "Translate only from subtitles in these audio languages.",
         )
     return changes
 

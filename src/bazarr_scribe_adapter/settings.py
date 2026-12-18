@@ -8,7 +8,7 @@ import tomllib
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
-from typing import TypeGuard, cast
+from typing import Literal, TypeGuard, cast
 
 import httpx
 
@@ -20,12 +20,17 @@ STATE_DIR = Path(os.environ.get("SCRIBE_STATE_DIR", "/state"))
 REVIEW_DIR = STATE_DIR / "review"
 
 
+# An empty tuple translates from the enabled transcription languages only.
+type Sources = tuple[str, ...] | Literal["all"]
+
+
 @dataclass(frozen=True)
 class Instance:
     name: str
     url: str
     key_file: Path
     targets: tuple[str, ...] = ()
+    sources: Sources = ()
 
 
 @dataclass(frozen=True)
@@ -74,15 +79,25 @@ def _integer(row: dict[str, object], key: str, default: int = -1, minimum: int =
     return value
 
 
-def _targets(value: object) -> tuple[str, ...]:
+def _codes(value: object, key: str) -> tuple[str, ...]:
     if not isinstance(value, list) or not value:
-        raise ValueError("targets must be a nonempty list of language codes")
+        raise ValueError(f"{key} must be a nonempty list of language codes")
     result: list[str] = []
     for code in cast("list[object]", value):  # TOML array validated one code at a time.
         if not isinstance(code, str) or not re.fullmatch("[a-z]{2,3}", code):
-            raise ValueError("invalid target language")
+            raise ValueError(f"invalid {key} language")
         result.append(code)
     return tuple(result)
+
+
+def _sources(value: object) -> Sources:
+    if value == "all":
+        return "all"
+    codes = _codes(value, "sources")
+    if "all" in codes:
+        # Reject a likely typo for the unquoted keyword.
+        raise ValueError('use sources = "all" without brackets')
+    return codes
 
 
 DEFAULT_LANGUAGES = "en:eng,da:dan,ur:urd,tr:tur"
@@ -141,7 +156,8 @@ def parse_settings(text: str) -> Settings:
         name = _text(row, "name")
         url = httpx.URL(_text(row, "url"))
         key = Path(_text(row, "key_file"))
-        targets = _targets(row.pop("targets")) if "targets" in row else ()
+        targets = _codes(row.pop("targets"), "targets") if "targets" in row else ()
+        sources = _sources(row.pop("sources")) if "sources" in row else ()
         if (
             row
             or not re.fullmatch(r"[a-zA-Z0-9_-]{1,48}", name)
@@ -156,7 +172,7 @@ def parse_settings(text: str) -> Settings:
         base = str(url).rstrip("/")
         if any(other.name == name or other.url == base for other in instances):
             raise ValueError("duplicate Bazarr instance")
-        instances.append(Instance(name, base, key, targets))
+        instances.append(Instance(name, base, key, targets, sources))
 
     accounts: list[Account] = []
     for row in _tables(data, "account"):

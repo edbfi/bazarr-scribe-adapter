@@ -239,5 +239,20 @@ def instance(ui: Terminal, files: Files, others: list[Instance]) -> tuple[Instan
         raw = ui.ask("Target codes (e.g. en,da) or all", ",".join(item.targets) or "all").lower()
         targets = () if raw == "all" else tuple(code.strip() for code in raw.split(","))
         if all(re.fullmatch("[a-z]{2,3}", code) for code in targets):
-            return replace(item, targets=tuple(dict.fromkeys(targets))), key
+            item = replace(item, targets=tuple(dict.fromkeys(targets)))
+            break
         ui.say("Use comma-separated two or three letter codes, or all.", "yellow")
+    ui.say(
+        "Translate from subtitles in which audio languages? By default only enabled transcription "
+        + "languages are used. Choose all to translate across the whole library."
+    )
+    scope = item.sources
+    current = scope if isinstance(scope, str) else ",".join(scope) or "enabled"
+    while True:
+        raw = ui.ask("Source codes (e.g. tr), enabled or all", current).lower()
+        if raw in ("all", "enabled"):
+            return replace(item, sources="all" if raw == "all" else ()), key
+        sources = tuple(code.strip() for code in raw.split(","))
+        if "all" not in sources and all(re.fullmatch("[a-z]{2,3}", code) for code in sources):
+            return replace(item, sources=tuple(dict.fromkeys(sources))), key
+        ui.say("Use comma-separated two or three letter codes, enabled or all.", "yellow")

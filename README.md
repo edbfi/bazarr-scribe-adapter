@@ -41,6 +41,35 @@ For optional guided setup, run `python -m bazarr_scribe_adapter.setup` in a priv
 In Bazarr, point WhisperAI at the adapter, enable **Pass video name** and keep fallback off.
 The container image lives in [edbfi/bazarr-scribe-adapter-docker](https://github.com/edbfi/bazarr-scribe-adapter-docker).
 
+### Worker scope
+
+Each `[[bazarr]]` entry in the TOML can narrow what the worker does.
+
+```toml
+[[bazarr]]
+name = "tv"
+url = "http://bazarr:6767"
+key_file = "/run/secrets/bazarr_key"
+targets = ["en", "da"]  # missing languages to fill. Default: all
+sources = ["tr"]        # subtitle languages to translate from
+```
+
+By default, `sources` is the set of enabled transcription languages (`SCRIBE_LANGUAGES`
+or `languages`). The worker translates only those subtitles. To translate from any
+indexed subtitle that matches an audio track, set `sources = "all"`. On a large library,
+that can mean thousands of translations. Either way, an item is translated only when its
+eligible subtitles share one language.
+
+The worker transcribes a missing subtitle only when exactly one enabled language
+matches the audio tracks, and only if the result fills a target or can be
+translated. Bazarr's WhisperAI provider then sends the matching stream.
+This relies on standard three-letter track tags, such as `tur`. Bazarr falls back to the
+first track when no tag matches. Languages with two ISO 639-2 codes, such as French
+(`fre`/`fra`), therefore still need a single audio track.
+
+Dry runs log one summary per instance and media type on each pass. Set `SCRIBE_LOG_LEVEL=DEBUG`
+to log each planned action.
+
 ## Development
 
 The server has four main components.
