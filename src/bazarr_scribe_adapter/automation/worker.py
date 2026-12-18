@@ -33,6 +33,9 @@ logger = logging.getLogger(__name__)
 # When each instance's scan of each media kind last ended, for the life of the service.
 # A probe held for the other kind waits until that kind has scanned.
 SCANS: dict[tuple[str, str], float] = {}
+# Instances whose Bazarr answered a translation request with 429 in this scheduler pass.
+# None of their scans sends another before the next pass.
+THROTTLED: set[str] = set()
 UNSENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.UnsupportedProtocol)
 # Queue key for an item whose audio language must be checked first.
 UNKNOWN_AUDIO = "und"
@@ -182,6 +185,8 @@ class Worker:
         # other work could not be counted. Translation waits until both can be read.
         unseen = seen.jobs is None or seen.requests is None or seen.active is None
         self.capacity = 0 if unseen else self.instance.max_translations - self.lifecycle.busy(seen)
+        if self.instance.name in THROTTLED:
+            self.capacity = 0
 
     async def whisper_ready(self) -> bool:
         """Wait out a whisperai throttle in Bazarr instead of searching into it."""
@@ -338,9 +343,10 @@ class Worker:
                 # Bazarr checks the request before it queues anything.
                 self.lifecycle.refused(ref, target, now, f"Bazarr refused it with {code}")
             if code == 429:
-                # Bazarr is throttling. A refused probe already holds the next one until
-                # its wait is over, like a failed one.
+                # Bazarr is throttling. Wait for the next pass. A refused probe also holds
+                # the next one until its wait is over, like a failed one.
                 self.capacity = 0
+                THROTTLED.add(self.instance.name)
         except (httpx.HTTPError, ValueError) as exc:
             # Bazarr drops an identical request while one is queued, so the next
             # pass can safely send it again if its queue does not show it.

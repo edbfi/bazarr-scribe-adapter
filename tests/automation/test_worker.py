@@ -83,6 +83,8 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         _ = self.enterContext(patch("bazarr_scribe_adapter.scribe.pool._SPACING", 0.0))
         worker.SCANS.clear()
         self.addCleanup(worker.SCANS.clear)
+        worker.THROTTLED.clear()
+        self.addCleanup(worker.THROTTLED.clear)
         client = await self.enterAsyncContext(
             httpx.AsyncClient(
                 base_url="http://bazarr/api/", transport=httpx.MockTransport(self.reply)
@@ -264,6 +266,9 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         ):
             queue.initialize(db)
             lifecycle.initialize(db)
+            if kinds is None:
+                # As the service does between passes.
+                worker.THROTTLED.clear()
             # Every pass scans episodes, then movies, each with its own worker. Only episodes
             # are planned here, so a dry run of movies would only add an empty summary.
             for kind in kinds or (("episode",) if mode == "dry-run" else ("episode", "movie")):
@@ -1052,6 +1057,21 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((len(self.translations), self.tracked()), (2, {"da": ("retry", 1)}))
         self.refuse = None
         await self.scan("translate", 1600)
+        self.assertEqual(len(self.translations), 3)
+
+    async def test_bazarr_throttling_holds_every_scan_until_the_next_pass(self) -> None:
+        self.indexed = ("tr",)
+        self.missing = ("da", "en")
+        self.targets = ()
+        self.refuse = 429
+        await self.scan("translate", 1000, kinds=("episode",))
+        self.assertEqual((len(self.translations), self.tracked()), (1, {}))
+        # Another scan of the instance in the same pass sends nothing, even once Bazarr
+        # would take it.
+        self.refuse = None
+        await self.scan("translate", 1100, kinds=("episode",))
+        self.assertEqual(len(self.translations), 1)
+        await self.scan("translate", 1900)
         self.assertEqual(len(self.translations), 3)
 
     async def test_a_held_probe_waits_for_the_other_kinds_scan_however_long(self) -> None:

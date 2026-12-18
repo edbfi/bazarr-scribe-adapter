@@ -107,8 +107,9 @@ retries once a day instead, even after a recovery, so a subtitle that always fai
 one request a day. However long an outage lasts, the targets it held back are still
 there when it ends, and no operator has to restart anything. Jobs that Bazarr loses
 before Lingarr records them also count as backend failures, so a Bazarr restart can
-pause translation until the next probe. Settled targets of media removed from Bazarr are
-forgotten.
+pause translation until the next probe. If Bazarr answers a translation request with
+429, the instance sends no more until the next pass. Settled targets of media removed
+from Bazarr are forgotten.
 
 At most `max_translations` translations are queued or running at once per instance.
 The count includes requests Lingarr is running for anyone else. Bazarr runs only a few

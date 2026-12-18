@@ -16,6 +16,7 @@ from bazarr_scribe_adapter.automation.client import Bazarr
 from bazarr_scribe_adapter.automation.lingarr import Lingarr
 from bazarr_scribe_adapter.automation.worker import (
     SCANS,
+    THROTTLED,
     UNSENT,
     Worker,
     failure_summary,
@@ -99,6 +100,8 @@ async def _lead(config: Settings) -> None:
                     # No queue waited for a grant. Translation slots go to whichever queue
                     # scans first, so take turns.
                     first = (first + 1) % len(schedule)
+                # A Bazarr that throttled translations this pass may take them again.
+                THROTTLED.clear()
                 await asyncio.sleep(config.interval_seconds)
 
 
