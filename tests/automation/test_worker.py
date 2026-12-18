@@ -18,6 +18,7 @@ from bazarr_scribe_adapter import cli, settings
 from bazarr_scribe_adapter.automation import lifecycle, queue, service, worker
 from bazarr_scribe_adapter.automation.client import Bazarr
 from bazarr_scribe_adapter.automation.lingarr import Lingarr
+from bazarr_scribe_adapter.automation.models import Item, Ref, Subtitle
 from bazarr_scribe_adapter.gateway import detection
 from bazarr_scribe_adapter.profiles import Profile
 from bazarr_scribe_adapter.scribe.detect import Detection
@@ -148,6 +149,9 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                     ],
                 }
                 return httpx.Response(200, json={"data": [item]})
+            case "GET", "/api/movies":
+                # Every movie has been removed from Bazarr.
+                return httpx.Response(200, json={"data": []})
             case "GET", "/api/providers/episodes":
                 self.searches += 1
                 if self.change_during_search:
@@ -866,3 +870,23 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         ]  # fmt: skip
         await self.scan("translate")
         self.assertEqual((self.translations, self.tracked()), ([], {"en": ("running", 0)}))
+
+    async def test_a_retry_no_scan_can_send_does_not_block_the_probe(self) -> None:
+        self.indexed = ("tr",)
+        movie = Item(Ref("movie", 9), "/movies/m.mkv", ("tr",), ("da",), (Subtitle("tr", None, 2),))
+        with closing(jobs.connect()) as db:
+            lifecycle.initialize(db)
+            rows = lifecycle.Lifecycle(db, INSTANCE.name)
+            # A movie since removed from Bazarr left a due retry behind.
+            _ = rows.send(movie, movie.subtitles[0], "da", 0, lifecycle.Observation(None, [], 0))
+            rows.refused(movie.ref, "da", 0, "test")
+            for _ in range(lifecycle.BREAKER_THRESHOLD):
+                rows.failure(0, "down")
+        await self.scan("translate", 1000)
+        self.run_job("da", "Failed", "All configured batch translation services failed.")
+        await self.scan("translate", 1200)
+        # The movie's scan could probe first, so the episode waits one pass, then probes.
+        await self.scan("translate", 1800)
+        self.assertEqual(len(self.translations), 1)
+        await self.scan("translate", 2700)
+        self.assertEqual(len(self.translations), 2)

@@ -221,12 +221,10 @@ class Lifecycle:
         both = min(queue["running"], sent)
         return max(ours, queue.total() + (seen.active or 0) - both)
 
-    def others_due(self, now: float, target: str) -> bool:
-        """Whether a tracked target other than this one is due for a retry."""
+    def others_due(self, now: float, kind: Kind) -> bool:
+        """Whether a target of the other media kind is due for a retry."""
         return any(
-            due(row, now) and key(row.ref, row.language) != target
-            for row in self.rows()
-            if row.state == "retry"
+            row.ref.kind != kind and due(row, now) for row in self.rows() if row.state == "retry"
         )
 
     def extracting(self, ref: Ref) -> bool:

@@ -120,9 +120,9 @@ class LifecycleTests(unittest.TestCase):
         self.assertIsNone(self.rows.admit(30_000, "episode:7:da"))
         self.assertTrue(self.rows.admit(30_000, "movie:9:da"))
 
-    def test_other_due_targets_of_any_media_type_take_the_probe(self) -> None:
+    def test_due_targets_of_the_other_media_type_take_the_probe_first(self) -> None:
         self.send(MOVIE, 0)
         self.rows.refused(MOVIE.ref, "da", 0, "test")
-        self.assertFalse(self.rows.others_due(100, "movie:9:da"))
-        self.assertFalse(self.rows.others_due(100, "episode:7:da"))
-        self.assertTrue(self.rows.others_due(10_000, "episode:7:da"))
+        self.assertFalse(self.rows.others_due(100, "episode"))
+        self.assertTrue(self.rows.others_due(10_000, "episode"))
+        self.assertFalse(self.rows.others_due(10_000, "movie"))

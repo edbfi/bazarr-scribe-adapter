@@ -271,10 +271,13 @@ class Worker:
             return
         now = time.time()
         item, source, target = self.fallback
+        breaker = self.lifecycle.breaker()
+        # The other media kind's scan probes its own due target first. A due row that no
+        # scan can send, such as one for media removed from Bazarr, waits only one pass.
+        waited = breaker.state == "open" and now - breaker.ready_at >= self.config.interval_seconds
         if (
             due(self.lifecycle.get(item.ref, target), now)
-            # Another media kind's scan probes its own due target instead.
-            and not self.lifecycle.others_due(now, key(item.ref, target))
+            and (waited or not self.lifecycle.others_due(now, item.ref.kind))
             and self.lifecycle.admit(now)
         ):
             await self._dispatch(item, source, target, now)
