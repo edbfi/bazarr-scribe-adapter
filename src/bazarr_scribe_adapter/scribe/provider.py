@@ -1,17 +1,16 @@
-"""Submit audio once and preserve the provider response before rendering."""
+"""Submit audio and preserve each complete provider response before it is used."""
 
 import json
 import logging
 import math
 import os
-from typing import TYPE_CHECKING, BinaryIO, cast
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, BinaryIO, Protocol, cast
 
 import httpx
 
 from bazarr_scribe_adapter.scribe import pool
 from bazarr_scribe_adapter.scribe.errors import NotSubmitted, ScribeError
-from bazarr_scribe_adapter.scribe.rendering import render_srt
-from bazarr_scribe_adapter.scribe.validation import validate_srt
 from bazarr_scribe_adapter.settings import KEY_PATH, REVIEW_DIR, load_settings
 
 if TYPE_CHECKING:
@@ -25,20 +24,63 @@ API_URL = "https://api.elevenlabs.io/v1/speech-to-text"
 RESPONSE_LIMIT = 32 * 1024 * 1024
 
 
+@dataclass(frozen=True)
+class Params:
+    """Request settings that may differ between the primary request and repair retries."""
+
+    model_id: str = "scribe_v3"
+    temperature: float | None = None
+
+
+class Recorder(Protocol):
+    """Durable bookkeeping around one paid request."""
+
+    def begin(self, account: str) -> Path:
+        """Persist the attempt before any paid I/O and return its evidence path."""
+        ...
+
+    def unsent(self) -> None:
+        """Record that the request was confirmed unbilled."""
+        ...
+
+    def saved(self) -> None:
+        """Record that the complete response is durably saved."""
+        ...
+
+
+@dataclass(frozen=True)
+class _Primary:
+    path: Path
+
+    def begin(self, account: str) -> Path:
+        del account
+        return self.path
+
+    def unsent(self) -> None:
+        pass
+
+    def saved(self) -> None:
+        pass
+
+
+def primary_path(profile: Profile, digest: bytes) -> Path:
+    return profile.evidence_dir(REVIEW_DIR) / f"{digest.hex()}.json"
+
+
 def transcribe(
     audio: BinaryIO,
     duration_seconds: float,
     profile: Profile,
     *,
     digest: bytes,
-) -> str:
+) -> object:
     """Upload seekable raw mono 16 kHz signed 16-bit little-endian PCM once."""
     if not math.isfinite(duration_seconds) or duration_seconds <= 0:
         raise NotSubmitted("Invalid audio duration")
     try:
         _ = audio.seek(0)
-        review_path = profile.evidence_dir(REVIEW_DIR) / f"{digest.hex()}.json"
-        pending_path = _pending_review_path(review_path)
+        review_path = primary_path(profile, digest)
+        pending_path = pending_review_path(review_path)
         if (
             review_path.exists()
             or review_path.is_symlink()
@@ -48,7 +90,17 @@ def transcribe(
             raise ScribeError("A paid transcript is pending operator review")
     except OSError, ValueError:
         raise NotSubmitted("Unable to read PCM audio") from None
+    return load_response(submit(audio, duration_seconds, profile, _Primary(review_path), Params()))
 
+
+def submit(
+    audio: BinaryIO | bytes,
+    duration_seconds: float,
+    profile: Profile,
+    recorder: Recorder,
+    params: Params,
+) -> Path:
+    """Send one request and return the path of its complete, privately saved response."""
     config = load_settings()
     try:
         selected = (
@@ -59,9 +111,11 @@ def transcribe(
     except pool.PoolUnavailable as error:
         raise NotSubmitted(str(error)) from None
 
+    review_path = recorder.begin(selected.name)
     try:
         staging, temporary = _open_review_staging(review_path)
     except OSError:
+        recorder.unsent()
         raise NotSubmitted("Review storage is unavailable") from None
 
     completed = False
@@ -70,21 +124,28 @@ def transcribe(
             try:
                 os.posix_fallocate(staging.fileno(), 0, RESPONSE_LIMIT)
             except OSError:
+                recorder.unsent()
                 raise NotSubmitted("Cannot reserve review storage") from None
             logger.info(
-                "Account %s · submitting %s · %.1fs",
+                "Account %s · submitting %s · %.1fs · %s",
                 selected.name,
                 profile.language,
                 duration_seconds,
+                params.model_id,
             )
-            _receive_response(audio, selected, staging, profile)
+            try:
+                _receive_response(audio, selected, staging, profile, params)
+            except NotSubmitted:
+                recorder.unsent()
+                raise
             _ = staging.truncate(staging.tell())
             staging.flush()
             os.fsync(staging.fileno())
             # Import accepts mode 0600 only. A crash during receipt leaves mode 0200.
             os.fchmod(staging.fileno(), 0o600)
-            os.fsync(staging.fileno())
+            # The synced body is paid evidence now. Keep it even if a later step fails.
             completed = True
+            os.fsync(staging.fileno())
         os.replace(temporary, review_path)
         directory_fd = os.open(review_path.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
@@ -94,17 +155,18 @@ def transcribe(
     finally:
         if not completed:
             temporary.unlink(missing_ok=True)
+    recorder.saved()
+    return review_path
 
+
+def load_response(path: Path) -> object:
     try:
-        transcript = cast("object", json.loads(review_path.read_bytes()))
+        return cast("object", json.loads(path.read_bytes()))
     except ValueError, RecursionError:
         raise ScribeError("ElevenLabs returned invalid transcript JSON") from None
-    srt = render_srt(transcript, duration_seconds, profile=profile)
-    validate_srt(srt, duration_seconds)
-    return srt
 
 
-def _pending_review_path(path: Path) -> Path:
+def pending_review_path(path: Path) -> Path:
     return path.with_name(f".{path.name}.pending")
 
 
@@ -114,7 +176,7 @@ def _open_review_staging(path: Path) -> tuple[BinaryIO, Path]:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if path.parent != REVIEW_DIR:
         path.parent.chmod(0o700)
-    pending = _pending_review_path(path)
+    pending = pending_review_path(path)
     descriptor = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o200)
     return os.fdopen(descriptor, "wb"), pending
 
@@ -139,8 +201,22 @@ def _throttled(response: httpx.Response) -> bool:
 
 
 def _receive_response(
-    audio: BinaryIO, selected: pool.Selection, staging: BinaryIO, profile: Profile
+    audio: BinaryIO | bytes,
+    selected: pool.Selection,
+    staging: BinaryIO,
+    profile: Profile,
+    params: Params,
 ) -> None:
+    data = {
+        "model_id": params.model_id,
+        "language_code": profile.provider_code,
+        "timestamps_granularity": "word",
+        "file_format": "pcm_s16le_16",
+        "tag_audio_events": str(profile.captions).lower(),
+        "diarize": "false",
+    }
+    if params.temperature is not None:
+        data["temperature"] = str(params.temperature)
     try:
         with (
             httpx.Client(
@@ -151,14 +227,7 @@ def _receive_response(
                 "POST",
                 API_URL,
                 headers={"xi-api-key": selected.key},
-                data={
-                    "model_id": "scribe_v3",
-                    "language_code": profile.provider_code,
-                    "timestamps_granularity": "word",
-                    "file_format": "pcm_s16le_16",
-                    "tag_audio_events": str(profile.captions).lower(),
-                    "diarize": "false",
-                },
+                data=data,
                 files={"file": ("audio.pcm", audio, "application/octet-stream")},
             ) as response,
         ):

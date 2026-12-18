@@ -90,6 +90,9 @@ class BudgetTests(unittest.TestCase):
     def test_preflight_is_read_only_and_preserves_known_cache_replays(self) -> None:
         _ = self.conn.execute("INSERT INTO permits VALUES ('used', ?, 1, 1)", (NOW - 1,))
         _ = self.conn.execute("INSERT INTO jobs VALUES ('pcm','profile','failed',NULL,'used',1)")
+        # A failed job may retry repair only until it is blocked for review.
+        self.assertTrue(budget.eligible(self.conn, "used", LIMITS, NOW))
+        _ = self.conn.execute("INSERT INTO repair_blocks VALUES ('pcm','profile','review')")
         self.assertFalse(budget.eligible(self.conn, "used", LIMITS, NOW))
         _ = self.conn.execute("UPDATE jobs SET status='success', srt='srt'")
         # 2.9 seconds at 16 kHz leaves exactly one minimum-length upload.

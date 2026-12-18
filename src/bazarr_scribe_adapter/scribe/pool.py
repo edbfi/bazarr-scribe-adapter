@@ -88,6 +88,11 @@ def _reserve(conn: sqlite3.Connection, name: str) -> float | None:
     return row[0] if row else None
 
 
+def wait_for_spacing() -> None:
+    """Let the request spacing lapse before the next request from this job."""
+    time.sleep(_SPACING)
+
+
 def select_single(key_file: Path, state_dir: Path) -> Selection:
     """Legacy mode requires only transcription access, without subscription reads."""
     selected = Selection("@single", read_key(key_file))

@@ -65,7 +65,7 @@ class TranscriptionTests(GatewayCase):
         finish = threading.Event()
         responses: list[Response] = []
 
-        def wait_for_finish(audio: BinaryIO, duration: float, profile: Profile) -> str:
+        def wait_for_finish(audio: BinaryIO, duration: float, profile: Profile) -> object:
             started.set()
             self.assertTrue(finish.wait(5))
             return self.transcribe(audio, duration, profile)
@@ -165,9 +165,9 @@ class TranscriptionTests(GatewayCase):
         with closing(jobs.connect()) as conn:
             other_fingerprint = hashlib.sha256(bytes(3200)).hexdigest()
             self.assertEqual(
-                jobs.claim(conn, other_fingerprint, other_video, 0.1, ENGLISH), (403, None)
+                jobs.claim(conn, other_fingerprint, other_video, 0.1, ENGLISH), jobs.Claim(403)
             )
             self.assertEqual(
-                jobs.claim(conn, other_fingerprint, other_video, 0.1, TURKISH), (202, None)
+                jobs.claim(conn, other_fingerprint, other_video, 0.1, TURKISH), jobs.Claim(202)
             )
         self.assertEqual(self.provider.calls, [])

@@ -15,6 +15,7 @@ import httpx
 from bazarr_scribe_adapter.profiles import DEFAULT_LEGACY_PROFILE, Profile
 from bazarr_scribe_adapter.scribe import provider
 from bazarr_scribe_adapter.scribe.errors import NotSubmitted, ScribeError
+from bazarr_scribe_adapter.scribe.rendering import render_srt
 
 from .tokens import audio_event, word
 
@@ -71,9 +72,10 @@ class UploadTests(unittest.TestCase):
         client = httpx.Client(transport=httpx.MockTransport(counted), trust_env=False)
         try:
             with patch.object(httpx, "Client", return_value=client):
-                return provider.transcribe(
+                transcript = provider.transcribe(
                     self.audio, 1, profile, digest=hashlib.sha256(self.audio.getvalue()).digest()
                 )
+                return render_srt(transcript, 1, profile)
         finally:
             client.close()
 
@@ -244,7 +246,7 @@ class UploadTests(unittest.TestCase):
             "language_code": "tur",
             "words": [word(f"sözcük{index}", 0, 0) for index in range(182)],
         }
-        with self.assertRaisesRegex(ScribeError, "timing cluster needs review"):
+        with self.assertRaisesRegex(ScribeError, "timing is physically impossible"):
             _ = self.request(lambda request: httpx.Response(200, json=transcript))
         digest = hashlib.sha256(self.audio.getvalue()).hexdigest()
         review_file = self.review_dir / f"{digest}.json"

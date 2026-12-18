@@ -1,7 +1,6 @@
 """Parse Scribe transcript tokens and check language and timing consistency."""
 
 import math
-from collections import deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, TypeGuard
 
@@ -22,6 +21,7 @@ class Word:
     end: float
     space_before: bool
     audio_event: bool
+    logprob: float | None = None
 
 
 def _seconds(value: object) -> float:
@@ -45,6 +45,15 @@ def _is_list(value: object) -> TypeGuard[Sequence[object]]:
 
 
 def parse_words(transcript: object, duration_seconds: float, profile: Profile) -> list[Word]:
+    words = parse_tokens(transcript, duration_seconds, profile)
+    if not words:
+        message = "no words or audio events" if profile.captions else "no spoken words"
+        raise ScribeError(f"ElevenLabs returned {message}")
+    return words
+
+
+def parse_tokens(transcript: object, duration_seconds: float, profile: Profile) -> list[Word]:
+    """Parse timed tokens. A repair slice of silence may legitimately contain none."""
     if not _is_mapping(transcript):
         raise ScribeError("ElevenLabs returned an invalid word list")
     tokens = transcript.get("words")
@@ -58,7 +67,6 @@ def parse_words(transcript: object, duration_seconds: float, profile: Profile) -
                 raise ScribeError("ElevenLabs returned an unexpected transcript language")
 
     words: list[Word] = []
-    recent_starts: deque[float] = deque()
     previous_dialogue_start = 0.0
     pending_space = False
     for token in tokens:
@@ -111,20 +119,18 @@ def parse_words(transcript: object, duration_seconds: float, profile: Profile) -
         if not audio_event:
             previous_dialogue_start = start
 
-        # Punctuation can share a word's timestamp without adding spoken content.
-        if not audio_event and any(character.isalnum() for character in text):
-            while recent_starts and start - recent_starts[0] > 0.5:
-                _ = recent_starts.popleft()
-            recent_starts.append(start)
-            if len(recent_starts) >= 24:
-                raise ScribeError("An impossible word timing cluster needs review")
-
+        logprob = token.get("logprob")
         explicit_space = pending_space or raw_text[:1].isspace()
-        words.append(Word(text, start, end, explicit_space, audio_event))
+        words.append(
+            Word(
+                text,
+                start,
+                end,
+                explicit_space,
+                audio_event,
+                _seconds(logprob) if logprob is not None else None,
+            )
+        )
         if not audio_event:
             pending_space = raw_text[-1:].isspace()
-
-    if not words:
-        message = "no words or audio events" if profile.captions else "no spoken words"
-        raise ScribeError(f"ElevenLabs returned {message}")
     return words

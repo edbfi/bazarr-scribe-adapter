@@ -1,0 +1,232 @@
+"""Find physically impossible dialogue timing and bound the audio that must be re-transcribed.
+
+The detector uses language-agnostic invariants only. Hard faults mark a span as broken.
+Soft signals never fail a transcript, but they widen a repair window that already touches
+them. Audio events have their own timeline and are excluded from these checks.
+"""
+
+import itertools
+from collections import deque
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+from bazarr_scribe_adapter.scribe.errors import ScribeError
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from bazarr_scribe_adapter.scribe.transcript import Word
+
+# Hard faults. Clean Turkish drama peaks at about 41 alphanumeric characters per second.
+CHARACTER_WINDOW_SECONDS = 1.0
+MAX_CHARACTERS_PER_WINDOW = 60
+CLUSTER_WINDOW_SECONDS = 0.5
+MAX_CLUSTER_WORDS = 24
+ZERO_LENGTH_SECONDS = 0.01
+MAX_ZERO_LENGTH_RUN = 8
+# Clean words stay under 5 s. Even a held sung note stays well below this.
+MAX_WORD_SECONDS = 20.0
+# Soft signals: songs can hold a note and quiet speech can score poorly.
+LONG_WORD_SECONDS = 8.0
+LOW_LOGPROB = -1.0
+# Window boundaries.
+PAUSE_SECONDS = 0.35
+LONG_GAP_SECONDS = 2.0
+PAUSE_SEARCH_SECONDS = 2.0
+PAUSE_MARGIN_SECONDS = 0.05
+MERGE_GAP_SECONDS = 10.0
+# Repair caps. Exceeding either blocks the job for review.
+MAX_WINDOW_SECONDS = 600.0
+REPAIR_FRACTION = 0.10
+MIN_REPAIR_ALLOWANCE_SECONDS = 120.0
+
+
+class TimingFault(ScribeError):
+    """Dialogue timing violates a physical invariant and needs repair or review."""
+
+
+@dataclass(frozen=True)
+class Window:
+    """Audio to re-transcribe, cut somewhere inside each boundary pause (seconds)."""
+
+    left: tuple[float, float]
+    right: tuple[float, float]
+
+    @property
+    def longest(self) -> float:
+        return self.right[1] - self.left[0]
+
+
+def spoken(words: Sequence[Word]) -> list[Word]:
+    """Dialogue words that carry spoken content. Punctuation may share a timestamp."""
+    return [w for w in words if not w.audio_event and any(c.isalnum() for c in w.text)]
+
+
+def _characters(word: Word) -> int:
+    return sum(character.isalnum() for character in word.text)
+
+
+def _zero_length(word: Word) -> bool:
+    return word.end - word.start < ZERO_LENGTH_SECONDS
+
+
+def mistimed(word: Word) -> bool:
+    return _zero_length(word) or word.end - word.start > LONG_WORD_SECONDS
+
+
+def suspicious(word: Word) -> bool:
+    return mistimed(word) or (word.logprob is not None and word.logprob < LOW_LOGPROB)
+
+
+def faults(words: Sequence[Word]) -> set[int]:
+    """Return indices into ``words`` (spoken words in token order) that break an invariant."""
+    found: set[int] = set()
+    # Each check flags a range ending at the current word. Extend the latest marked
+    # range instead of re-adding its members, so dense pileups stay linear.
+    covered: tuple[int, int] | None = None
+    characters: deque[int] = deque()
+    total = 0
+    cluster: deque[int] = deque()
+    run_start = 0
+    for index, word in enumerate(words):
+        low = index + 1
+        characters.append(index)
+        total += _characters(word)
+        while word.start - words[characters[0]].start >= CHARACTER_WINDOW_SECONDS:
+            total -= _characters(words[characters.popleft()])
+        # One long token (a phrase in some scripts, a number) is not a rate on its own.
+        if total > MAX_CHARACTERS_PER_WINDOW and len(characters) > 1:
+            low = characters[0]
+
+        cluster.append(index)
+        while word.start - words[cluster[0]].start > CLUSTER_WINDOW_SECONDS:
+            _ = cluster.popleft()
+        if len(cluster) >= MAX_CLUSTER_WORDS:
+            low = min(low, cluster[0])
+
+        if word.end - word.start > MAX_WORD_SECONDS:
+            low = min(low, index)
+        if not _zero_length(word):
+            run_start = index + 1
+        elif index - run_start + 1 >= MAX_ZERO_LENGTH_RUN:
+            low = min(low, run_start)
+
+        if low > index:
+            continue
+        if covered is not None and low <= covered[1] + 1:
+            found.update(range(low, covered[0]))
+            found.update(range(covered[1] + 1, index + 1))
+            covered = (min(low, covered[0]), index)
+        else:
+            found.update(range(low, index + 1))
+            covered = (low, index)
+    return found
+
+
+def _seeds(indices: set[int]) -> list[tuple[int, int]]:
+    seeds: list[tuple[int, int]] = []
+    for index in sorted(indices):
+        if seeds and seeds[-1][1] == index - 1:
+            seeds[-1] = (seeds[-1][0], index)
+        else:
+            seeds.append((index, index))
+    return seeds
+
+
+def _absorb(gap: float, neighbour: Word, edge_bad: bool) -> bool:
+    return (
+        suspicious(neighbour)
+        or gap < PAUSE_SECONDS
+        # The model may have skipped speech in a long untimed gap beside a fault.
+        or (edge_bad and gap >= LONG_GAP_SECONDS)
+    )
+
+
+def _pause(outer: float, inner: float, edge_bad: bool, *, left: bool) -> tuple[float, float]:
+    """Return the cut interval, keeping long pauses beside clean words out of the slice."""
+    low, high = (outer, inner) if left else (inner, outer)
+    if edge_bad:
+        # Collapsed words carry no reliable end. Keep the whole gap in the slice and
+        # cut beside the clean word.
+        low, high = (low, low + PAUSE_SECONDS) if left else (high - PAUSE_SECONDS, high)
+    elif high - low > PAUSE_SEARCH_SECONDS:
+        low, high = (
+            (high - PAUSE_SEARCH_SECONDS, high) if left else (low, low + PAUSE_SEARCH_SECONDS)
+        )
+    return low + PAUSE_MARGIN_SECONDS, high - PAUSE_MARGIN_SECONDS
+
+
+def _expand(
+    words: Sequence[Word],
+    reach: Sequence[float],
+    bad: set[int],
+    span: tuple[int, int],
+    duration: float,
+    floor: int,
+) -> tuple[Window, int]:
+    """Grow a fault to clean pauses and return the window with its last word index.
+
+    ``reach[i]`` is the latest end among ``words[: i + 1]``. The leftward walk stops at
+    ``floor``, the first word after an earlier window, which merging absorbs anyway.
+    """
+    first, last = span
+    edge_bad = True
+    while first > floor:
+        neighbour = words[first - 1]
+        if not _absorb(words[first].start - reach[first - 1], neighbour, edge_bad):
+            break
+        first -= 1
+        edge_bad = first in bad or suspicious(neighbour)
+    # At the media edges, a clean word bounds the window like a clean neighbour would.
+    if first > 0:
+        left = _pause(reach[first - 1], words[first].start, edge_bad, left=True)
+    else:
+        clean = not edge_bad and words[0].start >= PAUSE_SECONDS
+        left = _pause(0.0, words[0].start, False, left=True) if clean else (0.0, 0.0)
+
+    edge_bad = True
+    while last + 1 < len(words):
+        neighbour = words[last + 1]
+        if not _absorb(neighbour.start - reach[last], neighbour, edge_bad):
+            break
+        last += 1
+        edge_bad = last in bad or suspicious(neighbour)
+    if last + 1 < len(words):
+        right = _pause(words[last + 1].start, reach[last], edge_bad, left=False)
+    elif edge_bad or duration - reach[last] < PAUSE_SECONDS:
+        right = (duration, duration)
+    else:
+        right = _pause(duration, reach[last], False, left=False)
+    return Window(left, right), last
+
+
+def plan(words: Sequence[Word], duration: float) -> list[Window]:
+    """Return merged repair windows for spoken ``words``, or raise if the caps are exceeded."""
+    bad = faults(words)
+    # A long word can end after later words. Pauses start where every earlier word ends.
+    reach = list(itertools.accumulate((word.end for word in words), max))
+    expanded: list[Window] = []
+    covered = -1
+    for span in _seeds(bad):
+        # A seed inside an earlier expansion would only repeat that walk.
+        if span[1] <= covered:
+            continue
+        window, covered = _expand(words, reach, bad, span, duration, covered + 1)
+        expanded.append(window)
+    windows: list[Window] = []
+    for window in sorted(expanded, key=lambda item: item.left):
+        # Merge by time: neighbouring faults often share one corrupted stretch of audio.
+        if windows and window.left[0] <= windows[-1].right[1] + MERGE_GAP_SECONDS:
+            previous = windows[-1]
+            windows[-1] = Window(previous.left, max(previous.right, window.right))
+        else:
+            windows.append(window)
+    if any(window.longest > MAX_WINDOW_SECONDS for window in windows):
+        raise TimingFault("A timing repair window exceeds the ten-minute limit")
+    if sum(window.longest for window in windows) > repair_allowance(duration):
+        raise TimingFault("Timing repairs exceed the audio allowance")
+    return windows
+
+
+def repair_allowance(duration: float) -> float:
+    return max(duration * REPAIR_FRACTION, MIN_REPAIR_ALLOWANCE_SECONDS)

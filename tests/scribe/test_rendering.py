@@ -54,7 +54,7 @@ class RenderTests(unittest.TestCase):
         words = [word("Başlangıç.", 0.3, 0.6)]
         words.extend(word(f"sözcük{index}", 45, 45) for index in range(182))
         words.append(word("Bitiş.", 46, 46.5))
-        with self.assertRaisesRegex(ScribeError, "timing cluster needs review"):
+        with self.assertRaisesRegex(ScribeError, "timing is physically impossible"):
             _ = render_srt({"words": words}, 60)
 
     def test_nearby_repeated_words_are_preserved(self) -> None:
