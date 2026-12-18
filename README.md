@@ -97,7 +97,9 @@ no backend failure, or Bazarr refusing the request, stops the target. Any other 
 such as a backend outage, a Lingarr restart, or a job Bazarr lost, makes the target
 retry about once a day instead. So no outage leaves a target that needs an operator,
 and a subtitle that keeps failing that way costs one request a day. One that crashes
-Lingarr also interrupts what else is running then.
+Lingarr also interrupts what else is running then. With a translator other than Lingarr,
+the worker cannot see why a translation failed, so a target stops after its 8 attempts
+and `--forget-translation` restarts it.
 
 Three backend failures in a row pause translation for the whole instance. Each of them
 costs its target an attempt, like any failure while translation runs. While translation

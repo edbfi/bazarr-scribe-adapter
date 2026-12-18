@@ -518,17 +518,19 @@ class Lifecycle:
                 jobs[covered[0]] -= 1
             elif covered:
                 # A job of its pair may still be this request behind a long queue, and Bazarr
-                # drops an identical one. The attempt still counts, so this cannot loop.
-                self._retry(row, now, "unconfirmed in Bazarr's queue", count=True, transient=True)
+                # drops an identical one. The attempt still counts, so this cannot loop. With
+                # another translator nothing shows why, so its attempts stop the target.
+                reason = "unconfirmed in Bazarr's queue"
+                self._retry(row, now, reason, count=True, transient=seen.lingarr)
             else:
                 # Give Bazarr a moment before calling a request lost.
                 if seen.at - row.sent_at < SETTLE_SECONDS:
                     continue
                 latest = next((r for r in seen.requests or () if self._same(row, r)), None)
                 if not seen.lingarr:
-                    # Another translator failed inside Bazarr's job. No backend to pause.
-                    reason = "not indexed after Bazarr's job ended"
-                    self._retry(row, now, reason, count=True, transient=True)
+                    # Another translator failed inside Bazarr's job. No backend to pause, and
+                    # nothing shows whose fault it was, so its attempts stop the target.
+                    self._retry(row, now, "not indexed after Bazarr's job ended", count=True)
                 elif (
                     latest is not None and latest.status == "Completed" and start.state == "closed"
                 ):
@@ -618,9 +620,10 @@ class Lifecycle:
         transient: bool = False,
     ) -> None:
         row = replace(row, attempts=row.attempts + count, changed_at=now)
-        # Only an error Lingarr reports for the request that names no backend failure, or a
-        # request Bazarr refuses, stops a target. Past its attempts, any other failure, such
-        # as an outage, a restart or a job Bazarr lost, retries about once a day instead.
+        # Only an error Lingarr reports for the request that names no backend failure, a
+        # request Bazarr refuses, or a failure with a translator other than Lingarr stops a
+        # target. Past its attempts, any other failure, such as an outage, a restart or a job
+        # Bazarr lost, retries about once a day instead.
         if row.attempts >= MAX_ATTEMPTS and not transient:
             self._fail(row, now, f"gave up after {row.attempts} attempts · {reason}")
             return

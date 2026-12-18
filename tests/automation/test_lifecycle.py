@@ -88,6 +88,18 @@ class LifecycleTests(unittest.TestCase):
         assert row is not None
         self.assertEqual((row.state, row.attempts, self.rows.breaker().failures), ("retry", 1, 0))
 
+    def test_without_lingarr_a_target_stops_after_its_attempts(self) -> None:
+        # Nothing shows why another translator failed, so it is not retried daily.
+        late = 1000 + lifecycle.QUEUE_SECONDS
+        for jobs in (Counter[tuple[str, str]](), Counter({("tr", "da"): 1})):
+            with self.subTest(jobs=jobs):
+                self.send(EPISODE, 100)
+                _ = self.db.execute(
+                    "UPDATE translations SET attempts=?", (lifecycle.MAX_ATTEMPTS - 1,)
+                )
+                self.rows.settle(Observation(jobs, (), 0, late, lingarr=False), late)
+                self.assertEqual(self.states(), {"episode": "failed"})
+
     def test_running_extraction_covers_an_embedded_translation(self) -> None:
         self.send(EPISODE, 100)
         self.rows.settle(Observation(Counter({ANY_PAIR: 1}), [], 0, 1000), 1000)
