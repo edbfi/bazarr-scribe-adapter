@@ -60,8 +60,9 @@ that can mean thousands of translations.
 
 The worker transcribes a missing subtitle only when exactly one enabled language
 matches the audio tracks. Bazarr's WhisperAI provider then sends the matching stream.
-Languages with two ISO 639-2 codes, such as French (`fre`/`fra`), still need a single
-audio track, because Bazarr falls back to the first track when a tag doesn't match.
+This relies on standard three-letter track tags, such as `tur`. Bazarr falls back to the
+first track when no tag matches. Languages with two ISO 639-2 codes, such as French
+(`fre`/`fra`), therefore still need a single audio track.
 Dry runs log one summary per instance and media type on each pass. Set `SCRIBE_LOG_LEVEL=DEBUG`
 to log each planned action.
 The container image lives in [edbfi/bazarr-scribe-adapter-docker](https://github.com/edbfi/bazarr-scribe-adapter-docker).
