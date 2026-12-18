@@ -13,6 +13,7 @@ from bazarr_scribe_adapter.scribe import pcm, pool
 from bazarr_scribe_adapter.scribe.errors import ScribeError
 from bazarr_scribe_adapter.scribe.provider import Params, Recorder, load_response, submit
 from bazarr_scribe_adapter.scribe.spans import (
+    LOW_LOGPROB,
     TimingFault,
     Window,
     faults,
@@ -68,8 +69,8 @@ def accept(
 ) -> bool:
     """Check a slice response against the same invariants as a whole transcript.
 
-    When the original transcript had speech in the slice, an empty response is rejected
-    rather than allowed to erase that dialogue.
+    When the original transcript had confident speech in the slice, an empty response is
+    rejected rather than allowed to erase that dialogue.
     """
     try:
         words = spoken(parse_tokens(transcript, (end - first) / pcm.SAMPLE_RATE, profile))
@@ -87,9 +88,17 @@ def credible(words: Sequence[Word]) -> list[Word]:
 
 
 def had_speech(words: Sequence[Word], first: int, end: int, duration: float) -> bool:
-    """Whether any credible original word starts inside the slice."""
+    """Whether a confident credible original word starts inside the slice.
+
+    A hallucination loop can end in a few normally timed words that the model scored
+    poorly. Low-confidence words alone do not outweigh an empty re-transcription.
+    """
     low, high = first / pcm.SAMPLE_RATE, end / pcm.SAMPLE_RATE
-    return any(low <= w.start < high or w.start >= high >= duration for w in words)
+    return any(
+        (low <= w.start < high or w.start >= high >= duration)
+        and (w.logprob is None or w.logprob >= LOW_LOGPROB)
+        for w in words
+    )
 
 
 def _rebased(token: object, offset: float, length: float) -> object | None:

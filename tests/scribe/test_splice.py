@@ -7,6 +7,7 @@ from typing import cast, final
 from bazarr_scribe_adapter.profiles import Profile
 from bazarr_scribe_adapter.scribe.errors import ScribeError
 from bazarr_scribe_adapter.scribe.repair import Piece, accept, credible, had_speech, rebuild, splice
+from bazarr_scribe_adapter.scribe.spans import LOW_LOGPROB
 from bazarr_scribe_adapter.scribe.transcript import Word
 
 from .tokens import audio_event, word
@@ -182,11 +183,24 @@ class AcceptTests(unittest.TestCase):
         late = {"language_code": "tur", "words": [word("geç", 2.1, 2.2)]}
         self.assertFalse(accept(late, 0, 2 * RATE, PROFILE, speech=True))
 
-    def test_quiet_speech_is_protected_but_mistimed_words_are_not(self) -> None:
+    def test_confident_speech_is_protected_but_mistimed_words_are_not(self) -> None:
         for start, end, expected in ((3.0, 3.5, True), (3.0, 3.0, False), (3.0, 12.0, False)):
             with self.subTest(start=start, end=end):
-                words = credible([Word("sessiz", start, end, True, False, logprob=-3.0)])
+                words = credible([Word("sessiz", start, end, True, False, logprob=-0.2)])
                 self.assertIs(had_speech(words, 0, 10 * RATE, DURATION), expected)
+
+    def test_only_confident_words_count_as_speech(self) -> None:
+        cases = ((None, True), (-0.04, True), (LOW_LOGPROB, True), (-1.02, False), (-2.47, False))
+        for logprob, expected in cases:
+            with self.subTest(logprob=logprob):
+                words = [Word("yok,", 3.0, 3.12, True, False, logprob=logprob)]
+                self.assertIs(had_speech(words, 0, 10 * RATE, DURATION), expected)
+        # One confident word among low-confidence ones still protects the slice.
+        mixed = [
+            Word("yok,", 3.0, 3.12, True, False, logprob=-2.32),
+            Word("Anne.", 6.0, 6.4, True, False, logprob=-0.5),
+        ]
+        self.assertTrue(had_speech(mixed, 0, 10 * RATE, DURATION))
 
     def test_wrong_language_is_rejected(self) -> None:
         response = {"language_code": "eng", "words": [word("Hello", 0.5, 1.0)]}
@@ -228,6 +242,36 @@ class RebuildTests(unittest.TestCase):
             duration = 16_441_344 / RATE
             words = [word("a", 1000, 1001), *(word("hayır", duration, duration) for _ in range(9))]
             _ = rebuild({"words": words}, [(0, 16_441_344, head)], duration, PROFILE)
+
+    def test_empty_slice_wins_over_a_loop_tail_that_scored_poorly(self) -> None:
+        def scored(text: str, start: float, end: float, logprob: float) -> dict[str, str | float]:
+            return {**word(text, start, end), "logprob": logprob}
+
+        # A zero-length loop around one stretched word ends in two normally timed but
+        # low-confidence tails. The next real line is confident.
+        original = {
+            "language_code": "tur",
+            "words": [
+                scored("Gel", 1.0, 1.5, -0.1),
+                *(word("yok,", 5.0, 5.0) for _ in range(9)),
+                word("yok,", 5.0, 30.0),
+                *(word("yok,", 30.0, 30.0) for _ in range(9)),
+                scored("yok,", 30.02, 30.14, -2.32),
+                scored("yok,", 30.22, 30.24, -2.47),
+                scored("Anne.", 45.0, 45.5, -0.04),
+            ],
+        }
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        head = write(directory, "head.json", {"words": [word("Gel", 1.0, 1.5)]})
+        empty = write(directory, "empty.json", {"language_code": "tur", "words": []})
+        tail = write(directory, "tail.json", {"words": [word("Anne.", 5.0, 5.5)]})
+        saved = [(0, 20 * RATE, head), (20 * RATE, 40 * RATE, empty), (40 * RATE, 50 * RATE, tail)]
+        result = rebuild(original, saved, DURATION, PROFILE)
+        self.assertEqual(texts(result), ["Gel", "Anne."])
+        self.assertEqual(starts(result), [1.0, 45.0])
+        # An empty answer still cannot erase a confident original word.
+        with self.assertRaisesRegex(ScribeError, "do not cover"):
+            _ = rebuild(original, [*saved[:2], (40 * RATE, 50 * RATE, empty)], DURATION, PROFILE)
 
     def test_first_valid_response_per_range_wins(self) -> None:
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
