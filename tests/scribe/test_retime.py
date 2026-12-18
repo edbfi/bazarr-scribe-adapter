@@ -413,6 +413,32 @@ class RetimeRuleTests(unittest.TestCase):
                 False,
             ),
             "smeared": ([spoken("Bravo!", 7 + i / 40, 7 + i / 40) for i in range(40)], False),
+            "micro stacks": (
+                [
+                    w
+                    for i in range(18)
+                    for w in [
+                        spoken("Bravo!", 6 + 0.17 * i, 6.02 + 0.17 * i),
+                        *stack("Bravo!", 6.08 + 0.17 * i, 2),
+                    ]
+                ],
+                False,
+            ),
+            "split": (
+                [*stack("Bravo!", 7.0, 20), spoken("Bravo!", 7.3, 7.4), *stack("Bravo!", 7.51, 20)],
+                False,
+            ),
+            "periodic": (
+                [
+                    w
+                    for k in range(5)
+                    for w in [
+                        spoken("Bravo!", 6 + 0.7 * k, 6.05 + 0.7 * k),
+                        *stack("Bravo!", 6.3 + 0.7 * k, 8),
+                    ]
+                ],
+                False,
+            ),
             "stacked": (stack("Bravo!", 7.5, 13), True),
             "few": (stack("Bravo!", 7.5, 3), True),
         }

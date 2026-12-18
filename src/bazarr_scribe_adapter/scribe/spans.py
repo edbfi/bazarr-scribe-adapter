@@ -311,18 +311,24 @@ def _witnesses(words: Sequence[Word]) -> list[Word]:
     """Words of another transcript that may vouch for speech: none from a loop.
 
     A loop repeats anything. Pileups that break the cluster rule are loops, and so are
-    words that break any other hard rule once each stack of zero-length words on one
-    instant counts as a single word, so the other model may stack a chant too.
+    words that break any other hard rule. The other model may stack a chant too: where
+    its faulting zero-length runs hold fewer words than one cluster fault, as ``retime``
+    allows, each instant in them counts as a single word.
     """
+    runs = stacked(words)
+    spared = (
+        {index for first, last in runs for index in range(first, last + 1)}
+        if sum(last - first + 1 for first, last in runs) < MAX_CLUSTER_WORDS
+        else set[int]()
+    )
     # The first word of each entry, and the entry each word belongs to.
     kept: list[int] = []
     entries: list[int] = []
     for index, word in enumerate(words):
         if not (
-            index
-            and _zero_length(word)
-            and _zero_length(words[index - 1])
-            and word.start - words[index - 1].start <= ROUNDING_SECONDS
+            index in spared
+            and index - 1 in spared
+            and abs(word.start - words[index - 1].start) <= ROUNDING_SECONDS
         ):
             kept.append(index)
         entries.append(len(kept) - 1)
