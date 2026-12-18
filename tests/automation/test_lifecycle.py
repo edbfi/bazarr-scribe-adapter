@@ -161,8 +161,11 @@ class LifecycleTests(unittest.TestCase):
         gone = Observation(Counter(), [], 1, late)
         self.rows.settle(gone, late)
         self.assertEqual((self.states(), self.rows.busy(gone)), ({"episode": "running"}, 0))
-        # Once Lingarr's page shows every active request, the stuck one has settled unseen.
-        others = Observation(Counter(), [running(6, MOVIE)], 1, late)
+        # Once Lingarr's page shows every active request, even its own file jobs, the stuck
+        # one has settled unseen.
+        others = Observation(
+            Counter(), [Request(8, "InProgress", "Movie", "da", None, None)], 1, late
+        )
         self.assertEqual(self.rows.busy(others), 1)
         _ = self.db.execute("DELETE FROM translations")
         # Requests Bazarr no longer waits for are not the jobs it is running, even for the
@@ -171,6 +174,23 @@ class LifecycleTests(unittest.TestCase):
         other = Counter([("x", "da"), (source, "en")])
         seen = Observation(Counter(), orphans, 2, 0, Counter({"running": 2}), other)
         self.assertEqual(self.rows.busy(seen), 4)
+
+    def test_a_translation_in_the_same_pass_outweighs_its_failures(self) -> None:
+        for _ in range(lifecycle.BREAKER_THRESHOLD - 1):
+            self.rows.failure(0, "down")
+        self.send(EPISODE, 100)
+        self.send(MOVIE, 100)
+        last = lifecycle.MAX_ATTEMPTS - 1
+        _ = self.db.execute("UPDATE translations SET attempts=? WHERE kind='movie'", (last,))
+        error = "All configured batch translation services failed."
+        movie = replace(running(2, MOVIE), status="Failed", error=error)
+        done = replace(running(1, EPISODE), status="Completed")
+        # The movie may have failed before the episode's translation proved the backend works.
+        self.rows.settle(Observation(Counter(), [movie, done], 0, 1000), 1000)
+        self.assertEqual(self.rows.breaker().state, "closed")
+        row = self.rows.get(MOVIE.ref, "da")
+        assert row is not None
+        self.assertEqual((row.state, row.attempts, row.ready_at), ("retry", last, 0))
 
     def test_the_next_probe_prefers_another_target(self) -> None:
         for _ in range(lifecycle.BREAKER_THRESHOLD):

@@ -138,7 +138,8 @@ class Observation:
 
     # Pending or running Bazarr translation jobs by (source, target) language.
     jobs: Counter[tuple[str, str]] | None
-    # Recent Lingarr content requests, newest first. None when Lingarr cannot be read.
+    # Recent Lingarr requests, newest first, file jobs without a source. None when Lingarr
+    # cannot be read.
     requests: Sequence[Request] | None
     # Pending or running Lingarr requests of any origin.
     active: int | None
@@ -468,6 +469,7 @@ class Lifecycle:
         # Bazarr's queue is shared by every row of the instance. Each job covers one row.
         jobs = seen.jobs.copy()
         unmatched: list[Translation] = []
+        translated = False
         for row in self.rows():
             # Requests sent after the observation are not in it.
             if row.state not in (*IN_FLIGHT, "translated") or row.sent_at > seen.at:
@@ -479,7 +481,7 @@ class Lifecycle:
                 if jobs[pair] > 0:
                     jobs[pair] -= 1
             if request is not None:
-                self._observed(row, request, now)
+                translated = self._observed(row, request, now) or translated
             elif row.state == "translated":
                 self._waiting_for_index(row, now)
             else:
@@ -513,6 +515,10 @@ class Lifecycle:
                     # Bazarr lost the job, or it failed before Lingarr recorded it: against an
                     # unreachable Lingarr, or one Bazarr cannot reach although the adapter can.
                     self._backend(row, now, UNREACHABLE if seen.requests is None else LOST)
+        if translated:
+            # A pass does not show which outcome came last. A translation proves the backend
+            # works, so it decides after this pass's failures.
+            self.success()
 
     @staticmethod
     def _same(row: Translation, request: Request) -> bool:
@@ -533,7 +539,8 @@ class Lifecycle:
                 return request
         return None
 
-    def _observed(self, row: Translation, request: Request, now: float) -> None:
+    def _observed(self, row: Translation, request: Request, now: float) -> bool:
+        """Apply a request's status to its row. Returns whether Lingarr just translated it."""
         status = request.status
         if status in ("Pending", "InProgress"):
             # Pin the request, even an older one adopted here, so its outcome is read later.
@@ -541,16 +548,16 @@ class Lifecycle:
             if adopted != row:
                 with self.db:
                     self._write(replace(adopted, changed_at=now))
-            return
+            return False
         row = replace(row, lingarr_id=max(row.lingarr_id, request.id))
         if status == "Completed":
             if row.state == "translated":
                 self._waiting_for_index(row, now)
-                return
+                return False
             with self.db:
                 self._write(replace(row, state="translated", changed_at=now))
-            self.success()
-        elif status == "Cancelled":
+            return True
+        if status == "Cancelled":
             self._fail(row, now, "cancelled in Lingarr")
         elif status == "Interrupted":
             self._retry(row, now, "interrupted by a Lingarr restart", count=True)
@@ -562,6 +569,7 @@ class Lifecycle:
                     self._backend(row, now, SERVICES_FAILED)
                 case "item":
                     self._retry(row, now, "failed in Lingarr", count=True)
+        return False
 
     def _backend(self, row: Translation, now: float, reason: str) -> None:
         """Retry after a failure that may be the backend's, and count it for the breaker."""
