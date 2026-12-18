@@ -376,7 +376,7 @@ def _reach(
     starts: Mapping[int, list[Piece]],
     need_first: int,
     need_end: int,
-    cost: Callable[[list[Piece]], tuple[int, int]],
+    cost: Callable[[list[Piece]], tuple[int, ...]],
 ) -> dict[int, list[Piece]]:
     """Return every sample a run spanning ``need_first`` can reach, with its cheapest pieces.
 
@@ -420,24 +420,23 @@ def _cover(
     Windows are taken in time order. After each one, every sample where a covering run can
     end is kept, because a run that ends later may already span the next window. A run may
     continue from there or a new one may start at or after it. Runs whose ``fallbacks``
-    cover the least window audio win, then those with the least ``fallbacks`` audio;
-    among those, earlier listed pieces are tried first. Returns the chosen pieces and the
-    windows no run can span.
+    touch the fewest windows win, then those that retime the least window audio, then the
+    least audio; among those, earlier listed pieces are tried first. Returns the chosen
+    pieces and the windows no run can span.
     """
     every = [*pieces, *fallbacks]
     bounds = [_bounds(window, duration) for window in windows]
-    # Window audio each retimed piece covers, then its whole length.
-    retimed = {
-        id(piece): (
-            sum(max(0, min(piece.end, high) - max(piece.first, low)) for low, high in bounds),
-            piece.end - piece.first,
-        )
-        for piece in fallbacks
-    }
 
-    def cost(chosen: list[Piece]) -> tuple[int, int]:
+    def weight(piece: Piece) -> tuple[int, int, int]:
+        inside = [min(piece.end, high) - max(piece.first, low) for low, high in bounds]
+        overlaps = [length for length in inside if length > 0]
+        return len(overlaps), sum(overlaps), piece.end - piece.first
+
+    retimed = {id(piece): weight(piece) for piece in fallbacks}
+
+    def cost(chosen: list[Piece]) -> tuple[int, ...]:
         weights = [retimed[id(piece)] for piece in chosen if id(piece) in retimed]
-        return sum(inside for inside, _ in weights), sum(length for _, length in weights)
+        return tuple(sum(parts) for parts in zip(*weights, strict=True)) or (0, 0, 0)
 
     starts: defaultdict[int, list[Piece]] = defaultdict(list)
     for piece in every:
