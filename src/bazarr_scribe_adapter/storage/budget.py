@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
     import sqlite3
-    from datetime import date
 
 logger = logging.getLogger(__name__)
 _SAMPLE_RATE = 16_000
@@ -53,32 +52,57 @@ def active(conn: sqlite3.Connection, now: float) -> bool:
     )
 
 
-def _replay_allowed(conn: sqlite3.Connection, key: str, now: float) -> bool | None:
-    """Return None for a free path, otherwise whether its permit allows cache replay."""
-    # SQLite returns one integer boolean per matching permit, using the default tuple factory.
+def _state(conn: sqlite3.Connection, key: str, now: float) -> str | None:
+    """Return None for a free path, otherwise whether its permit allows replay or repair."""
+    # SQLite returns integer booleans per matching permit, using the default tuple factory.
     row = cast(
-        "tuple[int] | None",
+        "tuple[int, int] | None",
         conn.execute(
             """
-            SELECT claimed = 1 AND EXISTS (
+            SELECT (claimed = 1 OR expires < ?) AND EXISTS (
                 SELECT 1 FROM jobs WHERE path_hash = ? AND status = 'success'
+            ),
+            (claimed = 1 OR expires < ?) AND NOT EXISTS (
+                SELECT 1 FROM jobs WHERE path_hash = ? AND status != 'failed'
+            ) AND EXISTS (
+                SELECT 1 FROM jobs WHERE path_hash = ? AND status = 'failed' AND NOT EXISTS (
+                    SELECT 1 FROM repair_blocks AS b
+                    WHERE b.fingerprint = jobs.fingerprint AND b.revision = jobs.revision
+                ) AND NOT EXISTS (
+                    -- Only an operator may resolve a repair request that never completed.
+                    SELECT 1 FROM repairs AS r WHERE r.fingerprint = jobs.fingerprint
+                    AND r.revision = jobs.revision AND r.status = 'sending'
+                )
             )
-            FROM permits WHERE path_hash = ? AND (claimed = 1 OR expires >= ?)
+            FROM permits WHERE path_hash = ? AND (
+                -- A lapsed re-armed permit still belongs to its path's earlier job.
+                claimed = 1 OR expires >= ? OR EXISTS (SELECT 1 FROM jobs WHERE path_hash = ?)
+            )
             """,
-            (key, key, now),
+            (now, key, now, key, key, key, now, key),
         ).fetchone(),
     )
-    return None if row is None else row == (1,)
+    if row is None:
+        return None
+    return "replay" if row[0] else "repair" if row[1] else "used"
 
 
-def _fits(conn: sqlite3.Connection, today: date, limits: Limits, samples: int) -> bool:
+def fits(conn: sqlite3.Connection, now: float, limits: Limits, samples: int) -> bool:
+    """Check daily and monthly limits, counting primary audio and every billed repair slice."""
+    today = datetime.fromtimestamp(now, UTC).date()
+    month = today.replace(day=1).isoformat()
     return (
         conn.execute(
             """
             SELECT 1 WHERE (
                 SELECT COALESCE(SUM(samples) FILTER (WHERE day = ?), 0) + ? <= ?
                    AND COALESCE(SUM(samples), 0) + ? <= ?
-                FROM automatic_usage WHERE day >= ?
+                FROM (
+                    SELECT day, samples FROM automatic_usage WHERE day >= ?
+                    UNION ALL
+                    SELECT day, end_sample - first_sample FROM repairs
+                    WHERE status != 'unsent' AND day >= ?
+                )
             )
             """,
             (
@@ -87,7 +111,8 @@ def _fits(conn: sqlite3.Connection, today: date, limits: Limits, samples: int) -
                 limits.daily_seconds * _SAMPLE_RATE,
                 samples,
                 limits.monthly_seconds * _SAMPLE_RATE,
-                today.replace(day=1).isoformat(),
+                month,
+                month,
             ),
         ).fetchone()
         is not None
@@ -95,20 +120,24 @@ def _fits(conn: sqlite3.Connection, today: date, limits: Limits, samples: int) -
 
 
 def eligible(conn: sqlite3.Connection, key: str, limits: Limits, now: float) -> bool:
-    """Check for a known replay or room for the shortest valid PCM upload (0.1s)."""
-    replay = _replay_allowed(conn, key, now)
-    if replay is not None:
-        return replay
-    return _fits(conn, datetime.fromtimestamp(now, UTC).date(), limits, _SAMPLE_RATE // 10)
+    """Check for a known replay, or room for the shortest valid PCM upload (0.1s)."""
+    state = _state(conn, key, now)
+    if state == "replay":
+        return True
+    return state != "used" and fits(conn, now, limits, _SAMPLE_RATE // 10)
 
 
 def authorize(conn: sqlite3.Connection, key: str, now: float) -> bool:
-    """Reserve one callback. A previous success can only be replayed from cache."""
+    """Reserve one callback for a new job, a cache replay or a repair-only retry."""
     _ = conn.execute("DELETE FROM automatic_grants WHERE expires <= ?", (now,))
-    if _replay_allowed(conn, key, now) is False:
+    if _state(conn, key, now) == "used":
         return False
     _ = conn.execute(
-        "DELETE FROM permits WHERE path_hash = ? AND claimed = 0 AND expires < ?", (key, now)
+        """
+        DELETE FROM permits WHERE path_hash = ? AND claimed = 0 AND expires < ?
+          AND NOT EXISTS (SELECT 1 FROM jobs WHERE path_hash = ?)
+        """,
+        (key, now, key),
     )
     grant = conn.execute(
         """
@@ -146,7 +175,7 @@ def consume(
     samples = round(duration * _SAMPLE_RATE)
     today = datetime.fromtimestamp(now, UTC).date()
     # The grant deletion above holds the write lock until the caller commits.
-    if not _fits(conn, today, limits, samples):
+    if not fits(conn, now, limits, samples):
         logger.warning("Automatic transcription declined · budget exceeded")
         return False
     permit = conn.execute(

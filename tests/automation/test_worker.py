@@ -104,7 +104,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                 # Simulate Bazarr calling back before the download request returns.
                 with jobs.exclusive_job() as acquired, closing(jobs.connect()) as conn:
                     self.assertTrue(acquired)
-                    self.claims.append(jobs.claim(conn, "pcm", VIDEO, self.duration)[0])
+                    self.claims.append(jobs.claim(conn, "pcm", VIDEO, self.duration).status)
                 return httpx.Response(204)
             case "PATCH", "/api/subtitles":
                 form = parse_qs(request.content.decode())

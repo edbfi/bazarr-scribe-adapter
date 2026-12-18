@@ -21,19 +21,27 @@ if TYPE_CHECKING:
 VIDEO = "/tv/Türkçe/episode.mkv"
 ASR_PARAMS = dict(video_file=VIDEO, task="transcribe", language="tr", encode="false", output="srt")
 PCM = bytes(16_000) + b"\x05\x00" * 24_000
-SRT = "1\n00:00:00,500 --> 00:00:01,500\nMerhaba\n"
-ENGLISH_SRT = "1\n00:00:00,500 --> 00:00:01,500\nHello\n"
+SRT = "1\n00:00:00,500 --> 00:00:01,500\nMerhaba\n\n"
+ENGLISH_SRT = "1\n00:00:00,500 --> 00:00:01,500\nHello\n\n"
+
+
+def transcript(text: str) -> dict[str, object]:
+    return {"words": [{"type": "word", "text": text, "start": 0.5, "end": 1.5}]}
+
+
 TURKISH = Profile("tr", "tur")
 ENGLISH = Profile("en", "eng")
 
 
 @final
 class Provider:
-    def __init__(self, respond: Callable[[BinaryIO, float, Profile], str]) -> None:
+    def __init__(self, respond: Callable[[BinaryIO, float, Profile], object]) -> None:
         self.respond = respond
         self.calls: list[Profile] = []
 
-    def __call__(self, audio: BinaryIO, duration: float, profile: Profile, *, digest: bytes) -> str:
+    def __call__(
+        self, audio: BinaryIO, duration: float, profile: Profile, *, digest: bytes
+    ) -> object:
         # The streamed fingerprint must match the provider payload across spool boundaries.
         if digest != hashlib.sha256(audio.read()).digest():
             raise AssertionError("incorrect PCM fingerprint")
@@ -72,13 +80,13 @@ class GatewayCase(unittest.TestCase):
     def asr(self, pcm: bytes = PCM, /, **overrides: str) -> Response:
         return self.client.post("/asr", params=ASR_PARAMS | overrides, files={"audio_file": pcm})
 
-    def transcribe(self, audio: BinaryIO, duration: float, profile: Profile) -> str:
+    def transcribe(self, audio: BinaryIO, duration: float, profile: Profile) -> object:
         self.assertEqual(audio.read(), PCM)
         self.assertEqual(duration, 2.0)
-        return ENGLISH_SRT if profile.language == ENGLISH.language else SRT
+        return transcript("Hello" if profile.language == ENGLISH.language else "Merhaba")
 
     def reject_submission(self, error: Exception) -> None:
-        def reject(_audio: BinaryIO, _duration: float, _profile: Profile) -> str:
+        def reject(_audio: BinaryIO, _duration: float, _profile: Profile) -> object:
             raise error
 
         self.provider.respond = reject

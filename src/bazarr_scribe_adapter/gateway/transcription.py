@@ -8,11 +8,16 @@ from litestar import Response
 
 from bazarr_scribe_adapter.profiles import format_subtitle
 from bazarr_scribe_adapter.scribe.errors import NotSubmitted, ScribeError
-from bazarr_scribe_adapter.scribe.provider import transcribe
+from bazarr_scribe_adapter.scribe.provider import load_response, transcribe
+from bazarr_scribe_adapter.scribe.rendering import render_srt
+from bazarr_scribe_adapter.scribe.repair import repair
+from bazarr_scribe_adapter.scribe.validation import validate_srt
+from bazarr_scribe_adapter.storage import repairs
 from bazarr_scribe_adapter.storage.jobs import claim, clear_unbilled, connect, settle
 from bazarr_scribe_adapter.storage.recovery import require_review_evidence
 
 if TYPE_CHECKING:
+    import sqlite3
     from typing import BinaryIO
 
     from bazarr_scribe_adapter.profiles import Profile
@@ -26,6 +31,23 @@ def subtitle_response(srt: str, output: str) -> Response[str]:
     return Response(format_subtitle(srt, output), media_type=media_type)
 
 
+def _repair_and_render(
+    conn: sqlite3.Connection,
+    transcript: object,
+    audio: BinaryIO,
+    duration: float,
+    profile: Profile,
+    fingerprint: str,
+    permit_key: str,
+    *,
+    metered: bool,
+) -> str:
+    ledger = repairs.Ledger(conn, fingerprint, profile, permit_key, duration, metered)
+    srt = render_srt(repair(transcript, audio, duration, profile, ledger), duration, profile)
+    validate_srt(srt, duration)
+    return srt
+
+
 def process_audio(
     audio: BinaryIO, size: int, digest: bytes, video_file: str, profile: Profile, output: str
 ) -> Response[str]:
@@ -33,29 +55,52 @@ def process_audio(
     duration = size / PCM_BYTES_PER_SECOND
 
     with closing(connect()) as conn:
-        status, srt = claim(conn, fingerprint, video_file, duration, profile)
-        if srt is not None:
+        claimed = claim(conn, fingerprint, video_file, duration, profile)
+        if claimed.srt is not None:
             logger.info("Audio %s · %s · cache hit", fingerprint[:12], profile.language)
-            return subtitle_response(srt, output)
-        if status != 202:
+            return subtitle_response(claimed.srt, output)
+        if claimed.status != 202:
             reason = (
-                "prior submission needs review" if status == 409 else "no valid permit or budget"
+                "prior submission needs review"
+                if claimed.status == 409
+                else "no valid permit or budget"
             )
             logger.warning(
                 "Audio %s · %s · %.1fs · %s", fingerprint[:12], profile.language, duration, reason
             )
-            return Response("", status_code=status)
+            return Response("", status_code=claimed.status)
 
+        primary = None
         try:
-            srt = transcribe(audio, duration, profile, digest=digest)
-            if not srt.strip():
-                raise ScribeError("empty_result")
-        except NotSubmitted:
-            logger.warning("Scribe did not accept the job · authorization cleared")
-            with conn:
-                clear_unbilled(conn, fingerprint, profile, video_file)
+            if claimed.repair:
+                logger.info("Audio %s · repairing saved transcript", fingerprint[:12])
+                path = repairs.primary_response(profile, fingerprint)
+                if path is None:
+                    raise ScribeError("saved primary response is unavailable")
+                primary = load_response(path)
+            else:
+                primary = transcribe(audio, duration, profile, digest=digest)
+            srt = _repair_and_render(
+                conn,
+                primary,
+                audio,
+                duration,
+                profile,
+                fingerprint,
+                profile.permit_key(video_file),
+                metered=claimed.metered,
+            )
+        except NotSubmitted as error:
+            if primary is None and not claimed.repair:
+                logger.warning("Scribe did not accept the job · authorization cleared")
+                with conn:
+                    clear_unbilled(conn, fingerprint, profile, video_file)
+                return Response("", status_code=503)
+            # Saved responses stay reusable. A fresh authorization retries repair only.
+            logger.warning("Timing repair not submitted · %s", error)
+            settle(conn, fingerprint, profile, None)
             return Response("", status_code=503)
-        except Exception:
+        except Exception as error:
             try:
                 require_review_evidence(profile, fingerprint)
             except OSError, ValueError:
@@ -63,6 +108,11 @@ def process_audio(
             else:
                 reason = "saved provider response available for review"
             logger.warning("Scribe request failed for audio %s: %s", fingerprint, reason)
+            # ScribeError messages are short and safe. Other errors may carry private detail.
+            detail = str(error) if isinstance(error, ScribeError) else type(error).__name__
+            logger.warning("Audio %s · %s", fingerprint[:12], detail)
+            with conn:
+                repairs.block(conn, fingerprint, profile, type(error).__name__)
             settle(conn, fingerprint, profile, None)
             return Response("", status_code=502)
 

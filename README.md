@@ -70,6 +70,36 @@ first track when no tag matches. Languages with two ISO 639-2 codes, such as Fre
 Dry runs log one summary per instance and media type on each pass. Set `SCRIBE_LOG_LEVEL=DEBUG`
 to log each planned action.
 
+## Timing repair
+
+Scribe sometimes loses its timing for a stretch of an episode: words pile up at one
+instant or one word spans half a minute. The adapter checks every transcript against
+physical limits that do not depend on the language: spoken characters per second,
+runs of zero-length words and implausibly long words. When a check fails, the adapter
+cuts the audio at quiet points around the failure, transcribes only those slices again
+and splices them in. Each slice is at most 60 seconds. If a slice still fails, the
+adapter retries it at `temperature=0.2` and then with `scribe_v2`. Clean episodes cost
+nothing extra.
+
+Repair windows are limited to 10 minutes each and to 10% of the episode, or 2 minutes if
+that is more. Retries may bill each window up to three times. Repairs of automatic jobs
+count against the automatic budget. Every repair request is recorded before it is sent,
+and its response is saved before it is used.
+
+If a repair fails or the service stops mid-repair, the job is blocked with all of its
+evidence until an operator re-arms the path. If a repair is declined unbilled, for
+example because the budget is spent, a later automatic grant or a re-armed permit
+retries the repair only. The retry reuses the saved responses and pays only for missing
+slices, so a slice whose responses all failed the checks stays failed. Use
+`--import-srt` for that job.
+
+| Command | Effect |
+| --- | --- |
+| `--arm PATH SECONDS` | Authorizes a new job, or a repair-only retry of a rejected one |
+| `--rerender PATH` | Rebuilds a rejected job's subtitle offline from saved responses |
+| `--import-srt PATH FILE` | Publishes a reviewed subtitle for a rejected job |
+| `--release PATH --confirm-no-charge` | Clears a failed job that has no saved response |
+
 ## Development
 
 The server has four main components.

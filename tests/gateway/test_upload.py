@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 
     from bazarr_scribe_adapter.profiles import Profile
 
-from .case import ASR_PARAMS, PCM, SRT, TURKISH, VIDEO, GatewayCase
+from .case import ASR_PARAMS, PCM, SRT, TURKISH, VIDEO, GatewayCase, transcript
 
 
 @final
@@ -36,10 +36,10 @@ class UploadTests(GatewayCase):
         pcm = bytes(11 * 1024 * 1024)
         seconds = len(pcm) / transcription.PCM_BYTES_PER_SECOND
 
-        def transcribe(audio: BinaryIO, duration: float, _profile: Profile) -> str:
+        def transcribe(audio: BinaryIO, duration: float, _profile: Profile) -> object:
             self.assertEqual(audio.read(), pcm)
             self.assertEqual(duration, seconds)
-            return SRT
+            return transcript("Merhaba")
 
         self.provider.respond = transcribe
         jobs.arm(VIDEO, seconds)

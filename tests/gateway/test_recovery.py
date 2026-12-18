@@ -39,7 +39,7 @@ class RecoveryTests(GatewayCase):
             with closing(jobs.connect()) as conn:
                 self.assertEqual(
                     jobs.claim(conn, hashlib.sha256(PCM).hexdigest(), VIDEO, 2, profile),
-                    (202, None),
+                    jobs.Claim(202),
                 )
             with (
                 patch.object(sys, "argv", ["scribe", "--no-captions", "--release", VIDEO]),
@@ -54,7 +54,7 @@ class RecoveryTests(GatewayCase):
             with closing(jobs.connect()) as conn:
                 self.assertEqual(
                     jobs.claim(conn, hashlib.sha256(PCM).hexdigest(), VIDEO, 2, profile),
-                    (403, None),
+                    jobs.Claim(403),
                 )
 
     def test_release_requires_idle_failed_job_without_evidence_then_fresh_permit(self) -> None:
@@ -83,7 +83,7 @@ class RecoveryTests(GatewayCase):
         fingerprint = hashlib.sha256(PCM).hexdigest()
         jobs.arm(VIDEO, 2)
         with closing(jobs.connect()) as conn:
-            self.assertEqual(jobs.claim(conn, fingerprint, VIDEO, 2), (202, None))
+            self.assertEqual(jobs.claim(conn, fingerprint, VIDEO, 2), jobs.Claim(202))
         subtitle = self.state_dir / "verified.srt"
         _ = subtitle.write_text(SRT, encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "no saved response"):
@@ -136,8 +136,8 @@ class RecoveryTests(GatewayCase):
         jobs.arm(VIDEO, 2, TURKISH)
         jobs.arm(VIDEO, 2, ENGLISH)
         with closing(jobs.connect()) as conn:
-            self.assertEqual(jobs.claim(conn, fingerprint, VIDEO, 2, TURKISH), (202, None))
-            self.assertEqual(jobs.claim(conn, fingerprint, VIDEO, 2, ENGLISH), (202, None))
+            self.assertEqual(jobs.claim(conn, fingerprint, VIDEO, 2, TURKISH), jobs.Claim(202))
+            self.assertEqual(jobs.claim(conn, fingerprint, VIDEO, 2, ENGLISH), jobs.Claim(202))
         subtitle = self.state_dir / "verified.srt"
         _ = subtitle.write_text(SRT, encoding="utf-8")
         self.review_dir.mkdir()
@@ -163,7 +163,7 @@ class RecoveryTests(GatewayCase):
         fingerprint = hashlib.sha256(PCM).hexdigest()
         jobs.arm(VIDEO, 2)
         with closing(jobs.connect()) as conn:
-            self.assertEqual(jobs.claim(conn, fingerprint, VIDEO, 2), (202, None))
+            self.assertEqual(jobs.claim(conn, fingerprint, VIDEO, 2), jobs.Claim(202))
         with jobs.exclusive_job(), self.assertRaisesRegex(ValueError, "active"):
             recovery.release(VIDEO)
         self.review_dir.mkdir()

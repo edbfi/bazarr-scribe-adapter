@@ -1,4 +1,4 @@
-"""Review saved responses, import corrected subtitles or release confirmed unbilled jobs."""
+"""Review saved responses, re-render or import subtitles, or release confirmed unbilled jobs."""
 
 import os
 import stat
@@ -8,11 +8,17 @@ from uuid import uuid4
 
 from bazarr_scribe_adapter.profiles import DEFAULT_LEGACY_PROFILE, Profile
 from bazarr_scribe_adapter.scribe.errors import ScribeError
+from bazarr_scribe_adapter.scribe.provider import load_response
+from bazarr_scribe_adapter.scribe.rendering import render_srt
+from bazarr_scribe_adapter.scribe.repair import rebuild
 from bazarr_scribe_adapter.scribe.validation import validate_srt
 from bazarr_scribe_adapter.settings import REVIEW_DIR
+from bazarr_scribe_adapter.storage import repairs
 from bazarr_scribe_adapter.storage.jobs import clear_unbilled, connect, exclusive_job
 
 if TYPE_CHECKING:
+    import sqlite3
+    from collections.abc import Callable
     from pathlib import Path
 
 
@@ -37,6 +43,23 @@ def require_review_evidence(profile: Profile, fingerprint: str) -> None:
     raise ValueError("job has no saved response to review")
 
 
+def _rejected(conn: sqlite3.Connection, video_file: str, profile: Profile) -> tuple[str, float]:
+    # Connections use SQLite's default tuple row factory.
+    rows = cast(
+        "list[tuple[object, object]]",
+        conn.execute(
+            "SELECT fingerprint, duration FROM jobs WHERE revision = ? AND path_hash = ? AND status IN ('failed', 'claimed') LIMIT 2",
+            (profile.revision, profile.permit_key(video_file)),
+        ).fetchall(),
+    )
+    if len(rows) != 1:
+        raise ValueError("expected exactly one rejected transcription for the video path")
+    fingerprint, duration = rows[0]
+    if not isinstance(fingerprint, str) or not isinstance(duration, (int, float)):
+        raise ValueError("invalid transcription record")
+    return fingerprint, float(duration)
+
+
 def import_srt(
     video_file: str,
     file_path: Path,
@@ -46,35 +69,54 @@ def import_srt(
         data = file.read(4 * 1024 * 1024 + 1)
     if len(data) > 4 * 1024 * 1024:
         raise ValueError("subtitle exceeds the four MiB limit")
+    try:
+        srt = data.decode("utf-8-sig")
+    except UnicodeError:
+        raise ValueError("subtitle did not pass validation: invalid UTF-8") from None
+    _publish(video_file, profile, lambda _fingerprint, _duration, _conn: srt)
+
+
+def rerender(video_file: str, profile: Profile = DEFAULT_LEGACY_PROFILE) -> None:
+    """Rebuild the subtitle offline from the saved primary and repair responses."""
+
+    def render(fingerprint: str, duration: float, conn: sqlite3.Connection) -> str:
+        primary = repairs.primary_response(profile, fingerprint)
+        if primary is None:
+            raise ValueError("job has no complete saved response")
+        ledger = repairs.Ledger(
+            conn, fingerprint, profile, profile.permit_key(video_file), duration
+        )
+        transcript = rebuild(load_response(primary), ledger.saved_slices(), duration, profile)
+        return render_srt(transcript, duration, profile)
+
+    _publish(video_file, profile, render)
+
+
+def _publish(
+    video_file: str,
+    profile: Profile,
+    subtitle: Callable[[str, float, sqlite3.Connection], str],
+) -> None:
     with exclusive_job() as acquired:
         if not acquired:
             raise ValueError("a transcription is active")
         with closing(connect()) as conn, conn:
             _ = conn.execute("BEGIN IMMEDIATE")
-            # Connections use SQLite's default tuple row factory.
-            rows = cast(
-                "list[tuple[object, object]]",
-                conn.execute(
-                    "SELECT fingerprint, duration FROM jobs WHERE revision = ? AND path_hash = ? AND status IN ('failed', 'claimed') LIMIT 2",
-                    (profile.revision, profile.permit_key(video_file)),
-                ).fetchall(),
-            )
-            if len(rows) != 1:
-                raise ValueError("expected exactly one rejected transcription for the video path")
-            fingerprint, duration = rows[0]
-            if not isinstance(fingerprint, str) or not isinstance(duration, (int, float)):
-                raise ValueError("invalid transcription record")
+            fingerprint, duration = _rejected(conn, video_file, profile)
             require_review_evidence(profile, fingerprint)
             try:
-                srt = data.decode("utf-8-sig")
+                srt = subtitle(fingerprint, duration, conn)
                 validate_srt(srt, duration)
             except ScribeError as error:
                 raise ValueError(f"subtitle did not pass validation: {error}") from None
-            except UnicodeError:
-                raise ValueError("subtitle did not pass validation: invalid UTF-8") from None
             _ = conn.execute(
                 "UPDATE jobs SET status = 'success', srt = ? WHERE fingerprint = ? AND revision = ?",
                 (srt, fingerprint, profile.revision),
+            )
+            # Retire a permit re-armed for repairs so it cannot fund a new transcript.
+            _ = conn.execute(
+                "UPDATE permits SET claimed = 1 WHERE path_hash = ?",
+                (profile.permit_key(video_file),),
             )
 
 

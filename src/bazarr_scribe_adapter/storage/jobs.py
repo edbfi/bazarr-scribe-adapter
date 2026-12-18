@@ -5,11 +5,12 @@ import math
 import sqlite3
 import time
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
 from bazarr_scribe_adapter import settings
 from bazarr_scribe_adapter.profiles import DEFAULT_LEGACY_PROFILE, Profile
-from bazarr_scribe_adapter.storage import budget
+from bazarr_scribe_adapter.storage import budget, repairs
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -48,6 +49,7 @@ def connect() -> sqlite3.Connection:
             )
         """)
         budget.initialize(conn)
+        repairs.initialize(conn)
     return conn
 
 
@@ -60,19 +62,50 @@ def arm(path: str, max_seconds: float, profile: Profile = DEFAULT_LEGACY_PROFILE
         raise ValueError(
             "requires an absolute video path and positive duration within the three-hour limit"
         )
-    with closing(connect()) as conn, conn:
+    key = profile.permit_key(path)
+    with exclusive_job() as idle, closing(connect()) as conn, conn:
+        _ = conn.execute("BEGIN IMMEDIATE")
+        if idle:
+            # With no transcription running, a claimed job was interrupted by a crash.
+            # Block it so only this explicit re-arm can retry its repair.
+            rows = cast(
+                "list[tuple[str]]",
+                conn.execute(
+                    "UPDATE jobs SET status = 'failed' WHERE path_hash = ? AND revision = ? AND status = 'claimed' RETURNING fingerprint",
+                    (key, profile.revision),
+                ).fetchall(),
+            )
+            for (fingerprint,) in rows:
+                repairs.block(conn, fingerprint, profile, "interrupted")
         permit = conn.execute(
             """
             INSERT INTO permits (path_hash, expires, max_seconds) VALUES (?, ?, ?)
             ON CONFLICT(path_hash) DO UPDATE SET
-                expires = excluded.expires, max_seconds = excluded.max_seconds
-            WHERE permits.claimed = 0
+                expires = excluded.expires, max_seconds = excluded.max_seconds, claimed = 0
+            WHERE permits.claimed = 0 OR (
+                -- Re-arming a rejected path authorizes a repair-only retry of saved audio.
+                NOT EXISTS (
+                    SELECT 1 FROM jobs WHERE path_hash = excluded.path_hash AND status != 'failed'
+                )
+                AND EXISTS (
+                    SELECT 1 FROM jobs WHERE path_hash = excluded.path_hash AND status = 'failed'
+                )
+            )
             """,
-            (profile.permit_key(path), time.time() + 86400, max_seconds),
+            (key, time.time() + 86400, max_seconds),
         )
         if not permit.rowcount:
             raise ValueError("permit already used")
-        budget.revoke(conn, profile.permit_key(path))
+        budget.revoke(conn, key)
+
+
+@dataclass(frozen=True)
+class Claim:
+    status: int
+    srt: str | None = None
+    repair: bool = False
+    # Automatic grants are metered by the daily and monthly limits. Operator permits are not.
+    metered: bool = False
 
 
 def claim(
@@ -81,30 +114,48 @@ def claim(
     video_file: str,
     duration: float,
     profile: Profile = DEFAULT_LEGACY_PROFILE,
-) -> tuple[int, str | None]:
+) -> Claim:
+    """Return a cached subtitle, a fresh or repair-only claim (202), or a refusal."""
     permit_key = profile.permit_key(video_file)
     with conn:
         _ = conn.execute("BEGIN IMMEDIATE")
         # Connections use SQLite's default tuple row factory.
         row = cast(
-            "tuple[object, object] | None",
+            "tuple[object, object, object] | None",
             conn.execute(
-                "SELECT status, srt FROM jobs WHERE fingerprint = ? AND revision = ?",
+                "SELECT status, srt, path_hash FROM jobs WHERE fingerprint = ? AND revision = ?",
                 (fingerprint, profile.revision),
             ).fetchone(),
         )
         if row is not None:
+            status, srt, job_path = row
+            # Only the path that paid for the rejected transcript may authorize its repair.
+            funding = None
+            if status == "failed" and job_path == permit_key:
+                funding = repairs.authorize(
+                    conn, fingerprint, profile, permit_key, duration, time.time()
+                )
+            if funding is not None:
+                _ = conn.execute(
+                    "UPDATE jobs SET status = 'claimed' WHERE fingerprint = ? AND revision = ?",
+                    (fingerprint, profile.revision),
+                )
+                return Claim(202, repair=True, metered=funding == "grant")
             budget.revoke(conn, permit_key)
-            status, srt = row
             if status != "success":
-                return 409, None
+                return Claim(409)
             if not isinstance(srt, str):
                 raise sqlite3.DatabaseError("cached subtitle is missing")
-            return 200, srt
+            return Claim(200, srt)
 
+        # A permit re-armed for a rejected job pays for repairs of that audio only.
         permit = conn.execute(
-            "UPDATE permits SET claimed = 1 WHERE path_hash = ? AND expires >= ? AND max_seconds >= ? AND claimed = 0",
-            (permit_key, time.time(), duration),
+            """
+            UPDATE permits SET claimed = 1
+            WHERE path_hash = ? AND expires >= ? AND max_seconds >= ? AND claimed = 0
+              AND NOT EXISTS (SELECT 1 FROM jobs WHERE path_hash = ? AND status = 'failed')
+            """,
+            (permit_key, time.time(), duration, permit_key),
         )
         if not permit.rowcount:
             config = settings.load_settings()
@@ -113,12 +164,12 @@ def claim(
                 or config.limits is None
                 or not budget.consume(conn, permit_key, duration, config.limits, time.time())
             ):
-                return 403, None
+                return Claim(403)
         _ = conn.execute(
             "INSERT INTO jobs VALUES (?, ?, 'claimed', NULL, ?, ?)",
             (fingerprint, profile.revision, permit_key, duration),
         )
-        return 202, None
+        return Claim(202, metered=not permit.rowcount)
 
 
 def clear_unbilled(
@@ -131,6 +182,10 @@ def clear_unbilled(
         (fingerprint, profile.revision),
     )
     _ = conn.execute("DELETE FROM permits WHERE path_hash = ?", (key,))
+    _ = conn.execute(
+        "DELETE FROM repair_blocks WHERE fingerprint = ? AND revision = ?",
+        (fingerprint, profile.revision),
+    )
     budget.refund(conn, key)
 
 

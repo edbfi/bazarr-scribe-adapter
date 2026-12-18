@@ -6,6 +6,7 @@ import textwrap
 
 from bazarr_scribe_adapter.profiles import DEFAULT_LEGACY_PROFILE, Profile
 from bazarr_scribe_adapter.scribe.errors import ScribeError
+from bazarr_scribe_adapter.scribe.spans import TimingFault, faults, spoken
 from bazarr_scribe_adapter.scribe.transcript import Word, parse_words
 
 MAX_CUE_SECONDS = 6.0
@@ -123,6 +124,8 @@ def render_srt(
         or profile.provider_code.lower() in UNSPACED_LANGUAGES
     )
     tokens = parse_words(transcript, duration_seconds, profile)
+    if faults(spoken(tokens)):
+        raise TimingFault("Dialogue timing is physically impossible and needs repair")
     dialogue = [word for word in tokens if not word.audio_event]
     groups = _groups(dialogue, unspaced) if dialogue else []
     duration_ms = round(duration_seconds * 1000)
