@@ -328,35 +328,42 @@ class RetimeRuleTests(unittest.TestCase):
                 )
 
     def test_models_agree_on_words_however_often_one_repeats(self) -> None:
+        for mine, theirs in ((chant_v3(), chant_v2()), (chant_v2(), chant_v3())):
+            times = retime(mine, CHANT_LENGTH)
+            assert times is not None
+            self.assertTrue(agree(mine, theirs, times))
         v3, v2 = chant_v3(), chant_v2()
         times = retime(v3, CHANT_LENGTH)
         assert times is not None
-        self.assertTrue(agree(v3, v2, times.keys()))
         # Different speech around the same chant is no agreement.
         other = [*v2[:9], spoken("Sus", 2.0, 2.3), spoken("artık.", 2.4, 2.9), *v2[15:]]
-        self.assertFalse(agree(v3, other, times.keys()))
-        # Shared context is not enough: the other model must repeat the moved word too.
+        self.assertFalse(agree(v3, other, times))
+        # Shared context is not enough: the other model must repeat the moved word there.
         heard = [spoken(t, i, i + 0.3) for i, t in enumerate(["Gel", "bak", "şimdi", "git"])]
-        chant = [*heard[:2], *stack("Ah!", 2.5, 8), *heard[2:]]
-        self.assertFalse(
-            agree(chant, [*heard[:2], spoken("Of!", 2.5, 2.8), *heard[2:]], set(range(2, 10)))
-        )
-        self.assertFalse(
-            agree(chant, [*heard[:2], spoken("Ah!", 2.5, 2.8), *heard[2:]], set(range(2, 10)))
-        )
-        self.assertTrue(
-            agree(chant, [*heard[:2], *stack("Ah!", 2.5, 3), *heard[2:]], set(range(2, 10)))
-        )
+        words = [*heard[:2], *stack("Ah!", 2.5, 8), *heard[2:]]
+        spread = {index: (2.3 + 0.1 * index, 2.4 + 0.1 * index) for index in range(2, 10)}
+        for between, expected in (
+            ([spoken("Of!", 2.5, 2.8)], False),
+            ([spoken("Ah!", 2.5, 2.8)], False),
+            (stack("Ah!", 2.5, 3), True),
+        ):
+            with self.subTest(between=[w.text for w in between]):
+                self.assertIs(agree(words, [*heard[:2], *between, *heard[2:]], spread), expected)
+        # A repeat heard elsewhere does not vouch for the stack.
+        early = [*heard[:2], *stack("Ah!", 1.0, 2), *stack("Ah!", 7.0, 8), *heard[2:]]
+        moved = {index: (6.0 + 0.2 * index, 6.2 + 0.2 * index) for index in range(4, 12)}
+        late = [*heard[:2], *stack("Ah!", 1.0, 2), *stack("Of!", 7.0, 8), *heard[2:]]
+        self.assertFalse(agree(early, late, moved))
         # Agreeing on the repeated word alone proves nothing.
         loop = [spoken("dur,", 0.0, 0.4), *stack("dur,", 2.0, 8), spoken("dur,", 4.0, 4.3)]
-        self.assertFalse(agree(loop, loop, set(range(1, 9))))
+        self.assertFalse(agree(loop, loop, {index: (2.0, 2.1) for index in range(1, 9)}))
         # One changed word in five keeps the agreement threshold, two do not.
         self.assertEqual(MIN_AGREEMENT, 0.8)
         words = [spoken(t, i, i + 0.3) for i, t in enumerate(["bir", "iki", "üç", "dört", "beş"])]
         one = [*words[:4], spoken("altı", 4.0, 4.3)]
         two = [*words[:3], spoken("yedi", 3.0, 3.3), spoken("altı", 4.0, 4.3)]
-        self.assertTrue(agree(words, one, set()))
-        self.assertFalse(agree(words, two, set()))
+        self.assertTrue(agree(words, one, {}))
+        self.assertFalse(agree(words, two, {}))
 
 
 @final
@@ -437,6 +444,16 @@ class RetimedSliceTests(unittest.TestCase):
         assert fixed is not None
         self.assertTrue(accept(fixed, 0, 3 * RATE, PROFILE))
         validate_srt(render_srt(fixed, 3.0, PROFILE), 3.0)
+
+    def test_a_lone_word_inside_a_split_run_keeps_its_stamp(self) -> None:
+        words = [spoken("bir", 0.0, 0.5), *stack("dur", 2.0, 11), *stack("dur", 5.0, 1)]
+        words += [*stack("dur", 8.0, 11), spoken("iki", 10.0, 10.5)]
+        fixed = retimed(response(tokens(words)), 0, round(LENGTH * RATE), PROFILE)
+        assert fixed is not None
+        self.assertTrue(accept(fixed, 0, round(LENGTH * RATE), PROFILE))
+        lone = parsed(fixed)[12]
+        self.assertEqual((lone.start, lone.end), (5.0, 5.0))
+        validate_srt(render_srt(fixed, LENGTH, PROFILE), LENGTH)
 
     def test_the_word_after_a_run_keeps_its_clamped_start(self) -> None:
         # The parser clamps "iki" from 1.9 s up to the stack at 2.0 s.

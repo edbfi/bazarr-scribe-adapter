@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 from bazarr_scribe_adapter.scribe.errors import ScribeError
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence, Set
+    from collections.abc import Mapping, Sequence
 
     from bazarr_scribe_adapter.scribe.transcript import Word
 
@@ -234,50 +234,37 @@ def retime(words: Sequence[Word], length: float) -> dict[int, tuple[float, float
     return times if len(times) < MAX_CLUSTER_WORDS else None
 
 
-def _collapsed(words: Sequence[Word]) -> tuple[list[str], list[int], list[int]]:
-    """Return bare lowercase texts with back-to-back repeats collapsed to one.
-
-    Also returns how many words each collapsed text stands for, and the collapsed
-    position of every word.
-    """
-    texts: list[str] = []
-    counts: list[int] = []
-    where: list[int] = []
-    for word in words:
-        text = "".join(c for c in word.text.casefold() if c.isalnum())
-        if not texts or texts[-1] != text:
-            texts.append(text)
-            counts.append(0)
-        counts[-1] += 1
-        where.append(len(texts) - 1)
-    return texts, counts, where
+def _bare(word: Word) -> str:
+    return "".join(c for c in word.text.casefold() if c.isalnum())
 
 
-def agree(words: Sequence[Word], other: Sequence[Word], moved: Set[int]) -> bool:
+def agree(
+    words: Sequence[Word], other: Sequence[Word], times: Mapping[int, tuple[float, float]]
+) -> bool:
     """Whether another model heard the same words, repeating where ``words`` stack.
 
     ``words`` and ``other`` are the spoken words of two independent transcripts and
-    ``moved`` the indices into ``words`` that retiming moves. The sequences must match by
-    at least ``MIN_AGREEMENT`` once back-to-back repeats are collapsed, however often each
-    repeats. Each moved word must line up with a word ``other`` also repeats back to back,
-    and the two must share another word too: agreeing on context alone, or on the
-    repeat alone, proves nothing.
+    ``times`` the new timing ``retime`` gives ``words``. The sequences must match by at
+    least ``MIN_AGREEMENT`` once back-to-back repeats are collapsed, however often each
+    repeats, and must share a word the retiming does not move. Each run of moved words
+    must also be heard at least twice by ``other`` within one cluster window of where
+    it is respaced: agreeing on context alone, or on a repeat elsewhere, proves nothing.
     """
-    mine, _, where = _collapsed(words)
-    theirs, counts, _ = _collapsed(other)
+    mine = [text for text, _ in itertools.groupby(map(_bare, words))]
+    theirs = [text for text, _ in itertools.groupby(map(_bare, other))]
     matcher = difflib.SequenceMatcher(None, mine, theirs, autojunk=False)
-    aligned = {
-        a + offset: b + offset
-        for a, b, size in matcher.get_matching_blocks()
-        for offset in range(size)
-    }
-    repeated = {where[index] for index in moved}
-    texts = {mine[position] for position in repeated}
-    return (
-        matcher.ratio() >= MIN_AGREEMENT
-        and all(position in aligned and counts[aligned[position]] > 1 for position in repeated)
-        and any(mine[position] not in texts for position in aligned)
-    )
+    moved = {_bare(words[index]) for index in times}
+    shared = {text for a, _, size in matcher.get_matching_blocks() for text in mine[a : a + size]}
+    if matcher.ratio() < MIN_AGREEMENT or not shared - moved:
+        return False
+    for first, last in _seeds(set(times)):
+        low = times[first][0] - CLUSTER_WINDOW_SECONDS
+        high = times[last][1] + CLUSTER_WINDOW_SECONDS
+        for text in {_bare(word) for word in words[first : last + 1]}:
+            heard = sum(_bare(w) == text and w.end >= low and w.start <= high for w in other)
+            if heard < 2:
+                return False
+    return True
 
 
 def _seeds(indices: set[int]) -> list[tuple[int, int]]:
