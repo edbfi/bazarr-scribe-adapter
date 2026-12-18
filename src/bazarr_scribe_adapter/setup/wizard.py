@@ -125,7 +125,7 @@ class Session:
                 plan = plan.without_automation()
         if not plan.batching_ready and plan.batch_translation:
             ui.say(
-                f"Lingarr batch translation is on with a batch size of {plan.max_batch_size}. Small batches can outlast Bazarr's timeout. Very large ones can hit Lingarr's request timeout or the model's output limit."
+                f"Lingarr batch translation is on with a batch size of {plan.max_batch_size}. Small batches can outlast Bazarr's timeout. Very large ones, or 0 for a whole subtitle, can hit Lingarr's request timeout or the model's output limit."
             )
             if ui.yes(f"Set the batch size to {plan.proposed_batch_size}?", default=True):
                 plan = plan.with_batching()

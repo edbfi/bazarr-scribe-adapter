@@ -229,7 +229,7 @@ def test_batching_follows_the_services_that_support_it() -> None:
         plan.apply(client)
         assert server.writes == [{"use_batch_translation": "true"}]
         # A plugin may batch with its own recommended size. Warn only while batching is off.
-        server.services = [{**_SERVICE, "id": 3, "provider": "ray"}]
+        server.services = [{**_SERVICE, "id": 5, "provider": "ray"}]
         server.settings.update(use_batch_translation="false", max_batch_size="0")
         plan = lingarr.plan(client)
         assert (plan.batch_support, plan.batching_ready) == ("plugin", True)
@@ -237,6 +237,12 @@ def test_batching_follows_the_services_that_support_it() -> None:
         assert not plan.with_batching().changes
         server.settings["use_batch_translation"] = "true"
         assert not any("batch" in m.lower() for m in lingarr.plan(client).warnings)
+        # Beside a known batch service, the plugin cannot make batching optional advice,
+        # and Lingarr still skips services that cannot batch.
+        server.services.append(dict(_SERVICE))
+        assert any("does not fall back" in m for m in lingarr.plan(client).warnings)
+        server.settings["use_batch_translation"] = "false"
+        assert any("unless your plugin" in m for m in lingarr.plan(client).warnings)
 
 
 def test_batching_rechecks_before_writing_and_verifies_afterward() -> None:
@@ -246,8 +252,14 @@ def test_batching_rechecks_before_writing_and_verifies_afterward() -> None:
         server.settings["max_batch_size"] = "120"
         with pytest.raises(SetupError, match="changed"):
             plan.apply(client)
-        # Same effective size, different stored value.
+        # Same effective values, different stored text.
         server.settings["max_batch_size"] = "-0"
+        with pytest.raises(SetupError, match="changed"):
+            plan.apply(client)
+        server.settings.update(max_batch_size="0", use_batch_translation="True")
+        assert lingarr.plan(client).batch_translation is False
+        flag = lingarr.plan(client).with_batching().changes[0]
+        assert flag.current == "'True' (read as false)"
         with pytest.raises(SetupError, match="changed"):
             plan.apply(client)
         server.settings["max_batch_size"] = "0"
