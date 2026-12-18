@@ -332,10 +332,9 @@ class Lifecycle:
                     (*key, language),
                 )
                 indexed.append(language)
+                # A row already `translated` was credited when Lingarr completed it.
                 request = self._match(row, seen) if row.state in IN_FLIGHT else None
-                delivered |= row.state == "translated" or (
-                    request is not None and request.status == "Completed"
-                )
+                delivered |= request is not None and request.status == "Completed"
         if delivered:
             self.success()
         return indexed
@@ -358,10 +357,7 @@ class Lifecycle:
         unmatched: list[Translation] = []
         for row in self.rows():
             # Requests sent after the observation are not in it.
-            if (
-                row.state not in (*IN_FLIGHT, "translated")
-                or seen.at - row.sent_at < SETTLE_SECONDS
-            ):
+            if row.state not in (*IN_FLIGHT, "translated") or row.sent_at > seen.at:
                 continue
             request = self._match(row, seen)
             if request is not None and request.status in ("Pending", "InProgress"):
@@ -382,7 +378,8 @@ class Lifecycle:
                     jobs[pair] -= 1
                     break
             else:
-                if row.ref.kind != kind:
+                # Give Bazarr a moment before calling a request lost.
+                if row.ref.kind != kind or seen.at - row.sent_at < SETTLE_SECONDS:
                     continue
                 if seen.requests is None:
                     # Bazarr's job most likely failed against the same unreachable Lingarr.
