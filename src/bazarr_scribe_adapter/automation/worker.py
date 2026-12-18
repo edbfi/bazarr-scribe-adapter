@@ -9,12 +9,7 @@ from typing import TYPE_CHECKING
 
 import httpx
 
-from bazarr_scribe_adapter.automation.lifecycle import (
-    Lifecycle,
-    Observation,
-    backend_stopped,
-    due,
-)
+from bazarr_scribe_adapter.automation.lifecycle import Lifecycle, Observation, due
 from bazarr_scribe_adapter.automation.queue import Queue
 from bazarr_scribe_adapter.profiles import (
     configured_languages,
@@ -38,6 +33,9 @@ logger = logging.getLogger(__name__)
 # When each instance's scan of each media kind last started, for the life of the service.
 # A probe held for the other kind waits until that kind has scanned.
 SCANS: dict[tuple[str, str], float] = {}
+# The media kind whose scan Bazarr last refused a probe in, and when, by instance. No
+# scan of the instance sends a translation until that kind scans again.
+REFUSED: dict[str, tuple[str, float]] = {}
 UNSENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.UnsupportedProtocol)
 # Queue key for an item whose audio language must be checked first.
 UNKNOWN_AUDIO = "und"
@@ -128,8 +126,6 @@ class Worker:
     # The target whose backend failure is oldest, probed only if no other target probed
     # this pass, with when that failure happened.
     fallback: tuple[Item, Subtitle, str, float] | None = field(init=False, default=None)
-    # The same for targets that stopped on backend failures, probed only if neither could.
-    last_resort: tuple[Item, Subtitle, str, float] | None = field(init=False, default=None)
     # Whether Bazarr offers whisperai now. Checked once per pass.
     whisper: bool | None = field(init=False, default=None)
 
@@ -189,6 +185,13 @@ class Worker:
         # other work could not be counted. Translation waits until both can be read.
         unseen = seen.jobs is None or seen.requests is None or seen.active is None
         self.capacity = 0 if unseen else self.instance.max_translations - self.lifecycle.busy(seen)
+        refused = REFUSED.get(self.instance.name)
+        if refused is not None:
+            if SCANS.get((self.instance.name, refused[0]), -math.inf) > refused[1]:
+                del REFUSED[self.instance.name]
+            else:
+                # Bazarr refused a probe in this scheduler pass. Wait for the next one.
+                self.capacity = 0
 
     async def whisper_ready(self) -> bool:
         """Wait out a whisperai throttle in Bazarr instead of searching into it."""
@@ -267,14 +270,7 @@ class Worker:
         queued = 0
         for target in targets:
             row = self.lifecycle.get(ref, target)
-            if target == source.language:
-                continue
-            if backend_stopped(row):
-                assert row is not None
-                if self.last_resort is None or row.changed_at < self.last_resort[3]:
-                    self.last_resort = (item, source, target, row.changed_at)
-                continue
-            if not due(row, now):
+            if target == source.language or not due(row, now):
                 continue
             # Even with no room to send, track what Lingarr is already doing.
             if self.lifecycle.follow(item, source, target, now, self.seen):
@@ -297,22 +293,14 @@ class Worker:
         return queued
 
     async def probe_fallback(self) -> None:
-        """Probe with the oldest backend failure's target when no other target could.
-
-        With none, a target that stopped on backend failures probes, so an open breaker
-        always has one to see the recovery.
-        """
-        breaker = self.lifecycle.breaker()
-        candidate = self.fallback
-        if candidate is None and breaker.state != "closed":
-            candidate = self.last_resort
-        if candidate is None or self.capacity <= 0:
+        """Probe with the oldest backend failure's target when no other target could."""
+        if self.fallback is None or self.capacity <= 0:
             return
         now = time.time()
-        item, source, target, failed_at = candidate
-        row = self.lifecycle.get(item.ref, target)
-        if not (due(row, now) or backend_stopped(row)):
+        item, source, target, failed_at = self.fallback
+        if not due(self.lifecycle.get(item.ref, target), now):
             return
+        breaker = self.lifecycle.breaker()
         # The other media kind's scan probes its older target, or, on alternate probes, any
         # target it has that has not failed with the backend, which this scan cannot see.
         # This one waits until that kind has scanned. Then it probes, so a target that no
@@ -360,10 +348,10 @@ class Worker:
                 # Bazarr checks the request before it queues anything.
                 self.lifecycle.refused(ref, target, now, f"Bazarr refused it with {code}")
             if code == 429 or self.lifecycle.breaker().state != "closed":
-                # A refused probe leaves nothing in flight. Send nothing more this pass, and
-                # no probe from any scan of the instance before the next one.
+                # A refused probe leaves nothing in flight. No scan of the instance sends
+                # again before this media kind's next scan.
                 self.capacity = 0
-                self.lifecycle.defer(now + self.config.interval_seconds)
+                REFUSED[self.instance.name] = (ref.kind, now)
         except (httpx.HTTPError, ValueError) as exc:
             # Bazarr drops an identical request while one is queued, so the next
             # pass can safely send it again if its queue does not show it.

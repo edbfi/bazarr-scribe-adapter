@@ -106,6 +106,8 @@ async def _scan(
     config: Settings, instance: Instance, kind: Kind, db: sqlite3.Connection
 ) -> tuple[bool, bool]:
     """Whether the queue took a grant, and whether it found the job slot busy."""
+    # Even a scan that fails gives up a probe held for it.
+    SCANS[instance.name, kind] = time.time()
     worker = None
     try:
         key = (await asyncio.to_thread(instance.key_file.read_text, encoding="utf-8")).strip()
@@ -164,7 +166,6 @@ async def _connect_lingarr(worker: Worker, stack: AsyncExitStack) -> None:
 
 
 async def scan(worker: Worker, kind: Kind) -> None:
-    SCANS[worker.instance.name, kind] = time.time()
     wanted: list[Ref] = []
     while True:
         refs, total = await worker.api.wanted(kind, len(wanted), PAGE)

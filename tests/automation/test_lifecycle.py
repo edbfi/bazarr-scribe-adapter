@@ -225,7 +225,7 @@ class LifecycleTests(unittest.TestCase):
                 for item in failing:
                     row = self.rows.get(item.ref, "da")
                     assert row is not None
-                    self.assertEqual((row.state, row.attempts), ("failed", lifecycle.MAX_ATTEMPTS))
+                    self.assertEqual((row.state, row.attempts), ("retry", lifecycle.MAX_ATTEMPTS))
 
     def test_the_next_probe_prefers_another_target(self) -> None:
         for _ in range(lifecycle.BREAKER_THRESHOLD):
@@ -268,9 +268,7 @@ class LifecycleTests(unittest.TestCase):
         self.rows.success()
         self.assertEqual([(r.state, r.ready_at) for r in self.rows.rows()], [("retry", 0)] * 2)
 
-    def test_the_failures_that_open_the_breaker_stop_no_target_without_a_translation(
-        self,
-    ) -> None:
+    def test_the_failures_that_open_the_breaker_stop_no_target(self) -> None:
         error = "All configured batch translation services failed."
         for item in (EPISODE, MOVIE):
             self.send(item, 100)
@@ -280,26 +278,20 @@ class LifecycleTests(unittest.TestCase):
             replace(running(2, EPISODE), status="Failed", error=error),
             replace(running(3, MOVIE), status="Failed", error=error),
         ]
-        # Something completed before them, which says nothing about the backend since.
-        earlier = Request(1, "Completed", "Episode", "en", "other", None)
-        self.rows.settle(Observation(Counter(), [earlier, *failed], 0, 1000), 1000)
-        # Each paid its last attempt, but nothing shows the backend working, so both wait
-        # for the probe instead of leaving none to see the recovery.
+        # Something completed around them, which cannot tell the outage from the subtitles.
+        other = Request(4, "Completed", "Episode", "en", "other", None)
+        self.rows.settle(Observation(Counter(), [other, *failed], 0, 1000), 1000)
+        # Each paid its last attempt, and now retries once a day instead of stopping.
         self.assertEqual(self.rows.breaker().state, "open")
         self.assertEqual(
-            [(r.state, r.attempts) for r in self.rows.rows()],
-            [("retry", lifecycle.MAX_ATTEMPTS)] * 2,
+            [(r.state, r.attempts, r.ready_at) for r in self.rows.rows()],
+            [("retry", lifecycle.MAX_ATTEMPTS, 1000 + lifecycle.EXHAUSTED_SECONDS)] * 2,
         )
-        self.assertIsNone(self.rows.admit(10_000, self.rows.get(EPISODE.ref, "da")))
-        # A translation Lingarr completed after them shows the subtitle failed, not the backend.
-        _ = self.db.execute("DELETE FROM breakers")
-        for item in (EPISODE, MOVIE):
-            self.send(item, 20_000)
-        _ = self.db.execute("UPDATE translations SET attempts=?", (lifecycle.MAX_ATTEMPTS - 1,))
-        later = Request(6, "Completed", "Episode", "en", "other", None)
-        failed = [replace(r, id=r.id + 2) for r in failed]
-        self.rows.settle(Observation(Counter(), [later, *failed], 0, 21_000), 21_000)
-        self.assertEqual([r.state for r in self.rows.rows()], ["failed"] * 2)
+        # A recovery does not send them early, so one that always fails costs a day each.
+        self.rows.success()
+        self.assertEqual(
+            {r.ready_at for r in self.rows.rows()}, {1000 + lifecycle.EXHAUSTED_SECONDS}
+        )
 
     def test_probes_wait_without_jitter_up_to_a_full_hour(self) -> None:
         waits: list[float] = []
@@ -313,26 +305,31 @@ class LifecycleTests(unittest.TestCase):
                 waits.append(self.rows.breaker().ready_at - now)
         self.assertEqual(waits, [600, 1200, 2400, 3600, 3600])
 
-    def test_subtitles_that_always_fail_stop_while_other_translations_succeed(self) -> None:
+    def test_subtitles_that_always_fail_retry_once_a_day_after_their_attempts(self) -> None:
         error = "All configured batch translation services failed."
         now = 0.0
-        for number in range(1, 40, 2):
+        sent: list[float] = []
+        # Ten days of a subtitle that fails while others translate.
+        for number in range(1, 80, 2):
             row = self.rows.get(EPISODE.ref, "da")
-            if row is not None and row.state == "failed":
-                break
             now = max(now, row.ready_at if row else 0) + 1
+            if now > 10 * lifecycle.EXHAUSTED_SECONDS:
+                break
             self.assertTrue(self.rows.admit(now))
             self.send(EPISODE, now)
             self.send(MOVIE, now)
+            sent.append(now)
             failed = replace(running(number, EPISODE), status="Failed", error=error)
             done = replace(running(number + 1, MOVIE), status="Completed")
             self.rows.settle(Observation(Counter(), [failed, done], 0, now + 1), now + 1)
         row = self.rows.get(EPISODE.ref, "da")
         assert row is not None
-        self.assertEqual((row.state, row.attempts), ("failed", lifecycle.MAX_ATTEMPTS))
-        assert row.reason is not None
-        self.assertTrue(row.reason.startswith("gave up after 8 attempts"))
+        self.assertEqual(row.state, "retry")
         self.assertEqual(self.rows.breaker().state, "closed")
+        # Its 8 attempts went in under a day. After them, one request a day.
+        self.assertLess(sent[lifecycle.MAX_ATTEMPTS - 1], lifecycle.EXHAUSTED_SECONDS)
+        waits = [b - a for a, b in itertools.pairwise(sent[lifecycle.MAX_ATTEMPTS - 1 :])]
+        self.assertEqual(set(waits), {lifecycle.EXHAUSTED_SECONDS + 2})
 
     def test_a_resend_lingarr_answers_from_its_store_is_not_a_backend_failure(self) -> None:
         # Lingarr translated it before. A resend reuses that without a new request.

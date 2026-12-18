@@ -37,9 +37,11 @@ ANY_PAIR = ("*", "*")
 IN_FLIGHT: tuple[State, ...] = ("queued", "running")
 # Give up on an item after this many failures of its own. Library-wide failures, such as
 # a translation backend outage, pause every item through the breaker instead. Once it is
-# open they cost no attempt, and they stop an item only while Lingarr shows the backend
-# working, so no outage can run targets out and leave none to probe.
+# open they cost no attempt, and they never stop an item, so no outage can leave a target
+# with nothing to retry it, or the breaker with nothing to probe.
 MAX_ATTEMPTS = 8
+# How often a target retries once failures the backend may have caused used up its attempts.
+EXHAUSTED_SECONDS = 86_400
 # Bazarr enqueues before it acknowledges, but allow it a moment before calling a job lost.
 SETTLE_SECONDS = 120
 # Bazarr indexes a translation before it marks the job complete. If Lingarr finished and
@@ -186,14 +188,6 @@ def classify(error: str | None) -> Literal["backend", "permanent", "item"]:
         # Lingarr tried every service. The backend is down, not this subtitle.
         return "backend"
     return "item"
-
-
-def backend_stopped(row: Translation | None) -> bool:
-    """Whether a target stopped on failures the backend may have caused.
-
-    While the breaker is open, such a target may still probe when no other target can.
-    """
-    return row is not None and row.state == "failed" and (row.reason or "").endswith(BACKEND)
 
 
 def due(row: Translation | None, now: float) -> bool:
@@ -485,11 +479,10 @@ class Lifecycle:
             for row in self.rows()
             if row.state in (*IN_FLIGHT, "translated") and row.sent_at <= seen.at
         ]
-        confirmed = any(
+        if any(
             request is not None and request.status == "Completed" and row.state != "translated"
             for row, request in matched
-        )
-        if confirmed:
+        ):
             # A pass does not show which outcome came last. A translation proves the backend
             # works, so every failure beside it is its own subtitle's.
             self.success()
@@ -506,8 +499,7 @@ class Lifecycle:
                     sources[source] -= 1
                     jobs[row.pair] -= 1
             if request is not None:
-                worked = confirmed or self._completed_after(seen, request.id)
-                self._observed(row, request, now, start, worked)
+                self._observed(row, request, now, start)
             elif row.state == "translated":
                 self._waiting_for_index(row, now)
             else:
@@ -542,7 +534,7 @@ class Lifecycle:
                     # Bazarr lost the job, or it failed before Lingarr recorded it: against an
                     # unreachable Lingarr, or one Bazarr cannot reach although the adapter can.
                     reason = UNREACHABLE if seen.requests is None else LOST
-                    self._backend(row, now, reason, start, confirmed)
+                    self._backend(row, now, reason, start)
 
     @staticmethod
     def _same(row: Translation, request: Request) -> bool:
@@ -563,9 +555,7 @@ class Lifecycle:
                 return request
         return None
 
-    def _observed(
-        self, row: Translation, request: Request, now: float, start: Breaker, worked: bool
-    ) -> None:
+    def _observed(self, row: Translation, request: Request, now: float, start: Breaker) -> None:
         status = request.status
         if status in ACTIVE:
             # Pin the request, even an older one adopted here, so its outcome is read later.
@@ -590,31 +580,22 @@ class Lifecycle:
                 case "permanent":
                     self._fail(row, now, "no Lingarr service supports this language pair")
                 case "backend":
-                    self._backend(row, now, SERVICES_FAILED, start, worked)
+                    self._backend(row, now, SERVICES_FAILED, start)
                 case "item":
                     self._retry(row, now, "failed in Lingarr", count=True)
 
-    @staticmethod
-    def _completed_after(seen: Observation, request_id: int) -> bool:
-        """Whether Lingarr completed a request made after this one."""
-        return any(r.status == "Completed" and r.id > request_id for r in seen.requests or ())
-
-    def _backend(
-        self, row: Translation, now: float, reason: str, start: Breaker, worked: bool
-    ) -> None:
+    def _backend(self, row: Translation, now: float, reason: str, start: Breaker) -> None:
         """Retry after a failure that may be the backend's, and count it for the breaker.
 
-        ``start`` is the breaker as the pass found it. ``worked`` is whether the backend
-        was seen translating since: a translation confirmed in this pass, or a later request
-        Lingarr completed.
+        ``start`` is the breaker as the pass found it.
         """
         self.failure(now, reason)
         # While the breaker is closed, the failure costs an attempt, even one that opens it.
         # Once it is open, failures are the outage's and cost nothing: the breaker sends at
-        # most one probe an hour, taking turns. A target stops only while the backend is seen
-        # working, so the failure is the subtitle's. Otherwise it waits for the breaker, and
-        # is still there to see the recovery.
-        self._retry(row, now, reason, count=start.state == "closed", final=worked)
+        # most one probe an hour, taking turns. No failure of this kind stops a target, as
+        # none tells the subtitle's fault from the backend's. One that keeps failing past
+        # its attempts retries once a day instead, so it is still there after any outage.
+        self._retry(row, now, reason, count=start.state == "closed", backend=True)
 
     def _waiting_for_index(self, row: Translation, now: float) -> None:
         if now - row.changed_at >= INDEX_SECONDS:
@@ -627,14 +608,19 @@ class Lifecycle:
         reason: str,
         *,
         count: bool = False,
-        final: bool = True,
+        backend: bool = False,
     ) -> None:
         row = replace(row, attempts=row.attempts + count, changed_at=now)
-        if row.attempts >= MAX_ATTEMPTS and final:
+        if row.attempts >= MAX_ATTEMPTS and not backend:
             self._fail(row, now, f"gave up after {row.attempts} attempts · {reason}")
             return
-        # Backend failures wait for the breaker, not for a per-item delay.
-        wait = backoff.delay(row.attempts, backoff.RETRY_BASE, backoff.RETRY_CAP) if count else 0
+        if row.attempts >= MAX_ATTEMPTS:
+            wait = EXHAUSTED_SECONDS
+        elif count:
+            wait = backoff.delay(row.attempts, backoff.RETRY_BASE, backoff.RETRY_CAP)
+        else:
+            # Backend failures wait for the breaker, not for a per-item delay.
+            wait = 0
         with self.db:
             self._write(replace(row, state="retry", ready_at=now + wait, reason=reason))
         logger.info(
@@ -714,19 +700,15 @@ class Lifecycle:
             logger.info("%s · translation backend recovered · translations resume", self.instance)
             # Targets held back by the outage need not wait out their own delay.
             with self.db:
+                # One past its attempts keeps its daily retry, so a subtitle that always
+                # fails is not sent again on every recovery.
                 _ = self.db.execute(
                     "UPDATE translations SET ready_at=0 WHERE instance=? AND state='retry' "
-                    + f"AND reason IN ({','.join('?' * len(BACKEND))})",
-                    (self.instance, *BACKEND),
+                    + f"AND attempts<? AND reason IN ({','.join('?' * len(BACKEND))})",
+                    (self.instance, MAX_ATTEMPTS, *BACKEND),
                 )
         if breaker != CLOSED:
             self._save(CLOSED)
-
-    def defer(self, until: float) -> None:
-        """Hold the next probe after Bazarr refused one, for every scan of the instance."""
-        breaker = self.breaker()
-        if breaker.state != "closed":
-            self._save(replace(breaker, state="open", ready_at=until, deferred=None))
 
     def deferred(self, now: float) -> float:
         """When scans began holding the probe for the other media kind. Starts the clock."""
