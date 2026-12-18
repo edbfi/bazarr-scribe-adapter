@@ -400,26 +400,29 @@ class RetimeRuleTests(unittest.TestCase):
             ([*stack("Ah!", 8.2, 2), *stack("Ah!", 8.8, 1)], True),
         ):
             self.assertIs(agree(words, [*around, *theirs, *after], {}), expected)
-        # The other model's own pileup, which breaks the cluster rule, vouches for nothing.
-        words = [*heard[:2], *stack("Bravo!", 2.5, 8), *heard[2:]]
-        spread = {2 + i: (2.0 + 0.125 * i, 2.125 + 0.125 * i) for i in range(8)}
-        for count, expected in ((MAX_CLUSTER_WORDS, False), (3, True)):
-            theirs = [*heard[:2], *stack("Bravo!", 2.5, count), *heard[2:]]
-            self.assertIs(agree(words, theirs, spread), expected)
-        # Nor do timed words that break the character rate, but a chant the other model
-        # stacks on one instant still counts, however many letters pile up there.
-        loop = [spoken("Bravo!", 2.0 + 0.025 * i, 2.02 + 0.025 * i) for i in range(40)]
-        for theirs, expected in ((loop, False), (stack("Bravo!", 2.5, 13), True)):
-            self.assertIs(agree(words, [*heard[:2], *theirs, *heard[2:]], spread), expected)
-        # Context the other model only says inside a pileup is not shared either.
+        # A loop in the other model vouches for nothing, however Scribe times its words,
+        # but a chant it stacks on one instant counts, however many letters pile up there.
         context = [spoken(w.text, w.start * 5, w.start * 5 + 0.3) for w in heard]
         words = [*context[:2], *stack("Bravo!", 7.5, 8), *context[2:]]
         spread = {2 + i: (7.0 + 0.125 * i, 7.125 + 0.125 * i) for i in range(8)}
+        loops = {
+            "pileup": (stack("Bravo!", 7.5, MAX_CLUSTER_WORDS), False),
+            "timed": ([spoken("Bravo!", 7 + i / 40, 7.02 + i / 40) for i in range(40)], False),
+            "mixed": (
+                [spoken("Bravo!", 7 + i / 25, 7 + i / 25 + i % 2 / 50) for i in range(24)],
+                False,
+            ),
+            "smeared": ([spoken("Bravo!", 7 + i / 40, 7 + i / 40) for i in range(40)], False),
+            "stacked": (stack("Bravo!", 7.5, 13), True),
+            "few": (stack("Bravo!", 7.5, 3), True),
+        }
+        for name, (loop, expected) in loops.items():
+            with self.subTest(name):
+                self.assertIs(agree(words, [*context[:2], *loop, *context[2:]], spread), expected)
+        # Context the other model only says inside a pileup is not shared either.
         piled = [w for t in context for w in stack(t.text, t.start, MAX_CLUSTER_WORDS)]
-        for said, expected in ((context, True), (piled, False)):
-            half = len(said) // 2
-            theirs = [*said[:half], *stack("Bravo!", 7.5, 3), *said[half:]]
-            self.assertIs(agree(words, theirs, spread), expected)
+        theirs = [*piled[: 2 * MAX_CLUSTER_WORDS], *stack("Bravo!", 7.5, 3)]
+        self.assertFalse(agree(words, [*theirs, *piled[2 * MAX_CLUSTER_WORDS :]], spread))
         # Copies of the candidate's own spoken repeats beside the stack do not count.
         said = [spoken("dur,", 5.3 + 0.1 * i, 5.38 + 0.1 * i) for i in range(4)]
         words = [*heard[:2], *said, *stack("dur,", 7.3, 12), *heard[2:]]
