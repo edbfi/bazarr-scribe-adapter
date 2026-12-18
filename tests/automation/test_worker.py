@@ -644,9 +644,9 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             await self.scan("translate", 1200)
         self.assertIn("translations paused · next probe in 5m", "".join(logs.output))
         self.assertEqual(self.breaker(), "open")
-        # Failures count against an item only until they show a backend outage.
+        # Failures count against an item until they open the breaker for a backend outage.
         self.assertEqual(
-            self.tracked(), {"da": ("retry", 1), "en": ("retry", 1), "ur": ("retry", 0)}
+            self.tracked(), {"da": ("retry", 1), "en": ("retry", 1), "ur": ("retry", 1)}
         )
         await self.scan("translate", 1499)
         self.assertEqual(len(self.translations), 3)
@@ -714,10 +714,8 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             await self.scan("translate", 1200)
         self.assertIn("cannot read Lingarr · ConnectError", "".join(logs.output))
         self.assertEqual(self.breaker(), "open")
-        # Two failures cost an attempt before the third opened the breaker.
-        self.assertEqual(
-            sorted(self.tracked().values()), [("retry", 0), ("retry", 1), ("retry", 1)]
-        )
+        # The failures that opened the breaker each cost an attempt.
+        self.assertEqual(sorted(self.tracked().values()), [("retry", 1)] * 3)
 
     async def test_jobs_lost_in_a_bazarr_restart_are_requested_again(self) -> None:
         self.indexed = ("tr",)

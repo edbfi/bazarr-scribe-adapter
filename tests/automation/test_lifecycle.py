@@ -176,30 +176,32 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(self.rows.busy(seen), 4)
 
     def test_failures_beside_a_translation_are_their_subtitles_whatever_the_order(self) -> None:
-        other = Item(
-            Ref("episode", 8, 3),
-            "/tv/f.mkv",
-            ("tr",),
-            ("da",),
-            (Subtitle("tr", "/tv/f.tr.srt", 3),),
-        )
+        def episode(media_id: int) -> Item:
+            source = Subtitle("tr", f"/tv/{media_id}.tr.srt", media_id)
+            return Item(
+                Ref("episode", media_id, 3), f"/tv/{media_id}.mkv", ("tr",), ("da",), (source,)
+            )
+
+        items = (episode(6), EPISODE, episode(8), MOVIE)
         error = "All configured batch translation services failed."
         last = lifecycle.MAX_ATTEMPTS - 1
-        for done, failing in ((EPISODE, (other, MOVIE)), (MOVIE, (EPISODE, other))):
+        # Each target in turn translates, and sorts before, between or after the failures.
+        for done in items:
+            failing = [item for item in items if item is not done]
             with self.subTest(done=done.ref):
                 _ = self.db.execute("DELETE FROM translations")
                 _ = self.db.execute("DELETE FROM breakers")
                 self.rows.failure(0, "down")
-                for item in (done, *failing):
+                for item in items:
                     self.send(item, 100)
                 _ = self.db.execute("UPDATE translations SET attempts=?", (last,))
                 requests = [replace(running(1, done), status="Completed")] + [
                     replace(running(i, item), status="Failed", error=error)
                     for i, item in enumerate(failing, 2)
                 ]
-                # Either failure may have come first. The translation shows the backend works.
+                # Any failure may have come first. The third opens the breaker again.
                 self.rows.settle(Observation(Counter(), requests, 0, 1000), 1000)
-                self.assertEqual(self.rows.breaker().state, "closed")
+                self.assertEqual(self.rows.breaker().state, "open")
                 for item in failing:
                     row = self.rows.get(item.ref, "da")
                     assert row is not None

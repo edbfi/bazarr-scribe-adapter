@@ -574,16 +574,18 @@ class Lifecycle:
 
     def _backend(self, row: Translation, now: float, reason: str) -> None:
         """Retry after a failure that may be the backend's, and count it for the breaker."""
+        closed = self.breaker().state == "closed"
         probe = self.breaker().state == "probing"
         self.failure(now, reason)
         breaker = self.breaker()
-        # While other requests succeed, the failure is this subtitle's. Probes are free while
-        # they back off. Once they are hourly, each failed probe costs its target an
-        # attempt, so subtitles that always fail cannot probe forever, alone or in turn.
-        count = breaker.state == "closed" or (
+        # While other requests succeed, the failure is this subtitle's, even the one that
+        # opens the breaker, so the order of a pass's failures does not matter. Probes are
+        # free while they back off. Once they are hourly, each failed probe costs its target
+        # an attempt, so subtitles that always fail cannot probe forever, alone or in turn.
+        count = closed or (
             probe and backoff.capped(breaker.opens, backoff.PROBE_BASE, backoff.PROBE_CAP)
         )
-        stopped = None if breaker.state == "closed" else OUTAGE
+        stopped = None if closed else OUTAGE
         self._retry(row, now, reason, count=count, stopped=stopped)
 
     def _waiting_for_index(self, row: Translation, now: float) -> None:
