@@ -245,23 +245,22 @@ class Worker:
             remaining = 1
         queued = 0
         for target in targets:
-            if target == source.language or queued >= remaining:
+            if target == source.language or not due(self.lifecycle.get(ref, target), now):
                 continue
-            if not due(self.lifecycle.get(ref, target), now):
-                continue
+            # Even with no room to send, track what Lingarr is already doing.
             if self.lifecycle.follow(item, source, target, now, self.seen):
                 # An earlier request for it still runs in Lingarr. Follow that one.
                 logger.info("%s · %s translation still running in Lingarr", label, target)
                 continue
-            if self.capacity <= 0:
-                return queued
+            if queued >= remaining or self.capacity <= 0:
+                continue
             admitted = self.lifecycle.admit(now, key(ref, target))
             if admitted is None:
                 # The last probe failed on this target. Probe another one first.
                 self.fallback = self.fallback or (item, source, target)
                 continue
             if not admitted:
-                return queued
+                continue
             queued += 1
             await self._dispatch(item, source, target, now)
         return queued
@@ -272,7 +271,12 @@ class Worker:
             return
         now = time.time()
         item, source, target = self.fallback
-        if due(self.lifecycle.get(item.ref, target), now) and self.lifecycle.admit(now):
+        if (
+            due(self.lifecycle.get(item.ref, target), now)
+            # Another media kind's scan probes its own due target instead.
+            and not self.lifecycle.others_due(now, key(item.ref, target))
+            and self.lifecycle.admit(now)
+        ):
             await self._dispatch(item, source, target, now)
 
     async def _dispatch(self, item: Item, source: Subtitle, target: str, now: float) -> None:

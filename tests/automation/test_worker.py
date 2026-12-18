@@ -854,3 +854,15 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         # Hours later, no other target is due, so the failed probe's target probes again.
         await self.scan("translate", 20_000)
         self.assertEqual(len(self.translations), 2)
+
+    async def test_a_running_request_is_followed_even_without_a_free_slot(self) -> None:
+        self.indexed = ("tr",)
+        self.missing = ("da", "en")
+        self.max_translations = 1
+        # Someone already asked for English through Bazarr. It fills the only slot.
+        self.requests = [
+            {"id": 4, "status": "InProgress", "mediaType": "Episode", "targetLanguage": "en",
+             "subtitleToTranslate": SOURCE},
+        ]  # fmt: skip
+        await self.scan("translate")
+        self.assertEqual((self.translations, self.tracked()), ([], {"en": ("running", 0)}))
