@@ -161,6 +161,9 @@ class LifecycleTests(unittest.TestCase):
         gone = Observation(Counter(), [], 1, late)
         self.rows.settle(gone, late)
         self.assertEqual((self.states(), self.rows.busy(gone)), ({"episode": "running"}, 0))
+        # Once Lingarr's page shows every active request, the stuck one has settled unseen.
+        others = Observation(Counter(), [running(6, MOVIE)], 1, late)
+        self.assertEqual(self.rows.busy(others), 1)
         _ = self.db.execute("DELETE FROM translations")
         # Requests Bazarr no longer waits for are not the jobs it is running, even for the
         # same source when the target differs.

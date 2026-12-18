@@ -252,7 +252,10 @@ class Lifecycle:
             jobs[source, _LINGARR_CODES.get(target, target)] += count
         both = (jobs & sent).total()
         active = seen.active or 0
-        return max(ours, seen.queue.total() + active - min(len(stuck) + unseen, active) - both)
+        # An unseen stalled request can only be one of the active ones the page leaves out.
+        shown = sum(r.status in ACTIVE for r in seen.requests or ())
+        hidden = min(unseen, max(active - shown, 0))
+        return max(ours, seen.queue.total() + active - min(len(stuck) + hidden, active) - both)
 
     @staticmethod
     def stalled(row: Translation, now: float) -> bool:
