@@ -395,6 +395,19 @@ class RetimeRuleTests(unittest.TestCase):
         spread = {6 + i: (5.68 + 0.19 * i, 5.87 + 0.19 * i) for i in range(12)}
         self.assertFalse(agree(words, [*heard[:2], *said, *heard[2:]], spread))
         self.assertTrue(agree(words, words, spread))
+        # Nor do they when the other model stamps them a little later, into the window.
+        said = [spoken("dur,", 3.01 + 0.1 * i, 3.09 + 0.1 * i) for i in range(4)]
+        later = [spoken(w.text, w.start + 0.35, w.end + 0.35) for w in said]
+        words = [*heard[:2], *said, *stack("dur,", 5.0, 12), *heard[2:]]
+        spread = {6 + i: (3.85 + 0.19 * i, 4.04 + 0.19 * i) for i in range(12)}
+        self.assertFalse(agree(words, [*heard[:2], *later, *heard[2:]], spread))
+        # A word both models say between two stacks is set aside once, not per stack.
+        between = spoken("dur,", 3.5, 3.6)
+        words = [*heard[:2], *stack("dur,", 3.0, 8), between, *stack("dur,", 4.0, 8), *heard[2:]]
+        spread = {2 + i: (2.0 + 0.125 * i, 2.125 + 0.125 * i) for i in range(8)}
+        spread |= {11 + i: (4.0 + 0.125 * i, 4.125 + 0.125 * i) for i in range(8)}
+        theirs = [*heard[:2], *stack("dur,", 2.5, 3), between, *stack("dur,", 4.5, 3), *heard[2:]]
+        self.assertTrue(agree(words, theirs, spread))
         # A spread repeat must be heard repeating, even in a short stack.
         phrase = [
             *heard[:2],
@@ -410,6 +423,10 @@ class RetimeRuleTests(unittest.TestCase):
         lower = [spoken("gel", 0.0, 0.3), *stack("iyi,", 1.0, 8), spoken("bak", 3.0, 3.3)]
         moved = {1 + i: (0.5 + 0.25 * i, 0.75 + 0.25 * i) for i in range(8)}
         self.assertTrue(agree(upper, lower, moved))
+        # Dotted and dotless i are different Turkish letters.
+        dotless = [spoken("gel", 0.0, 0.3), *stack("kır,", 1.0, 8), spoken("bak", 3.0, 3.3)]
+        dotted = [spoken("gel", 0.0, 0.3), *stack("kir,", 1.0, 8), spoken("bak", 3.0, 3.3)]
+        self.assertFalse(agree(dotless, dotted, moved))
         # Combining marks are part of a word: these are different Hindi words.
         hindi = [spoken("कल", 0.0, 0.3), *stack("काला", 1.0, 8), spoken("आज", 3.0, 3.3)]
         other = [spoken("कल", 0.0, 0.3), *stack("कल", 1.0, 8), spoken("आज", 3.0, 3.3)]

@@ -245,11 +245,11 @@ def retime(words: Sequence[Word], length: float) -> dict[int, tuple[float, float
 def _bare(word: Word) -> str:
     """Lowercase text without punctuation, for comparison only.
 
-    Combining marks are part of the letter. Dotted and dotless i fold together, because
-    casefolding Turkish capitals adds a combining dot or drops the distinction.
+    Combining marks are part of the letter, except the dot casefolding adds to a Turkish
+    capital İ.
     """
     text = unicodedata.normalize("NFC", word.text.casefold().replace("i\u0307", "i"))
-    return "".join(c for c in text.replace("ı", "i") if unicodedata.category(c)[0] in "LMN")
+    return "".join(c for c in text if unicodedata.category(c)[0] in "LMN")
 
 
 def _stacks(words: Sequence[Word]) -> list[tuple[int, int]]:
@@ -277,9 +277,9 @@ def agree(
     repeats, and must share a word the retiming does not move. Collapsing hides how often
     a word repeats, so every stack in ``words``, moved or not, must also be heard by
     ``other``: at least one in ``HEARD_ONE_IN`` of its words, and two if retiming spreads
-    a repeat, starting within one cluster window of where the stack ends up. Copies
-    ``words`` itself has there outside any stack add to the count, and each word of
-    ``other`` vouches for one stack only. Agreeing on context alone, or on a repeat elsewhere, proves nothing.
+    a repeat, starting within one cluster window of where the stack ends up. Each word
+    of ``other`` vouches for one stack only, and none that matches a word ``words`` says
+    outside any stack. Agreeing on context alone, or on a repeat elsewhere, proves nothing.
     """
     mine = [text for text, _ in itertools.groupby(map(_bare, words))]
     theirs = [text for text, _ in itertools.groupby(map(_bare, other))]
@@ -292,13 +292,25 @@ def agree(
     for word in other:
         heard.setdefault(_bare(word), []).append(word.start)
     stacks = _stacks(words)
-    # The other model's copies of words ``words`` also says outside any stack prove
-    # nothing about the stack itself.
     inside = {index for first, last in stacks for index in range(first, last + 1)}
-    own: dict[str, list[float]] = {}
+    used: set[tuple[str, int]] = set()
+    # The other model's copy of each word ``words`` says outside any stack proves nothing
+    # about a stack, so set aside the nearest one within a cluster window first.
     for index, word in enumerate(words):
-        if index not in inside:
-            own.setdefault(_bare(word), []).append(word.start)
+        if index in inside:
+            continue
+        text = _bare(word)
+        nearest = min(
+            (
+                (abs(start - word.start), position)
+                for position, start in enumerate(heard.get(text, []))
+                if (text, position) not in used
+                and abs(start - word.start) <= CLUSTER_WINDOW_SECONDS + ROUNDING_SECONDS
+            ),
+            default=None,
+        )
+        if nearest is not None:
+            used.add((text, nearest[1]))
     windows = [
         (
             (times[first][0], times[last][1])
@@ -309,14 +321,12 @@ def agree(
         )
         for first, last in stacks
     ]
-    used: set[tuple[str, int]] = set()
     # Earliest window end first, taking the earliest free words, assigns the most.
     for (low, high), first, last in sorted(windows, key=lambda item: item[0][1]):
         low, high = low - CLUSTER_WINDOW_SECONDS, high + CLUSTER_WINDOW_SECONDS
         for text, count in Counter(map(_bare, words[first : last + 1])).items():
             # A repeat that retiming spreads must be heard repeating.
             needed = max(-(-count // HEARD_ONE_IN), 2 if first in times and count > 1 else 1)
-            needed += sum(low <= start <= high for start in own.get(text, []))
             free = [
                 (text, position)
                 for position, start in enumerate(heard.get(text, []))

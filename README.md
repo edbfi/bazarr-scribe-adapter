@@ -119,19 +119,19 @@ and `scribe_v2` attempts hear the same words: their word sequences must match by
 80% once back-to-back repeats are collapsed, they must share a word that is not respaced,
 and the other model must hear every stack: at least one in three of its words, and at
 least two for a repeat that is respaced, starting within half a second of where the stack
-ends up. Copies the respaced response says itself nearby outside a stack raise that count,
-and each heard word vouches for one stack only. The production chant this was built for
-passes with little margin, so a similar chant may still be rejected. Two independent
-models rarely invent the same speech. The adapter then takes the first agreeing response
-it can respace. Each stack is spread evenly across the silence around it, at 0.125 to 0.5
-seconds per word. A run of stacks separated by silence splits the silence between them,
-and a lone zero-length word between them keeps its time. A stack qualifies only if it sits
-within half a second, every word reports a confident score and the silence fits it at that
-pace. The slice may move fewer than 24 words in all, must contain a confident word at
-least 0.1 seconds long and must not already put 24 words in half a second. Isolated zero-
-length words are routine Scribe output, stay where they are and do not count. The respaced
-slice must still pass every other check, so loops that break the character-rate, cluster
-or long-word limits still fail. A short loop that both models hear can still be kept. An
+ends up. Each heard word vouches for one stack only, and never when it matches a word the
+respaced response says outside a stack. The production chant this was built for passes
+with little margin, so a similar chant may still be rejected. Two independent models
+rarely invent the same speech. The adapter then takes the first agreeing response it can
+respace. Each stack is spread evenly across the silence around it, at 0.125 to 0.5 seconds
+per word. A run of stacks separated by silence splits the silence between them, and a lone
+zero-length word between them keeps its time. A stack qualifies only if it sits within
+half a second, every word reports a confident score and the silence fits it at that pace.
+The slice may move fewer than 24 words in all, must contain a confident word at least 0.1
+seconds long and must not already put 24 words in half a second. Isolated zero- length
+words are routine Scribe output, stay where they are and do not count. The respaced slice
+must still pass every other check, so loops that break the character-rate, cluster or
+long-word limits still fail. A short loop that both models hear can still be kept. An
 offline re-render does the same, but only for slices with all three responses saved,
 taking the third as the `scribe_v2` attempt, and only where no valid slice covers the
 fault.
