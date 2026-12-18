@@ -116,15 +116,15 @@ timed, confident word in it. Clean episodes cost nothing extra.
 Scribe can also stack rapid repeats, such as a chanted word, on one instant. If all three
 attempts fail, the adapter may respace the stacked words, but only when the `scribe_v3`
 and `scribe_v2` attempts hear the same words: their word sequences must match by at least
-80% once back-to-back repeats are collapsed, and they must share a word besides the
-repeated one. Two independent models rarely invent the same speech. The adapter then
+80% once back-to-back repeats are collapsed, the other model must also repeat each
+stacked word at the same point, however often, and they must share a word besides it. Two independent models rarely invent the same speech. The adapter then
 takes the first agreeing response it can respace. Each stack is spread evenly across the
 silence around it, at 0.125 to 0.5 seconds per word. A run of stacks separated by silence
-splits the silence between them. A stack qualifies only if it sits within half a second,
+splits the silence between them, and a lone zero-length word between them keeps its time. A stack qualifies only if it sits within half a second,
 every word reports a confident score and the silence fits it at that pace. The slice may
 move fewer than 24 words in all, must contain a confident word at least 0.1 seconds long
 and must not already put 24 words in half a second. Isolated zero-length words are routine
-Scribe output and stay where they are. The respaced slice must still pass every other
+Scribe output, stay where they are and do not count. The respaced slice must still pass every other
 check, so loops that break the character-rate, cluster or long-word limits still fail. A
 short loop that both models hear can still be kept. An offline re-render does the same,
 but only for slices with all three responses saved, taking the third as the `scribe_v2`

@@ -221,14 +221,25 @@ class RetimeRuleTests(unittest.TestCase):
         self.assertIsNotNone(retime(words, LENGTH))
 
     def test_a_run_must_be_stacked_within_one_cluster_window(self) -> None:
-        # A run smeared over more than half a second is no stack. Words seconds apart are
-        # separate instants, and each keeps its own stamp.
-        for spacing, expected in ((CLUSTER_WINDOW_SECONDS / 7, True), (0.1, False), (4.0, True)):
+        # A run smeared over more than half a second is no stack.
+        for spacing, expected in ((CLUSTER_WINDOW_SECONDS / 7, True), (0.1, False)):
             with self.subTest(spacing=spacing):
                 words = [spoken("bir", 0.0, 0.5)]
                 words.extend(stack("dur", 1.0 + i * spacing, 1)[0] for i in range(8))
                 words.append(spoken("iki", 40.0, 40.5))
                 self.assertIs(retime(words, 60.0) is not None, expected)
+        # Lone words seconds apart keep their stamps, so nothing is respaced and the run
+        # still faults.
+        words = [spoken("bir", 0.0, 0.5), *(stack("dur", 1.0 + i * 4, 1)[0] for i in range(8))]
+        self.assertEqual(retime([*words, spoken("iki", 40.0, 40.5)], 60.0), {})
+        # A lone word between two stacks stays put and bounds both.
+        words = [spoken("bir", 0.0, 0.5), *stack("dur", 2.0, 11), *stack("dur", 5.0, 1)]
+        words += [*stack("dur", 8.0, 11), spoken("iki", 10.0, 10.5)]
+        times = retime(words, LENGTH)
+        assert times is not None
+        self.assertNotIn(12, times)
+        self.assertLessEqual(times[11][1], 5.0)
+        self.assertGreaterEqual(times[13][0], 5.0)
         # Two stacks separated by silence in one run share it at the midpoint of their stamps.
         words = [spoken("bir", 7.94, 8.5), *stack("dur", 8.5, 6), *stack("dur", 11.58, 7)]
         times = retime([*words, spoken("Haydi", 11.62, 11.86)], LENGTH)
@@ -324,6 +335,18 @@ class RetimeRuleTests(unittest.TestCase):
         # Different speech around the same chant is no agreement.
         other = [*v2[:9], spoken("Sus", 2.0, 2.3), spoken("artık.", 2.4, 2.9), *v2[15:]]
         self.assertFalse(agree(v3, other, times.keys()))
+        # Shared context is not enough: the other model must repeat the moved word too.
+        heard = [spoken(t, i, i + 0.3) for i, t in enumerate(["Gel", "bak", "şimdi", "git"])]
+        chant = [*heard[:2], *stack("Ah!", 2.5, 8), *heard[2:]]
+        self.assertFalse(
+            agree(chant, [*heard[:2], spoken("Of!", 2.5, 2.8), *heard[2:]], set(range(2, 10)))
+        )
+        self.assertFalse(
+            agree(chant, [*heard[:2], spoken("Ah!", 2.5, 2.8), *heard[2:]], set(range(2, 10)))
+        )
+        self.assertTrue(
+            agree(chant, [*heard[:2], *stack("Ah!", 2.5, 3), *heard[2:]], set(range(2, 10)))
+        )
         # Agreeing on the repeated word alone proves nothing.
         loop = [spoken("dur,", 0.0, 0.4), *stack("dur,", 2.0, 8), spoken("dur,", 4.0, 4.3)]
         self.assertFalse(agree(loop, loop, set(range(1, 9))))

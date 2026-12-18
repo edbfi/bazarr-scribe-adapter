@@ -172,18 +172,20 @@ def retime(words: Sequence[Word], length: float) -> dict[int, tuple[float, float
     one cluster window. Each stack is spread evenly across its share of the silence
     between the words around the run, or the slice edges, at no more than
     ``MAX_RETIMED_WORD_SECONDS`` per word and centred on its stamps. Neighbouring stacks
-    share the silence between them at the midpoint of their stamps. A stack qualifies
+    share the silence between them at the midpoint of their stamps. A lone word in the
+    run keeps its stamp and bounds the stacks beside it; if the run still faults,
+    ``faults`` rejects the result. A stack qualifies
     only if it fits in one cluster window, every word reports a confident logprob and its
     silence fits it at ``MIN_RETIMED_WORD_SECONDS`` per word. A slice may move fewer words
     than one cluster fault, must have a credible word of at least
     ``MIN_CREDIBLE_WORD_SECONDS`` and must not already break the cluster rule. Isolated
-    zero-length words are routine Scribe output and stay where they are. Timing alone
+    zero-length words are routine Scribe output, stay where they are and do not count. Timing alone
     cannot tell a chant from a loop, so callers must also check ``agree``. The result
     must still pass ``faults``: retiming never relaxes the character-rate, cluster or
     long-word rules.
     """
     runs = stacked(words)
-    if sum(last - first + 1 for first, last in runs) >= MAX_CLUSTER_WORDS or not any(
+    if not any(
         not suspicious(w) and w.end - w.start + ROUNDING_SECONDS >= MIN_CREDIBLE_WORD_SECONDS
         for w in words
     ):
@@ -197,20 +199,29 @@ def retime(words: Sequence[Word], length: float) -> dict[int, tuple[float, float
     reach = list(itertools.accumulate((word.end for word in words), max))
     times: dict[int, tuple[float, float]] = {}
     for first, last in runs:
-        if any(w.logprob is None or w.logprob < LOW_LOGPROB for w in words[first : last + 1]):
-            return None
         floor = reach[first - 1] if first else 0.0
         ceiling = words[last + 1].start if last + 1 < len(words) else length
-        stacks = _instants(words, first, last)
+        groups = _instants(words, first, last)
         middles = (
             min(max((words[end].start + words[start].start) / 2, floor), ceiling)
-            for (_, end), (start, _) in itertools.pairwise(stacks)
+            for (_, end), (start, _) in itertools.pairwise(groups)
         )
         edges = [floor, *middles, ceiling]
-        for (start, end), (low, high) in zip(stacks, itertools.pairwise(edges), strict=True):
+        for index, ((start, end), (low, high)) in enumerate(
+            zip(groups, itertools.pairwise(edges), strict=True)
+        ):
+            # A lone word keeps its stamp and bounds the stacks beside it.
+            if start == end:
+                continue
+            if index and groups[index - 1][0] == groups[index - 1][1]:
+                low = max(floor, words[start - 1].start)
+            if index + 1 < len(groups) and groups[index + 1][0] == groups[index + 1][1]:
+                high = min(ceiling, words[end + 1].start)
             run = words[start : end + 1]
             count = len(run)
-            if run[-1].start - run[0].start > CLUSTER_WINDOW_SECONDS + ROUNDING_SECONDS:
+            if run[-1].start - run[0].start > CLUSTER_WINDOW_SECONDS + ROUNDING_SECONDS or any(
+                w.logprob is None or w.logprob < LOW_LOGPROB for w in run
+            ):
                 return None
             span = min(high - low, count * MAX_RETIMED_WORD_SECONDS)
             if span + ROUNDING_SECONDS < count * MIN_RETIMED_WORD_SECONDS:
@@ -220,32 +231,53 @@ def retime(words: Sequence[Word], length: float) -> dict[int, tuple[float, float
             step = span / count
             for offset in range(count):
                 times[start + offset] = (begin + offset * step, begin + (offset + 1) * step)
-    return times
+    return times if len(times) < MAX_CLUSTER_WORDS else None
 
 
-def _normalised(words: Sequence[Word]) -> list[str]:
-    """Spoken words as bare lowercase text, each back-to-back repeat collapsed to one."""
-    texts = ("".join(c for c in w.text.casefold() if c.isalnum()) for w in words)
-    return [text for text, _ in itertools.groupby(texts)]
+def _collapsed(words: Sequence[Word]) -> tuple[list[str], list[int], list[int]]:
+    """Return bare lowercase texts with back-to-back repeats collapsed to one.
+
+    Also returns how many words each collapsed text stands for, and the collapsed
+    position of every word.
+    """
+    texts: list[str] = []
+    counts: list[int] = []
+    where: list[int] = []
+    for word in words:
+        text = "".join(c for c in word.text.casefold() if c.isalnum())
+        if not texts or texts[-1] != text:
+            texts.append(text)
+            counts.append(0)
+        counts[-1] += 1
+        where.append(len(texts) - 1)
+    return texts, counts, where
 
 
 def agree(words: Sequence[Word], other: Sequence[Word], moved: Set[int]) -> bool:
-    """Whether two transcripts of one slice hear the same words, however often one repeats.
+    """Whether another model heard the same words, repeating where ``words`` stack.
 
     ``words`` and ``other`` are the spoken words of two independent transcripts and
     ``moved`` the indices into ``words`` that retiming moves. The sequences must match by
-    at least ``MIN_AGREEMENT`` once back-to-back repeats are collapsed. Agreeing on the
-    moved words alone proves nothing, so the transcripts must also share another word.
+    at least ``MIN_AGREEMENT`` once back-to-back repeats are collapsed, however often each
+    repeats. Each moved word must line up with a word ``other`` also repeats back to back,
+    and the two must share another word too: agreeing on context alone, or on the
+    repeat alone, proves nothing.
     """
-    mine, theirs = _normalised(words), _normalised(other)
+    mine, _, where = _collapsed(words)
+    theirs, counts, _ = _collapsed(other)
     matcher = difflib.SequenceMatcher(None, mine, theirs, autojunk=False)
-    shared = {
-        text
-        for block in matcher.get_matching_blocks()
-        for text in mine[block.a : block.a + block.size]
+    aligned = {
+        a + offset: b + offset
+        for a, b, size in matcher.get_matching_blocks()
+        for offset in range(size)
     }
-    repeated = set(_normalised([words[index] for index in moved]))
-    return matcher.ratio() >= MIN_AGREEMENT and bool(shared - repeated)
+    repeated = {where[index] for index in moved}
+    texts = {mine[position] for position in repeated}
+    return (
+        matcher.ratio() >= MIN_AGREEMENT
+        and all(position in aligned and counts[aligned[position]] > 1 for position in repeated)
+        and any(mine[position] not in texts for position in aligned)
+    )
 
 
 def _seeds(indices: set[int]) -> list[tuple[int, int]]:

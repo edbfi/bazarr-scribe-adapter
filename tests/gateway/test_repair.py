@@ -159,8 +159,13 @@ class RepairTests(GatewayCase):
 
     def test_stacked_words_need_the_other_model_to_agree(self) -> None:
         jobs.arm(VIDEO, 30)
-        # scribe_v2 hears something else entirely, so neither v3 rung may be respaced.
-        other = {**STACKED, "words": [*STACKED["words"][:1], *LOOP["words"]]}
+        # scribe_v2 hears the same words around a different one, so neither v3 rung may
+        # respace its repeats.
+        heard = cast("list[dict[str, object]]", STACKED["words"])
+        other = {
+            **STACKED,
+            "words": [heard[0], *({**w, "text": "Of!"} for w in heard[1:-1]), heard[-1]],
+        }
         self.answers = [httpx.Response(200, json=STACKED) for _ in range(2)]
         self.answers.append(httpx.Response(200, json=other))
         self.assertEqual(self.asr(AUDIO).status_code, 502)
