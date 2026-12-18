@@ -24,9 +24,13 @@ class _Service:
 # and the model's output limit. A size the operator chose inside the range is kept.
 _BATCH_SIZES = range(50, 201)
 _BATCH_SIZE = 100
-_FLAGS = ("auth_enabled", "automation_enabled", "use_batch_translation")
-# Lingarr 1.5.0 providers implementing IBatchTranslationService. Batch mode skips the others.
+_FLAGS = ("auth_enabled", "automation_enabled")
+# Lingarr 1.5.0 built-in providers with and without IBatchTranslationService. Batch mode
+# uses only the former. Other providers are plugins, which may support batches or not.
 _BATCH_PROVIDERS = frozenset(("anthropic", "gemini", "localai", "mistral", "openai", "xai"))
+_LINE_PROVIDERS = frozenset(
+    ("bing", "deepl", "deepseek", "google", "libretranslate", "microsoft", "yandex")
+)
 
 
 @dataclass(frozen=True)
@@ -47,16 +51,19 @@ class Plan:
         return len(self._services)
 
     @property
-    def batch_support(self) -> Literal["none", "some", "all"]:
+    def batch_support(self) -> Literal["none", "some", "all", "plugin"]:
         # Services missing settings cannot translate either way.
-        usable = [s for s in self._services if s.configured]
-        capable = sum(s.provider.lower() in _BATCH_PROVIDERS for s in usable)
+        usable = [s.provider.lower() for s in self._services if s.configured]
+        if any(p not in _BATCH_PROVIDERS and p not in _LINE_PROVIDERS for p in usable):
+            return "plugin"
+        capable = sum(p in _BATCH_PROVIDERS for p in usable)
         return "none" if not capable else "all" if capable == len(usable) else "some"
 
     @property
     def batching_ready(self) -> bool:
-        # Without a batch-capable service the setting has no effect.
-        return self.batch_support == "none" or (
+        # Without a batch-capable service the setting has no effect. Plugins may
+        # recommend other sizes, so setup proposes nothing for them.
+        return self.batch_support in ("none", "plugin") or (
             self.batch_translation and self.max_batch_size in _BATCH_SIZES
         )
 
@@ -73,10 +80,15 @@ class Plan:
             warnings.append("Lingarr's schedule may duplicate translations requested by Bazarr.")
         if not self._enable_batching and not self.batching_ready:
             warnings.extend(self._batching_warnings())
+        if self.batch_support == "plugin" and not self.batch_translation:
+            warnings.append(
+                "Lingarr batch translation is off. If your plugin service supports batches, "
+                + "turn it on so long subtitles finish within Bazarr's Lingarr timeout."
+            )
         if self.batch_support == "some" and (self.batch_translation or self._enable_batching):
             warnings.append(
-                "Batch translation uses only batch-capable services (such as LocalAI or OpenAI) "
-                + "and skips the others in Lingarr's service order."
+                "Batch translation uses only batch-capable services, such as LocalAI or OpenAI. "
+                + "If they all fail, Lingarr does not fall back to the others."
             )
         for index, service in enumerate(self._services, start=1):
             if not service.configured:
@@ -141,7 +153,9 @@ class Plan:
                         "true",
                         "Send many subtitle lines per model request so long subtitles finish "
                         + "within Bazarr's timeout. Applies to every Lingarr translation by "
-                        + "services that support batches, such as LocalAI and OpenAI.",
+                        + "services that support batches, such as LocalAI and OpenAI. If "
+                        + "Lingarr's environment sets USE_BATCH_TRANSLATION, update it too. "
+                        + "Lingarr restores it on restart.",
                     ),
                 )
             )
@@ -151,7 +165,7 @@ class Plan:
                     "max_batch_size",
                     Change(
                         "Batch size (max_batch_size)",
-                        str(self.max_batch_size),
+                        self._shown_batch_size,
                         str(self.proposed_batch_size),
                         f"Send at most {self.proposed_batch_size} lines per request. Small batches "
                         + "stay slow. Large ones, or 0 for a whole subtitle, can exceed Lingarr's "
@@ -160,6 +174,12 @@ class Plan:
                 )
             )
         return tuple(proposals)
+
+    @property
+    def _shown_batch_size(self) -> str:
+        if self._raw_batch_size == str(self.max_batch_size):
+            return self._raw_batch_size
+        return f"{self._raw_batch_size!a} (read as {self.max_batch_size})"
 
     @property
     def changes(self) -> tuple[Change, ...]:
@@ -273,11 +293,17 @@ def plan(client: httpx.Client) -> Plan:
     settings = _read(
         client.post(
             "Setting/multiple/get",
-            json=[*_FLAGS, "max_batch_size"],
+            json=[*_FLAGS, "use_batch_translation", "max_batch_size"],
             follow_redirects=False,
         )
     )
-    if not is_row(settings) or any(settings.get(key) not in ("true", "false") for key in _FLAGS):
+    # Lingarr copies USE_BATCH_TRANSLATION verbatim from its environment and batches
+    # only for the exact value "true".
+    if (
+        not is_row(settings)
+        or any(settings.get(key) not in ("true", "false") for key in _FLAGS)
+        or not isinstance(settings.get("use_batch_translation"), str)
+    ):
         raise SetupError(
             "Invalid Lingarr authentication, scheduling or batch settings. Check the version."
         )

@@ -123,16 +123,22 @@ class Session:
             )
             if ui.yes("Stop scheduled translation across ALL libraries on this Lingarr?"):
                 plan = plan.without_automation()
-        if not plan.batching_ready:
+        if not plan.batching_ready and plan.batch_translation:
             ui.say(
-                "Lingarr batch translation sends many subtitle lines per model request. Without it, or with an unsuitable batch size, long subtitles can outlast Bazarr's timeout."
+                f"Lingarr batch translation is on with a batch size of {plan.max_batch_size}. Small batches can outlast Bazarr's timeout. Very large ones can hit Lingarr's request timeout or the model's output limit."
+            )
+            if ui.yes(f"Set the batch size to {plan.proposed_batch_size}?", default=True):
+                plan = plan.with_batching()
+        elif not plan.batching_ready:
+            ui.say(
+                "Lingarr batch translation sends many subtitle lines per model request. Without it, long subtitles can outlast Bazarr's timeout."
             )
             if plan.batch_support == "some":
                 ui.say(
-                    "Only some of your services support batches. Batch mode skips the others, including any fallback between them."
+                    "Only some of your services support batches. Batch mode uses only those. If they all fail, Lingarr does not fall back to the others."
                 )
             if ui.yes(
-                f"Translate up to {plan.proposed_batch_size} lines per request on this Lingarr?",
+                f"Turn on batch translation with up to {plan.proposed_batch_size} lines per request?",
                 default=plan.batch_support == "all",
             ):
                 plan = plan.with_batching()

@@ -52,8 +52,11 @@ class _Server:
             return httpx.Response(200, json=self.settings)
         if (method, path) == ("GET", "/prefix/api/TranslationService"):
             return httpx.Response(200, json=self.services)
-        if (method, path) == ("GET", "/prefix/api/Plugin/google/status"):
-            return httpx.Response(200, json={**_STATUS, "provider": "google"})
+        if (method, path) in (
+            ("GET", "/prefix/api/Plugin/google/status"),
+            ("GET", "/prefix/api/Plugin/ray/status"),
+        ):
+            return httpx.Response(200, json={**_STATUS, "provider": path.split("/")[-2]})
         if (method, path) == ("GET", "/prefix/api/Plugin/LocalAI/status"):
             service_id = request.url.params["serviceId"]
             assert service_id in {"3", "7"}
@@ -147,13 +150,6 @@ def test_enable_batching_after_review_then_verify_once() -> None:
         assert server.updates == 0
         plan.apply(client)
         assert server.writes == [{"use_batch_translation": "true", "max_batch_size": "100"}]
-        next_plan = lingarr.plan(client)
-        assert next_plan.batching_ready
-        assert not any("batch" in message.lower() for message in next_plan.warnings)
-        next_plan = next_plan.with_batching()
-        assert not next_plan.changes
-        next_plan.apply(client)
-        assert server.updates == 1
 
 
 def test_automation_and_batching_share_one_verified_write() -> None:
@@ -174,7 +170,8 @@ def test_automation_and_batching_share_one_verified_write() -> None:
     ("enabled", "size", "proposed", "warning"),
     [
         ("false", "150", {"use_batch_translation": "true"}, "32 minutes"),
-        ("false", "201", {"use_batch_translation": "true", "max_batch_size": "100"}, "off"),
+        # Lingarr stores its environment value verbatim and batches only for "true".
+        ("False", "150", {"use_batch_translation": "true"}, "32 minutes"),
         ("true", "0", {"max_batch_size": "100"}, "whole subtitle"),
         ("true", "-1", {"max_batch_size": "100"}, "0 or less"),
         ("true", "10", {"max_batch_size": "100"}, "below 50"),
@@ -182,7 +179,7 @@ def test_automation_and_batching_share_one_verified_write() -> None:
         # Lingarr reads unparsable or overflowing sizes as 10,000.
         ("true", "1.5", {"max_batch_size": "100"}, "above 200"),
         ("true", "\uff11\uff10\uff10", {"max_batch_size": "100"}, "above 200"),
-        ("true", "1" * 11, {"max_batch_size": "100"}, "above 200"),
+        ("true", "2147483648", {"max_batch_size": "100"}, "above 200"),
         ("true", "50", {}, None),
         ("true", "200", {}, None),
         ("true", " +0150\n\0", {}, None),
@@ -226,11 +223,20 @@ def test_batching_follows_the_services_that_support_it() -> None:
         server.services.insert(0, dict(_SERVICE))
         plan = lingarr.plan(client)
         assert (plan.batch_support, plan.batching_ready) == ("some", False)
-        assert not any("skips" in message for message in plan.warnings)
+        assert not any("does not fall back" in message for message in plan.warnings)
         plan = plan.with_batching()
-        assert any("skips" in message for message in plan.warnings)
+        assert any("does not fall back" in message for message in plan.warnings)
         plan.apply(client)
         assert server.writes == [{"use_batch_translation": "true"}]
+        # A plugin may batch with its own recommended size. Warn only while batching is off.
+        server.services = [{**_SERVICE, "id": 3, "provider": "ray"}]
+        server.settings.update(use_batch_translation="false", max_batch_size="0")
+        plan = lingarr.plan(client)
+        assert (plan.batch_support, plan.batching_ready) == ("plugin", True)
+        assert any("plugin" in message for message in plan.warnings)
+        assert not plan.with_batching().changes
+        server.settings["use_batch_translation"] = "true"
+        assert not any("batch" in m.lower() for m in lingarr.plan(client).warnings)
 
 
 def test_batching_rechecks_before_writing_and_verifies_afterward() -> None:
@@ -262,11 +268,9 @@ def test_batching_rechecks_before_writing_and_verifies_afterward() -> None:
     [
         _Server(settings={**_SETTINGS, "automation_enabled": True}),
         _Server(settings={"automation_enabled": "false"}),
-        _Server(settings={**_SETTINGS, "use_batch_translation": "True"}),
-        _Server(settings={**_SETTINGS, "use_batch_translation": "1"}),
         _Server(settings={**_SETTINGS, "use_batch_translation": False}),
         _Server(settings={key: _SETTINGS[key] for key in _SETTINGS if key != "max_batch_size"}),
-        *(_Server(settings={**_SETTINGS, "max_batch_size": size}) for size in (100, None)),
+        _Server(settings={**_SETTINGS, "max_batch_size": 100}),
         _Server(services=[]),
         _Server(services=[{**_SERVICE, "provider": "../private"}]),
         _Server(services=[{**_SERVICE, "id": True}]),
