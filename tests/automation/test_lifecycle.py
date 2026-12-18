@@ -182,7 +182,7 @@ class LifecycleTests(unittest.TestCase):
                 Ref("episode", media_id, 3), f"/tv/{media_id}.mkv", ("tr",), ("da",), (source,)
             )
 
-        items = (episode(6), EPISODE, episode(8), MOVIE)
+        items = (episode(5), episode(6), EPISODE, episode(8), MOVIE)
         error = "All configured batch translation services failed."
         last = lifecycle.MAX_ATTEMPTS - 1
         # Each target in turn translates, and sorts before, between or after the failures.
@@ -199,7 +199,8 @@ class LifecycleTests(unittest.TestCase):
                     replace(running(i, item), status="Failed", error=error)
                     for i, item in enumerate(failing, 2)
                 ]
-                # Any failure may have come first. The third opens the breaker again.
+                # Any failure may have come first. The third opens the breaker, and the fourth
+                # follows it.
                 self.rows.settle(Observation(Counter(), requests, 0, 1000), 1000)
                 self.assertEqual(self.rows.breaker().state, "open")
                 for item in failing:

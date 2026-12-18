@@ -480,8 +480,11 @@ class Lifecycle:
             for row, request in matched
         ):
             # A pass does not show which outcome came last. A translation proves the backend
-            # works, so every failure beside it is its own subtitle's, whatever the order.
+            # works, so every failure beside it is its own subtitle's.
             self.success()
+        # Every outcome of the pass is judged by the breaker as the pass found it, so their
+        # order does not matter. The breaker itself still counts each failure.
+        start = self.breaker()
         for row, request in matched:
             if request is not None and request.status in ("Pending", "InProgress"):
                 # Bazarr names a running embedded translation after its extraction.
@@ -489,7 +492,7 @@ class Lifecycle:
                 if jobs[pair] > 0:
                     jobs[pair] -= 1
             if request is not None:
-                self._observed(row, request, now)
+                self._observed(row, request, now, start)
             elif row.state == "translated":
                 self._waiting_for_index(row, now)
             else:
@@ -511,18 +514,14 @@ class Lifecycle:
                 if seen.at - row.sent_at < SETTLE_SECONDS:
                     continue
                 latest = next((r for r in seen.requests or () if self._same(row, r)), None)
-                if (
-                    latest is not None
-                    and latest.status == "Completed"
-                    and self.breaker().state == "closed"
-                ):
+                if latest is not None and latest.status == "Completed" and start.state == "closed":
                     # Lingarr answered from a stored translation without recording a request,
                     # and Bazarr lost the result again. That is this target's problem.
                     self._retry(row, now, UNINDEXED, count=True)
                 else:
                     # Bazarr lost the job, or it failed before Lingarr recorded it: against an
                     # unreachable Lingarr, or one Bazarr cannot reach although the adapter can.
-                    self._backend(row, now, UNREACHABLE if seen.requests is None else LOST)
+                    self._backend(row, now, UNREACHABLE if seen.requests is None else LOST, start)
 
     @staticmethod
     def _same(row: Translation, request: Request) -> bool:
@@ -543,7 +542,7 @@ class Lifecycle:
                 return request
         return None
 
-    def _observed(self, row: Translation, request: Request, now: float) -> None:
+    def _observed(self, row: Translation, request: Request, now: float, start: Breaker) -> None:
         status = request.status
         if status in ("Pending", "InProgress"):
             # Pin the request, even an older one adopted here, so its outcome is read later.
@@ -568,22 +567,25 @@ class Lifecycle:
                 case "permanent":
                     self._fail(row, now, "no Lingarr service supports this language pair")
                 case "backend":
-                    self._backend(row, now, SERVICES_FAILED)
+                    self._backend(row, now, SERVICES_FAILED, start)
                 case "item":
                     self._retry(row, now, "failed in Lingarr", count=True)
 
-    def _backend(self, row: Translation, now: float, reason: str) -> None:
-        """Retry after a failure that may be the backend's, and count it for the breaker."""
-        closed = self.breaker().state == "closed"
-        probe = self.breaker().state == "probing"
+    def _backend(self, row: Translation, now: float, reason: str, start: Breaker) -> None:
+        """Retry after a failure that may be the backend's, and count it for the breaker.
+
+        ``start`` is the breaker as the pass found it.
+        """
         self.failure(now, reason)
         breaker = self.breaker()
-        # While other requests succeed, the failure is this subtitle's, even the one that
-        # opens the breaker, so the order of a pass's failures does not matter. Probes are
-        # free while they back off. Once they are hourly, each failed probe costs its target
-        # an attempt, so subtitles that always fail cannot probe forever, alone or in turn.
+        closed = start.state == "closed"
+        # While other requests succeed, the failure is this subtitle's, even one that opens
+        # the breaker. Probes are free while they back off. Once they are hourly, each failed
+        # probe costs its target an attempt, so subtitles that always fail cannot probe
+        # forever, alone or in turn.
         count = closed or (
-            probe and backoff.capped(breaker.opens, backoff.PROBE_BASE, backoff.PROBE_CAP)
+            start.state == "probing"
+            and backoff.capped(breaker.opens, backoff.PROBE_BASE, backoff.PROBE_CAP)
         )
         stopped = None if closed else OUTAGE
         self._retry(row, now, reason, count=count, stopped=stopped)
