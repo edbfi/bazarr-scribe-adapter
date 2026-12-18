@@ -7,7 +7,8 @@ them. Audio events have their own timeline and are excluded from these checks.
 
 import difflib
 import itertools
-from collections import deque
+import unicodedata
+from collections import Counter, deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -36,6 +37,8 @@ MAX_RETIMED_WORD_SECONDS = 0.5
 MIN_CREDIBLE_WORD_SECONDS = 0.1
 # Share of the slice's words, back-to-back repeats collapsed, that two models must agree on.
 MIN_AGREEMENT = 0.8
+# The other model must hear at least one in this many of each stack's words near it.
+HEARD_ONE_IN = 3
 # Stamps are decimal seconds. Retiming cutoffs allow this much float rounding.
 ROUNDING_SECONDS = 1e-9
 # Soft signals: songs can hold a note and quiet speech can score poorly.
@@ -210,8 +213,11 @@ def retime(words: Sequence[Word], length: float) -> dict[int, tuple[float, float
         for index, ((start, end), (low, high)) in enumerate(
             zip(groups, itertools.pairwise(edges), strict=True)
         ):
-            # A lone word keeps its stamp and bounds the stacks beside it.
+            # A lone word keeps its stamp and bounds the stacks beside it. One at the slice
+            # end would start a cue there, so such a run cannot be spread.
             if start == end:
+                if words[start].start + ROUNDING_SECONDS >= length:
+                    return None
                 continue
             if index and groups[index - 1][0] == groups[index - 1][1]:
                 low = max(floor, words[start - 1].start)
@@ -235,7 +241,23 @@ def retime(words: Sequence[Word], length: float) -> dict[int, tuple[float, float
 
 
 def _bare(word: Word) -> str:
-    return "".join(c for c in word.text.casefold() if c.isalnum())
+    """Lowercase text without punctuation. Combining marks are part of the letter."""
+    text = unicodedata.normalize("NFC", word.text.casefold())
+    return "".join(c for c in text if unicodedata.category(c)[0] in "LMN")
+
+
+def _stacks(words: Sequence[Word]) -> list[tuple[int, int]]:
+    """Return ``(first, last)`` of every two or more zero-length words back to back on one instant."""
+    found: list[tuple[int, int]] = []
+    first: int | None = None
+    for index, word in enumerate([*words, None]):
+        if word is not None and _zero_length(word):
+            first = index if first is None else first
+            continue
+        if first is not None:
+            found.extend(g for g in _instants(words, first, index - 1) if g[1] > g[0])
+        first = None
+    return found
 
 
 def agree(
@@ -246,9 +268,11 @@ def agree(
     ``words`` and ``other`` are the spoken words of two independent transcripts and
     ``times`` the new timing ``retime`` gives ``words``. The sequences must match by at
     least ``MIN_AGREEMENT`` once back-to-back repeats are collapsed, however often each
-    repeats, and must share a word the retiming does not move. Each respaced stack must
-    also be heard at least twice by ``other`` within one cluster window of where it is
-    respaced: agreeing on context alone, or on a repeat elsewhere, proves nothing.
+    repeats, and must share a word the retiming does not move. Collapsing hides how often
+    a word repeats, so every stack in ``words``, moved or not, must also be heard by
+    ``other``: at least one in ``HEARD_ONE_IN`` of its words, starting within one
+    cluster window of where the stack ends up. Each word of ``other`` vouches for one
+    stack only. Agreeing on context alone, or on a repeat elsewhere, proves nothing.
     """
     mine = [text for text, _ in itertools.groupby(map(_bare, words))]
     theirs = [text for text, _ in itertools.groupby(map(_bare, other))]
@@ -257,25 +281,33 @@ def agree(
     shared = {text for a, _, size in matcher.get_matching_blocks() for text in mine[a : a + size]}
     if matcher.ratio() < MIN_AGREEMENT or not shared - moved:
         return False
-    # The stacks ``retime`` spreads: back to back and on one instant.
-    stacks: list[tuple[int, int]] = []
-    for index in sorted(times):
-        if (
-            stacks
-            and stacks[-1][1] == index - 1
-            and words[index].start - words[index - 1].start
-            <= CLUSTER_WINDOW_SECONDS + ROUNDING_SECONDS
-        ):
-            stacks[-1] = (stacks[-1][0], index)
-        else:
-            stacks.append((index, index))
-    for first, last in stacks:
-        low = times[first][0] - CLUSTER_WINDOW_SECONDS
-        high = times[last][1] + CLUSTER_WINDOW_SECONDS
-        for text in {_bare(word) for word in words[first : last + 1]}:
-            heard = sum(_bare(w) == text and w.end >= low and w.start <= high for w in other)
-            if heard < 2:
+    heard: dict[str, list[float]] = {}
+    for word in other:
+        heard.setdefault(_bare(word), []).append(word.start)
+    windows = [
+        (
+            (times[first][0], times[last][1])
+            if first in times
+            else (words[first].start, words[last].end),
+            first,
+            last,
+        )
+        for first, last in _stacks(words)
+    ]
+    used: set[tuple[str, int]] = set()
+    # Earliest window end first, taking the earliest free words, assigns the most.
+    for (low, high), first, last in sorted(windows, key=lambda item: item[0][1]):
+        low, high = low - CLUSTER_WINDOW_SECONDS, high + CLUSTER_WINDOW_SECONDS
+        for text, count in Counter(map(_bare, words[first : last + 1])).items():
+            needed = -(-count // HEARD_ONE_IN)
+            free = [
+                (text, position)
+                for position, start in enumerate(heard.get(text, []))
+                if low <= start <= high and (text, position) not in used
+            ][:needed]
+            if len(free) < needed:
                 return False
+            used.update(free)
     return True
 
 

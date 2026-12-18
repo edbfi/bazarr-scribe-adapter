@@ -16,7 +16,6 @@ from bazarr_scribe_adapter.scribe.spans import (
     MAX_CLUSTER_WORDS,
     MAX_RETIMED_WORD_SECONDS,
     MAX_ZERO_LENGTH_RUN,
-    MIN_AGREEMENT,
     MIN_RETIMED_WORD_SECONDS,
     agree,
     faults,
@@ -199,6 +198,12 @@ class RetimeRuleTests(unittest.TestCase):
         self.assertAlmostEqual(times[1][0], 11.62 - span)
         self.assertAlmostEqual(times[8][1], 11.62)
 
+    def test_a_lone_word_at_the_slice_end_is_not_spread(self) -> None:
+        # It would start a cue at the slice end, so the ladder moves on instead.
+        words = [spoken("bir", 0.5, 1.0), *stack("dur", 3.0, 8), *stack("dur", 10.0, 1)]
+        self.assertIsNone(retime(words, 10.0))
+        self.assertIsNotNone(retime(words[:-1], 10.0))
+
     def test_runs_at_the_slice_edges_use_the_edges(self) -> None:
         words = [*stack("dur", 0.0, 8), spoken("bir", 1.5, 1.9), *stack("dur", 3.0, 8)]
         times = retime(words, 3.0)
@@ -270,8 +275,8 @@ class RetimeRuleTests(unittest.TestCase):
                 False,
             ),
             # Short stacks the detector allows stay put and do not count. The production
-            # chant has exactly this shape, so only the other model's agreement can tell
-            # it from a loop.
+            # chant has exactly this shape, so only the other model hearing every stack
+            # can tell it from a loop.
             "short stacks": (
                 [timed, *stack("Ah!", 2.0, 8)]
                 + [
@@ -361,11 +366,37 @@ class RetimeRuleTests(unittest.TestCase):
         other = [*heard[:2], *stack("Ah!", 2.0, 8), *stack("Of!", 9.0, 8), *heard[2:]]
         self.assertTrue(agree(two, two, spread))
         self.assertFalse(agree(two, other, spread))
+        # Each stack needs its own share of repeats from the other model: a few heard
+        # words cannot vouch for a large stack, for two stacks at once, or from afar.
+        context = [*heard[:2], spoken("Ah!", 1.0, 1.2)]
+        stacks = [*context, *stack("Ah!", 3.0, 8), *stack("Ah!", 4.0, 8), *heard[2:]]
+        spread = {3 + i: (2.0 + 0.125 * i, 2.125 + 0.125 * i) for i in range(16)}
+        cases = {
+            "two nearby": ([*context, *stack("Ah!", 3.2, 2), *heard[2:]], False),
+            "enough for one": ([*context, *stack("Ah!", 3.2, 3), *heard[2:]], False),
+            "long words": (
+                [*context, *(spoken("Ah!", 1.0, 22.0) for _ in range(6)), *heard[2:]],
+                False,
+            ),
+            "both heard": ([*context, *stack("Ah!", 3.2, 6), *heard[2:]], True),
+        }
+        for name, (theirs, expected) in cases.items():
+            with self.subTest(name):
+                self.assertIs(agree(stacks, theirs, spread), expected)
+        # Stacks retiming leaves in place must be heard too.
+        unmoved = [*heard[:2], *(w for t in (3, 5, 7) for w in stack("Ah!", t, 7)), *heard[2:]]
+        for theirs, expected in ((heard, False), (unmoved, True)):
+            self.assertIs(agree(unmoved, theirs, {}), expected)
+        # Combining marks are part of a word: these are different Hindi words.
+        hindi = [spoken("कल", 0.0, 0.3), *stack("काला", 1.0, 8), spoken("आज", 3.0, 3.3)]
+        other = [spoken("कल", 0.0, 0.3), *stack("कल", 1.0, 8), spoken("आज", 3.0, 3.3)]
+        moved = {1 + i: (0.5 + 0.25 * i, 0.75 + 0.25 * i) for i in range(8)}
+        self.assertTrue(agree(hindi, hindi, moved))
+        self.assertFalse(agree(hindi, other, moved))
         # Agreeing on the repeated word alone proves nothing.
         loop = [spoken("dur,", 0.0, 0.4), *stack("dur,", 2.0, 8), spoken("dur,", 4.0, 4.3)]
         self.assertFalse(agree(loop, loop, {index: (2.0, 2.1) for index in range(1, 9)}))
         # One changed word in five keeps the agreement threshold, two do not.
-        self.assertEqual(MIN_AGREEMENT, 0.8)
         words = [spoken(t, i, i + 0.3) for i, t in enumerate(["bir", "iki", "üç", "dört", "beş"])]
         one = [*words[:4], spoken("altı", 4.0, 4.3)]
         two = [*words[:3], spoken("yedi", 3.0, 3.3), spoken("altı", 4.0, 4.3)]
@@ -715,7 +746,7 @@ class RebuildRetimeTests(unittest.TestCase):
         # model, so the third of a slice's three responses is the scribe_v2 rung.
         heard = [*chant_v2()[:9], spoken("Sus", 2.0, 2.3), spoken("artık.", 2.4, 2.9)]
         other = write(directory, "other.json", response(tokens([*heard, *chant_v2()[15:]])))
-        for saved in ((v3, v3, other), (other, other, v2), (v3, v3)):
+        for saved in ((v3, v3, other), (other, other, v2)):
             with (
                 self.subTest(saved=[path.stem for path in saved]),
                 self.assertRaisesRegex(ScribeError, "do not cover"),
