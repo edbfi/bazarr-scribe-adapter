@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 import httpx
 
-from bazarr_scribe_adapter.automation.lifecycle import BACKEND, Lifecycle, Observation, due
+from bazarr_scribe_adapter.automation.lifecycle import Lifecycle, Observation, due
 from bazarr_scribe_adapter.automation.queue import Queue
 from bazarr_scribe_adapter.profiles import (
     configured_languages,
@@ -30,9 +30,9 @@ if TYPE_CHECKING:
     from bazarr_scribe_adapter.settings import Instance, Settings
 
 logger = logging.getLogger(__name__)
-# The best probe each media kind's last scan of an instance could send, while the breaker
-# was not closed: -inf for a target that has not failed with the backend, otherwise when
-# the oldest backend failure happened. A scan that fails leaves none.
+# The best probe each media kind's last scan of an instance could send but did not: -inf
+# for a target not tried yet, otherwise when the target that went longest ago last went.
+# Only consulted while the breaker is not closed. A scan that fails leaves none.
 OFFERS: dict[tuple[str, str], float] = {}
 # Instances whose Bazarr answered a translation request with 429 in this scheduler pass.
 # None of their scans sends another before the next pass.
@@ -277,11 +277,12 @@ class Worker:
                 continue
             if queued >= remaining or self.capacity <= 0:
                 continue
-            rank = row.changed_at if row is not None and row.reason in BACKEND else -math.inf
-            self.offer = rank if self.offer is None else min(self.offer, rank)
             admitted = self.lifecycle.admit(now, row)
+            if not admitted:
+                rank = -math.inf if row is None else row.changed_at
+                self.offer = rank if self.offer is None else min(self.offer, rank)
             if admitted is None:
-                # It failed with the backend before. Probe another target first.
+                # It went before. Probe a target not tried yet first.
                 assert row is not None
                 if self.fallback is None or row.changed_at < self.fallback[3]:
                     self.fallback = (item, source, target, row.changed_at)
@@ -293,7 +294,7 @@ class Worker:
         return queued
 
     async def probe_fallback(self, kind: Kind) -> None:
-        """Probe with the oldest backend failure's target when no other target could."""
+        """Probe with the target that went longest ago when no untried target could."""
         name = self.instance.name
         if self.offer is not None:
             OFFERS[name, kind] = self.offer
@@ -303,8 +304,8 @@ class Worker:
         item, source, target, failed_at = self.fallback
         if not due(self.lifecycle.get(item.ref, target), now):
             return
-        # The other media kind's last scan offered a target that has not failed with the
-        # backend, or an older failure. Its next scan probes that one.
+        # The other media kind's last scan offered a target not tried yet, or one that went
+        # before this one. Its next scan probes that one.
         if any(
             offer < failed_at
             for (instance, other), offer in OFFERS.items()
@@ -312,6 +313,8 @@ class Worker:
         ):
             return
         if self.lifecycle.admit(now):
+            # It is no longer on offer.
+            _ = OFFERS.pop((name, kind), None)
             await self._dispatch(item, source, target, now)
 
     async def _dispatch(self, item: Item, source: Subtitle, target: str, now: float) -> None:
@@ -345,7 +348,11 @@ class Worker:
                 # fail. A refused probe also holds the next one until its wait is over.
                 self.capacity = 0
                 THROTTLED.add(self.instance.name)
-                self.lifecycle.throttled(ref, target, now)
+                logger.warning("%s · %s translation deferred · HTTP 429", label, target)
+                # Honour Bazarr's Retry-After, or let other targets go first next pass.
+                after: str = exc.response.headers.get("Retry-After") or ""
+                wait = int(after) if after.isdigit() else self.config.interval_seconds
+                self.lifecycle.throttled(ref, target, now, now + wait)
             else:
                 # Bazarr checks the request before it queues anything.
                 self.lifecycle.refused(ref, target, now, f"Bazarr refused it with {code}")

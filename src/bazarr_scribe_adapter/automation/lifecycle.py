@@ -183,10 +183,14 @@ def classify(error: str | None) -> Literal["backend", "permanent", "item"]:
     """Sort a failed Lingarr request by who has to act on it."""
     text = (error or "").lower()
     if "no service supports" in text:
-        # No configured service translates this pair. Retrying cannot help.
+        # No configured service translates this pair, or, during an outage, a service's
+        # language list could not be read. Lingarr answers it without translating anything.
         return "permanent"
     if text.startswith("all configured") and "services failed" in text:
         # Lingarr tried every service. The backend is down, not this subtitle.
+        return "backend"
+    if "operation was canceled" in text or "timed out" in text:
+        # Lingarr gave up waiting, as it does on a backend that hangs.
         return "backend"
     return "item"
 
@@ -449,16 +453,16 @@ class Lifecycle:
         if row is not None:
             self._retry(row, now, reason, count=True)
 
-    def throttled(self, ref: Ref, language: str, now: float) -> None:
+    def throttled(self, ref: Ref, language: str, now: float, until: float) -> None:
         """Bazarr queued nothing and asked for time. Retry at no cost, behind other probes.
 
-        Nothing was tried, so even a target past its attempts is due again at once.
+        Nothing was tried, so even a target past its attempts is due again ``until`` then.
         """
         row = self.get(ref, language)
         if row is not None:
             with self.db:
                 self._write(
-                    replace(row, state="retry", changed_at=now, ready_at=now, reason=THROTTLED)
+                    replace(row, state="retry", changed_at=now, ready_at=until, reason=THROTTLED)
                 )
 
     def settle(self, seen: Observation, now: float) -> None:
@@ -579,7 +583,9 @@ class Lifecycle:
         else:
             match classify(request.error):
                 case "permanent":
-                    self._fail(row, now, "no Lingarr service supports this language pair")
+                    # Cheap to ask again, and a service's language list may come back.
+                    reason = "no Lingarr service supports this language pair"
+                    self._retry(row, now, reason, count=True, transient=True)
                 case "backend":
                     self._backend(row, now, SERVICES_FAILED, start)
                 case "item":
@@ -593,9 +599,9 @@ class Lifecycle:
         self.failure(now, reason)
         # While the breaker is closed, the failure costs an attempt, even one that opens it.
         # Once it is open, failures are the outage's and cost nothing: the breaker sends at
-        # most one probe an hour, taking turns. No failure of this kind stops a target, as
-        # none tells the subtitle's fault from the backend's. One that keeps failing past
-        # its attempts retries once a day instead, so it is still there after any outage.
+        # most one probe an hour, the target that went longest ago first. No failure of this
+        # kind stops a target, as none tells the subtitle's fault from the backend's. One
+        # that keeps failing past its attempts retries once a day instead.
         self._retry(row, now, reason, count=start.state == "closed", transient=True)
 
     def _waiting_for_index(self, row: Translation, now: float) -> None:
@@ -612,7 +618,7 @@ class Lifecycle:
         transient: bool = False,
     ) -> None:
         row = replace(row, attempts=row.attempts + count, changed_at=now)
-        # Only a failure that is the subtitle's own for certain, one Lingarr reports or a
+        # Only an error Lingarr reports for the request that names no backend failure, or a
         # request Bazarr refuses, stops a target. Past its attempts, any other failure, such
         # as an outage, a restart or a job Bazarr lost, retries about once a day instead.
         if row.attempts >= MAX_ATTEMPTS and not transient:
@@ -718,9 +724,9 @@ class Lifecycle:
     def admit(self, now: float, row: Translation | None = None) -> bool | None:
         """Whether a translation may be sent now. When half-open, admits one probe.
 
-        Returns None for a target that already failed in a way the backend may have caused,
-        while the breaker would probe: the caller probes with any other target first, and
-        otherwise with the one that failed longest ago, so every target takes its turn.
+        Returns None for a target already tried, while the breaker would probe: the caller
+        probes with a target not tried yet first, and otherwise with the one that went
+        longest ago, so every target takes its turn, however it failed.
         """
         breaker = self.breaker()
         if breaker.state == "closed":
@@ -733,7 +739,7 @@ class Lifecycle:
             # A probe or an earlier request is still queued or running. Its outcome decides,
             # unless Lingarr has reported it running for hours.
             return False
-        if row is not None and row.reason in BACKEND:
+        if row is not None:
             return None
         # The cooldown has expired, or the probe ended without a verdict. One real request
         # is the only probe that covers every backend, and it fails fast while one is down.

@@ -246,6 +246,15 @@ class LifecycleTests(unittest.TestCase):
         self.send(EPISODE, 30_000)
         self.assertEqual([r.reason for r in self.rows.rows()], [None])
 
+    def test_any_target_tried_before_probes_after_untried_ones(self) -> None:
+        for _ in range(lifecycle.BREAKER_THRESHOLD):
+            self.rows.failure(0, "down")
+        self.send(EPISODE, 0)
+        # Not a backend failure, but a target that keeps hitting it must not keep the probe.
+        self.rows.refused(EPISODE.ref, "da", 0, "interrupted by a Lingarr restart")
+        self.assertIsNone(self.rows.admit(10_000, self.rows.get(EPISODE.ref, "da")))
+        self.assertTrue(self.rows.admit(10_000, None))
+
     def test_an_outage_stops_no_target_however_long_it_lasts(self) -> None:
         for _ in range(lifecycle.BREAKER_THRESHOLD):
             self.rows.failure(0, "down")

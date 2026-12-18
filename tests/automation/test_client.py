@@ -322,7 +322,9 @@ class LingarrTests(unittest.IsolatedAsyncioTestCase):
                 "All configured batch translation services were skipped, no service supports tr->ur.",
                 "permanent",
             ),
-            ("The operation was canceled.", "item"),
+            ("The operation was canceled.", "backend"),
+            ("The request timed out.", "backend"),
+            ("Invalid subtitle format.", "item"),
             (None, "item"),
         ):
             with self.subTest(message=message):

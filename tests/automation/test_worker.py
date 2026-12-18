@@ -776,19 +776,22 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
              "errorMessage": "All configured batch translation services were skipped, "
              + "no service supports tr->ur."},
         ]  # fmt: skip
-        with self.assertLogs(lifecycle.logger, "WARNING") as logs:
+        with self.assertLogs(lifecycle.logger, "INFO") as logs:
             await self.scan("translate", 1200)
-        self.assertIn("ur translation stopped · no Lingarr service supports", "".join(logs.output))
+        # Lingarr may say so while a service's language list cannot be read, and asking
+        # again translates nothing, so it retries like any failure that may pass.
+        self.assertIn(
+            "ur translation retry in 5m · no Lingarr service supports", "".join(logs.output)
+        )
         self.assertEqual(
             self.tracked(),
-            {"da": ("running", 0), "en": ("translated", 0), "ur": ("failed", 0)},
+            {"da": ("running", 0), "en": ("translated", 0), "ur": ("retry", 1)},
         )
         await self.scan("translate", 1800)
         self.assertEqual(self.tracked()["en"], ("retry", 1))
+        self.assertEqual(self.translations[3:], [(SOURCE, "ur")])
         await self.scan("translate", 2100)
-        self.assertEqual(self.translations[3:], [(SOURCE, "en")])
-        # A permanent failure is never retried until an operator clears it.
-        self.assertEqual(self.tracked()["ur"], ("failed", 0))
+        self.assertEqual(self.translations[4:], [(SOURCE, "en")])
 
     async def test_concurrency_cap_counts_requests_lingarr_is_already_running(self) -> None:
         self.indexed = ("tr",)

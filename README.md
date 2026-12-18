@@ -87,17 +87,17 @@ through Bazarr again, and Bazarr ignores a request that matches one it has queue
 | Gone from Bazarr's queue before Lingarr recorded it, for example after a restart | Retry, and count it as a backend failure. With another translator, retry with backoff |
 | Lingarr finished, but Bazarr lost the result | Retry. Lingarr reuses its stored translation |
 | Lingarr failed the request, or was interrupted by a restart | Retry with backoff |
-| All Lingarr services failed, or Lingarr is unreachable | Pause translation for the instance |
-| No Lingarr service supports the language pair, or someone cancelled it in Lingarr | Stop and report |
+| All Lingarr services failed or timed out, or Lingarr is unreachable | Pause translation for the instance |
+| No Lingarr service supports the language pair | Retry with backoff. Lingarr also says so when a service's language list cannot be read |
+| Someone cancelled it in Lingarr | Stop and report |
 
 Retries wait 5 minutes, then double up to 6 hours, with jitter. Each target has 8
-attempts. Only a failure that is the subtitle's own for certain stops it once they are
-spent: an error Lingarr reports for the request itself, or Bazarr refusing the request.
-Any other failure that spends the last attempt, such as a backend outage, a Lingarr
-restart, or a job Bazarr lost, makes the target retry about once a day instead. So no
-outage leaves a target that needs an operator, and a subtitle that keeps failing that
-way costs one request a day. One that crashes Lingarr also interrupts what else is
-running then.
+attempts. Once they are spent, only an error Lingarr reports for the request that names
+no backend failure, or Bazarr refusing the request, stops the target. Any other failure,
+such as a backend outage, a Lingarr restart, or a job Bazarr lost, makes the target
+retry about once a day instead. So no outage leaves a target that needs an operator,
+and a subtitle that keeps failing that way costs one request a day. One that crashes
+Lingarr also interrupts what else is running then.
 
 Three backend failures in a row pause translation for the whole instance. Each of them
 costs its target an attempt, like any failure while translation runs. While translation
@@ -105,14 +105,14 @@ is paused, backend failures cost nothing. After 5 minutes the worker sends one r
 as a probe, and each probe doubles the wait for the next, up to an hour, whether it
 fails or ends without a verdict, for example when Bazarr refuses it. When the worker sees
 Lingarr complete a request it tracks, translation resumes and every target the outage
-held back with attempts left is due again. Probes go to targets that have not failed with the backend first, then to
-the target that failed with it longest ago. A scan of episodes or movies probes with a
-target that failed with the backend only if the other kind's last scan offered nothing
-better. Jobs that Bazarr loses before Lingarr records them also count as backend
+held back with attempts left is due again. Probes go to targets not tried yet first,
+then to the target that went longest ago, however it failed. A scan of episodes or
+movies probes with a target tried before only if the other kind's last scan offered
+nothing better. Jobs that Bazarr loses before Lingarr records them also count as backend
 failures, so a Bazarr restart can pause translation until the next probe. If Bazarr
 answers a translation request with 429, the instance sends no more until the next pass,
-and that target probes after the others.
-Settled targets of media removed from Bazarr are forgotten.
+and that target waits as long as Bazarr's `Retry-After` asks, or a pass. Settled targets
+of media removed from Bazarr are forgotten.
 
 At most `max_translations` translations are queued or running at once per instance.
 The count includes requests Lingarr is running for anyone else. Bazarr runs only a few
