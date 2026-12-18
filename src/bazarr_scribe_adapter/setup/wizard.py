@@ -127,9 +127,13 @@ class Session:
             ui.say(
                 "Lingarr batch translation sends many subtitle lines per model request. Without it, or with an unsuitable batch size, long subtitles can outlast Bazarr's timeout."
             )
+            if plan.batch_support == "some":
+                ui.say(
+                    "Only some of your services support batches. Batch mode skips the others, including any fallback between them."
+                )
             if ui.yes(
                 f"Translate up to {plan.proposed_batch_size} lines per request on this Lingarr?",
-                default=True,
+                default=plan.batch_support == "all",
             ):
                 plan = plan.with_batching()
         for warning in plan.warnings:

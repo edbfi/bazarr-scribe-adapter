@@ -11,7 +11,7 @@ from bazarr_scribe_adapter.setup import lingarr
 from bazarr_scribe_adapter.setup.model import SetupError
 
 _URL = "https://private.example/prefix/api/"
-_SERVICE = {"id": 3, "provider": "private-provider", "name": "private name", "position": 0}
+_SERVICE = {"id": 3, "provider": "LocalAI", "name": "private name", "position": 0}
 _SETTINGS: dict[str, object] = {
     "auth_enabled": "true",
     "automation_enabled": "true",
@@ -19,7 +19,7 @@ _SETTINGS: dict[str, object] = {
     "max_batch_size": "100",
 }
 _STATUS: dict[str, object] = {
-    "provider": "private-provider",
+    "provider": "localai",
     "configured": True,
     "missingFields": [],
 }
@@ -52,7 +52,9 @@ class _Server:
             return httpx.Response(200, json=self.settings)
         if (method, path) == ("GET", "/prefix/api/TranslationService"):
             return httpx.Response(200, json=self.services)
-        if (method, path) == ("GET", "/prefix/api/Plugin/private-provider/status"):
+        if (method, path) == ("GET", "/prefix/api/Plugin/google/status"):
+            return httpx.Response(200, json={**_STATUS, "provider": "google"})
+        if (method, path) == ("GET", "/prefix/api/Plugin/LocalAI/status"):
             service_id = request.url.params["serviceId"]
             assert service_id in {"3", "7"}
             if service_id == "7":
@@ -172,15 +174,18 @@ def test_automation_and_batching_share_one_verified_write() -> None:
     ("enabled", "size", "proposed", "warning"),
     [
         ("false", "150", {"use_batch_translation": "true"}, "32 minutes"),
-        ("false", "50", {"use_batch_translation": "true"}, "32 minutes"),
         ("false", "201", {"use_batch_translation": "true", "max_batch_size": "100"}, "off"),
         ("true", "0", {"max_batch_size": "100"}, "whole subtitle"),
+        ("true", "-1", {"max_batch_size": "100"}, "0 or less"),
         ("true", "10", {"max_batch_size": "100"}, "below 50"),
-        ("true", "049", {"max_batch_size": "100"}, "below 50"),
         ("true", "500", {"max_batch_size": "100"}, "above 200"),
+        # Lingarr reads unparsable or overflowing sizes as 10,000.
+        ("true", "1.5", {"max_batch_size": "100"}, "above 200"),
+        ("true", "\uff11\uff10\uff10", {"max_batch_size": "100"}, "above 200"),
+        ("true", "1" * 11, {"max_batch_size": "100"}, "above 200"),
         ("true", "50", {}, None),
         ("true", "200", {}, None),
-        ("true", "0150", {}, None),
+        ("true", " +0150\n", {}, None),
     ],
 )
 def test_batching_keeps_a_suitable_size_and_replaces_others(
@@ -204,6 +209,25 @@ def test_batching_keeps_a_suitable_size_and_replaces_others(
         accepted.apply(client)
         assert server.writes == ([proposed] if proposed else [])
         assert lingarr.plan(client).batching_ready
+
+
+def test_batching_follows_the_services_that_support_it() -> None:
+    google: dict[str, object] = {**_SERVICE, "id": 4, "provider": "google"}
+    server = _Server(settings={**_SETTINGS, "use_batch_translation": "false"}, services=[google])
+    with server.client() as client:
+        # The setting cannot affect a cascade without batch-capable services.
+        plan = lingarr.plan(client)
+        assert (plan.batch_support, plan.batching_ready) == ("none", True)
+        assert not any("batch" in message.lower() for message in plan.warnings)
+        assert not plan.with_batching().changes
+        server.services.insert(0, dict(_SERVICE))
+        plan = lingarr.plan(client)
+        assert (plan.batch_support, plan.batching_ready) == ("some", False)
+        assert not any("skips" in message for message in plan.warnings)
+        plan = plan.with_batching()
+        assert any("skips" in message for message in plan.warnings)
+        plan.apply(client)
+        assert server.writes == [{"use_batch_translation": "true"}]
 
 
 def test_batching_rechecks_before_writing_and_verifies_afterward() -> None:
@@ -235,21 +259,7 @@ def test_batching_rechecks_before_writing_and_verifies_afterward() -> None:
         _Server(settings={**_SETTINGS, "use_batch_translation": "1"}),
         _Server(settings={**_SETTINGS, "use_batch_translation": False}),
         _Server(settings={key: _SETTINGS[key] for key in _SETTINGS if key != "max_batch_size"}),
-        *(
-            _Server(settings={**_SETTINGS, "max_batch_size": size})
-            for size in (
-                100,
-                None,
-                "",
-                "-1",
-                " 100",
-                "100\n",
-                "1.5",
-                "1e3",
-                "\uff11\uff10\uff10",
-                "1" * 10,
-            )
-        ),
+        *(_Server(settings={**_SETTINGS, "max_batch_size": size}) for size in (100, None)),
         _Server(services=[]),
         _Server(services=[{**_SERVICE, "provider": "../private"}]),
         _Server(services=[{**_SERVICE, "id": True}]),

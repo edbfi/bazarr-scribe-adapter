@@ -2,7 +2,7 @@
 
 import re
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, TypeGuard, cast
+from typing import TYPE_CHECKING, Literal, TypeGuard, cast
 
 from bazarr_scribe_adapter.automation.models import is_row
 from bazarr_scribe_adapter.setup.model import Change, SetupError
@@ -25,6 +25,8 @@ class _Service:
 _BATCH_SIZES = range(50, 201)
 _BATCH_SIZE = 100
 _FLAGS = ("auth_enabled", "automation_enabled", "use_batch_translation")
+# Lingarr 1.5.0 providers implementing IBatchTranslationService. Batch mode skips the others.
+_BATCH_PROVIDERS = frozenset(("anthropic", "gemini", "localai", "mistral", "openai", "xai"))
 
 
 @dataclass(frozen=True)
@@ -43,8 +45,16 @@ class Plan:
         return len(self._services)
 
     @property
+    def batch_support(self) -> Literal["none", "some", "all"]:
+        capable = sum(s.provider.lower() in _BATCH_PROVIDERS for s in self._services)
+        return "none" if not capable else "all" if capable == len(self._services) else "some"
+
+    @property
     def batching_ready(self) -> bool:
-        return self.batch_translation and self.max_batch_size in _BATCH_SIZES
+        # Without a batch-capable service the setting has no effect.
+        return self.batch_support == "none" or (
+            self.batch_translation and self.max_batch_size in _BATCH_SIZES
+        )
 
     @property
     def proposed_batch_size(self) -> int:
@@ -57,8 +67,13 @@ class Plan:
             warnings.append("Lingarr authentication is disabled. Its API cannot verify a key.")
         if self.automation_enabled and not self._disable_automation:
             warnings.append("Lingarr's schedule may duplicate translations requested by Bazarr.")
-        if not self._enable_batching:
+        if not self._enable_batching and not self.batching_ready:
             warnings.extend(self._batching_warnings())
+        if self.batch_support == "some" and (self.batch_translation or self._enable_batching):
+            warnings.append(
+                "Batch translation uses only batch-capable services (such as LocalAI or OpenAI) "
+                + "and skips the others in Lingarr's service order."
+            )
         for index, service in enumerate(self._services, start=1):
             if not service.configured:
                 warnings.append(
@@ -73,9 +88,9 @@ class Plan:
                 "Lingarr batch translation is off. One model request per subtitle line makes "
                 + "long subtitles exceed Bazarr's Lingarr timeout (32 minutes by default).",
             )
-        if self.max_batch_size == 0:
+        if self.max_batch_size <= 0:
             return (
-                "Lingarr's batch size is 0, so a whole subtitle goes in one model request. "
+                "Lingarr's batch size is 0 or less, so a whole subtitle goes in one model request. "
                 + "Long subtitles can exceed Lingarr's request timeout or the model's output limit.",
             )
         if self.max_batch_size < _BATCH_SIZES.start:
@@ -241,6 +256,14 @@ def _status(client: httpx.Client, provider: object, service_id: int) -> _Service
     raise SetupError("Unexpected Lingarr provider status. Check the version and service settings.")
 
 
+def _batch_size(value: str) -> int:
+    # Lingarr stores settings as strings and reads this one with int.TryParse, which allows
+    # surrounding whitespace and a sign. Anything else falls back to 10,000 lines.
+    match = re.fullmatch(r"[\t-\r ]*([+-]?)0*([0-9]{1,10})[\t-\r ]*", value)
+    size = int(match[1] + match[2]) if match else None
+    return size if size is not None and -(2**31) <= size < 2**31 else 10000
+
+
 def plan(client: httpx.Client) -> Plan:
     """Read only the fields Bazarr needs. Lingarr's library filters do not gate /translate/content."""
     settings = _read(
@@ -254,12 +277,9 @@ def plan(client: httpx.Client) -> Plan:
         raise SetupError(
             "Invalid Lingarr authentication, scheduling or batch settings. Check the version."
         )
-    # Lingarr stores every setting as a string and parses this one with int.TryParse.
     batch_size = settings.get("max_batch_size")
-    if not isinstance(batch_size, str) or not re.fullmatch(r"[0-9]{1,9}", batch_size):
-        raise SetupError(
-            "Invalid Lingarr batch size. Set a whole number in Settings > Translation."
-        )
+    if not isinstance(batch_size, str):
+        raise SetupError("Invalid Lingarr batch size setting. Check the version.")
     services = tuple(_status(client, *item) for item in _providers(client))
     if not any(service.configured for service in services):
         raise SetupError(
@@ -269,7 +289,7 @@ def plan(client: httpx.Client) -> Plan:
         settings["auth_enabled"] == "true",
         settings["automation_enabled"] == "true",
         settings["use_batch_translation"] == "true",
-        int(batch_size),
+        _batch_size(batch_size),
         client.base_url,
         services,
     )

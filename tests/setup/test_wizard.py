@@ -131,11 +131,11 @@ class Services:
             assert json.loads(request.content) == list(_LINGARR_DEFAULTS)
             return httpx.Response(200, json=settings)
         if path.endswith("/TranslationService"):
-            return httpx.Response(200, json=[{"provider": "google", "id": 2}])
-        if path.endswith("/Plugin/google/status"):
+            return httpx.Response(200, json=[{"provider": "localai", "id": 2}])
+        if path.endswith("/Plugin/localai/status"):
             assert request.url.params["serviceId"] == "2"
             return httpx.Response(
-                200, json={"provider": "google", "configured": True, "missingFields": []}
+                200, json={"provider": "localai", "configured": True, "missingFields": []}
             )
         assert path.endswith("/Setting/multiple/set") and request.method == "POST"
         self.writes.append(host)
