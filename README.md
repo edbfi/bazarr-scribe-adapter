@@ -92,13 +92,17 @@ through Bazarr again, and Bazarr ignores a request that matches one it has queue
 
 Retries wait 5 minutes, then double up to 6 hours, with jitter. After 8 failures of its
 own, a target stops and is reported. Three backend failures in a row pause translation
-for the whole instance. After 5 minutes, then up to an hour between probes, the worker
-sends one request. When a translation succeeds, translation resumes. Probes take turns,
-starting with the target that failed longest ago. Failed probes cost no retry while they
-back off. Once they are hourly, each failed probe costs its target one and that target's
-own retry delay, so subtitles that always fail stop after 8 each instead of probing
-forever. A long outage can stop good targets the same way. When the backend recovers,
-each of them gets one more attempt, and only failing again stops it for good. Jobs that Bazarr
+for the whole instance. Each of them costs its target an attempt, like any failure while
+translation runs. After 5 minutes, then up to an hour between probes, the worker sends
+one request. When a translation succeeds, translation resumes. Probes go to targets that
+have not failed with the backend first, then take turns, starting with the target that
+failed longest ago. Failed probes cost no retry while they back off. Once they are
+hourly, each failed probe costs its target one and that target's own retry delay, so
+subtitles that always fail stop after 8 each instead of probing forever. A long outage
+can stop good targets the same way. When the backend recovers, each of them gets one
+more attempt, and only failing again stops it for good. The worker sees a recovery only
+when a probe succeeds, so if an outage stopped every missing target, nothing is left to
+probe until new media arrives or `--forget-translation` clears one. Jobs that Bazarr
 loses before Lingarr records them also count as backend failures, so a Bazarr restart
 can pause translation until the next probe. Settled targets of media removed from Bazarr
 are forgotten.
