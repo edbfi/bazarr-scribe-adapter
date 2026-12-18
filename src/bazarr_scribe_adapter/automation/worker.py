@@ -2,6 +2,7 @@
 
 import logging
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -13,6 +14,7 @@ from bazarr_scribe_adapter.storage import budget, jobs
 
 if TYPE_CHECKING:
     import sqlite3
+    from collections.abc import Container
 
     from bazarr_scribe_adapter.automation.client import Bazarr
     from bazarr_scribe_adapter.automation.models import Item, Ref, Subtitle
@@ -22,12 +24,29 @@ logger = logging.getLogger(__name__)
 UNSENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.UnsupportedProtocol)
 
 
-def source_for(item: Item) -> Subtitle | None:
+def source_for(item: Item, scope: Container[str] | None = None) -> Subtitle | None:
+    """Pick the one subtitle to translate from. A ``None`` scope allows any audio language."""
     # Prefer the post-processed external file. Forced subtitles cover only fragments.
-    sources = [s for s in item.subtitles if not s.forced and s.language in item.audio]
+    sources = [
+        s
+        for s in item.subtitles
+        if not s.forced and s.language in item.audio and (scope is None or s.language in scope)
+    ]
     if len({s.language for s in sources}) != 1:
         return None
     return min(sources, key=lambda s: (s.path is None, s.hi, s.id))
+
+
+def plan_summary(planned: Counter[tuple[str, str]]) -> str:
+    groups: list[str] = []
+    for action in ("transcribe", "translate"):
+        counts = sorted(
+            ((count, pair) for (kind, pair), count in planned.items() if kind == action),
+            key=lambda entry: (-entry[0], entry[1]),
+        )
+        if counts:
+            groups.append(f"would {action} " + ", ".join(f"{p} {n}" for n, p in counts))
+    return " · ".join(groups) or "nothing to do"
 
 
 def failure_summary(exc: Exception) -> str:
@@ -45,6 +64,8 @@ class Worker:
     db: sqlite3.Connection
     queue: Queue = field(init=False)
     granted: bool = field(init=False, default=False)
+    # Dry-run actions by (action, language pair), summarized once per pass.
+    planned: Counter[tuple[str, str]] = field(init=False, default_factory=Counter)
 
     def __post_init__(self) -> None:
         self.queue = Queue(self.db, self.instance.name)
@@ -56,6 +77,14 @@ class Worker:
         allowed = self.instance.targets
         return [lang for lang in item.missing if not allowed or lang in allowed]
 
+    def sources(self) -> Container[str] | None:
+        # Library-wide translation is opt-in. By default translate only what
+        # the adapter may transcribe.
+        scope = self.instance.sources
+        if scope == "all":
+            return None
+        return scope or configured_languages()
+
     async def process(self, item: Item, remaining: int) -> int:
         # Reconcile queued jobs even if the item has left Wanted.
         if self.config.mode != "dry-run":
@@ -64,7 +93,7 @@ class Worker:
         targets = self.targets(item)
         if not targets or remaining <= 0:
             return 0
-        source = source_for(item)
+        source = source_for(item, self.sources())
         if source:
             return await self._translate(item, source, targets, remaining)
         if self.config.mode == "translate":
@@ -89,7 +118,8 @@ class Worker:
             if target == source.language or queued >= remaining:
                 continue
             if self.config.mode == "dry-run":
-                logger.info("%s · would translate %s → %s", label, source.language, target)
+                logger.debug("%s · would translate %s → %s", label, source.language, target)
+                self.planned["translate", f"{source.language}→{target}"] += 1
                 continue
             # A 204 acknowledges enqueue only. Persist before sending, even if the
             # connection is lost before we see the acknowledgement.
@@ -114,15 +144,20 @@ class Worker:
         ref = item.ref
         label = self.label(ref)
         now = time.time()
-        if len(item.audio) != 1 or item.audio[0] not in configured_languages():
+        # Bazarr's WhisperAI provider selects the audio stream matching the requested
+        # language, so one enabled language among several tracks is unambiguous.
+        allowed = configured_languages()
+        enabled = [language for language in item.audio if language in allowed]
+        if len(enabled) != 1:
             logger.debug("%s · no unambiguous enabled audio language", label)
             return 0
-        language = item.audio[0]
+        language = enabled[0]
         if language not in item.missing:
             logger.debug("%s · Bazarr does not request %s source subtitles", label, language)
             return 0
         if self.config.mode == "dry-run":
-            logger.info("%s · would seek %s transcription after grace", label, language)
+            logger.debug("%s · would seek %s transcription after grace", label, language)
+            self.planned["transcribe", language] += 1
             return 0
 
         # Give normal Bazarr provider searches a head start. Never hold a transaction

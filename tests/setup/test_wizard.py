@@ -141,12 +141,15 @@ def start(path: Path) -> list[str]:
     return [str(path), "private-scribe-key", "", "", "tr:tur", "y"]
 
 
-def connection(index: int, lingarr: int, *, reuse: bool = False) -> list[str]:
+def connection(
+    index: int, lingarr: int, *, reuse: bool = False, sources: tuple[str, ...] = ("",)
+) -> list[str]:
     return [
         f"alias-{index}",
         f"https://b{index}.private/prefix/",
         f"private-key-b{index}",
         "en,da",
+        *sources,
         "y",
         "https://callback.private/prefix",
         "y",
@@ -201,9 +204,9 @@ def test_multiple_instances_and_shared_translator(
         start(home)
         + connection(1, 1)
         + ["y"]
-        + connection(2, 2)
+        + connection(2, 2, sources=("ALL",))
         + ["y"]
-        + connection(3, 1, reuse=True)
+        + connection(3, 1, reuse=True, sources=("tr,all", "tr, ar,tr"))
         + ["n", "n", "APPLY"]
     )
     ui = drive(services, answers)
@@ -229,6 +232,7 @@ def test_multiple_instances_and_shared_translator(
     for number, instance in enumerate(config.instances, 1):
         assert instance.key_file.read_text().strip() == f"private-key-b{number}"
         assert instance.targets == ("en", "da")
+    assert [instance.sources for instance in config.instances] == [(), "all", ("tr", "ar")]
 
 
 @pytest.mark.parametrize("confirmation", ["", "yes", "apply", "preview"])
@@ -245,7 +249,7 @@ def test_only_explicit_apply_writes(home: Path, confirmation: str) -> None:
 def test_bad_connection_stops_without_leaking(home: Path, code: int) -> None:
     services = Services()
     services.failure = code
-    ui = drive(services, start(home) + connection(1, 1)[:4] + ["n"], expected=1)
+    ui = drive(services, start(home) + connection(1, 1)[:5] + ["n"], expected=1)
     assert ui.summary.status == "stopped" and str(code) in ui.summary.json()
     assert not services.writes and not list(home.parent.iterdir())
 
@@ -274,6 +278,7 @@ def test_existing_config_repeat_and_new_paid_budget(home: Path) -> None:
     original = home.read_bytes()
     services.writes.clear()
     repeated = [
+        "",
         "",
         "y",
         "https://callback.private/prefix",
@@ -317,7 +322,7 @@ def test_retry_replaces_the_failed_pair_only(home: Path) -> None:
         start(home)
         + connection(1, 1)
         + ["y"]
-        + connection(9, 2)[:4]
+        + connection(9, 2)[:5]
         + ["y"]
         + connection(2, 1, reuse=True)
         + ["n", "n", "APPLY"]
@@ -351,6 +356,7 @@ def test_mounted_keys_and_translate_only_keep_whisper_and_schedule(home: Path) -
         paths[1],
         "",
         "",
+        "",
         "y",
         "https://l1.private/prefix",
         paths[2],
@@ -376,7 +382,7 @@ def test_mounted_keys_and_translate_only_keep_whisper_and_schedule(home: Path) -
 def test_running_adapter_not_ready(home: Path) -> None:
     services = Services()
     services.health = 503
-    ui = drive(services, start(home) + connection(1, 1)[:7] + ["n"], expected=1)
+    ui = drive(services, start(home) + connection(1, 1)[:8] + ["n"], expected=1)
     assert "not ready" in ui.summary.json()
     assert not list(home.parent.iterdir()) and not services.writes
 

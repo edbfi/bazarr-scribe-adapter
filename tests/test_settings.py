@@ -4,6 +4,7 @@ import os
 import tempfile
 import unittest
 from contextlib import redirect_stderr
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -46,6 +47,10 @@ class SettingsTests(unittest.TestCase):
             Settings(instances=(instance,), mode="translate"),
         )
         self.assertEqual(
+            parse_settings(BAZARR + 'sources = "all"'),
+            Settings(instances=(replace(instance, sources="all"),)),
+        )
+        self.assertEqual(
             parse_settings(ACCOUNT),
             Settings(accounts=(Account("primary", Path("/keys/one"), 120),)),
         )
@@ -56,6 +61,7 @@ class SettingsTests(unittest.TestCase):
             + BUDGET
             + BAZARR
             + 'targets = ["en", "ur", "da"]\n'
+            + 'sources = ["tr", "ar"]\n'
             + ACCOUNT
             + "reserve_credits = 60\n"
             + ACCOUNT.replace("primary", "backup").replace("/one", "/two")
@@ -65,7 +71,11 @@ class SettingsTests(unittest.TestCase):
             Settings(
                 instances=(
                     Instance(
-                        "tv", "https://media.local/bazarr", Path("/keys/tv"), ("en", "ur", "da")
+                        "tv",
+                        "https://media.local/bazarr",
+                        Path("/keys/tv"),
+                        ("en", "ur", "da"),
+                        ("tr", "ar"),
                     ),
                 ),
                 accounts=(
@@ -96,6 +106,11 @@ class SettingsTests(unittest.TestCase):
             BUDGET + "unknown = true\n" + BAZARR,
             BAZARR + "targets = []",
             BAZARR + 'targets = ["en", "ur:forced"]',
+            BAZARR + "sources = []",
+            BAZARR + 'sources = "tr"',
+            BAZARR + 'sources = "ALL"',
+            BAZARR + 'sources = ["all"]',
+            BAZARR + "sources = [1]",
             BAZARR + "unknown = true",
             BAZARR.replace("https://", "https://user:password@"),
             BAZARR.replace("bazarr/", "bazarr/?key=value"),

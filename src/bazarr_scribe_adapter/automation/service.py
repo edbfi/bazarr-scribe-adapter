@@ -14,7 +14,7 @@ import httpx
 from bazarr_scribe_adapter.automation.client import Bazarr
 from bazarr_scribe_adapter.automation.models import Ref
 from bazarr_scribe_adapter.automation.queue import initialize
-from bazarr_scribe_adapter.automation.worker import UNSENT, Worker, failure_summary
+from bazarr_scribe_adapter.automation.worker import UNSENT, Worker, failure_summary, plan_summary
 from bazarr_scribe_adapter.settings import STATE_DIR
 from bazarr_scribe_adapter.storage.jobs import connect
 
@@ -59,13 +59,15 @@ async def _lead(config: Settings) -> None:
             len(config.instances),
             config.interval_seconds,
         )
+        # Default languages also scope translation sources unless set per instance.
         if (
-            config.mode == "automatic"
-            and "SCRIBE_LANGUAGES" not in os.environ
+            "SCRIBE_LANGUAGES" not in os.environ
             and config.languages is None
+            and (config.mode == "automatic" or any(not i.sources for i in config.instances))
         ):
             logger.warning(
-                "Default transcription languages enabled · restrict paid work with SCRIBE_LANGUAGES"
+                "Default languages enabled · restrict transcription and translation sources "
+                + "with SCRIBE_LANGUAGES"
             )
         with closing(connect()) as db:
             initialize(db)
@@ -147,6 +149,16 @@ async def scan(worker: Worker, kind: Kind) -> None:
                 worker.label(Ref(kind, mid)),
                 language,
             )
+    if worker.config.mode == "dry-run":
+        # One line per pass. Per-item plans are logged at DEBUG.
+        logger.info(
+            "%s · %ss · dry run · inspected %d · %s",
+            worker.instance.name,
+            kind,
+            count,
+            plan_summary(worker.planned),
+        )
+        return
     logger.debug(
         "%s · %ss · inspected %d · attempted %d", worker.instance.name, kind, count, attempts
     )

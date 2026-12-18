@@ -2,6 +2,7 @@ import os
 import tempfile
 import unittest
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from typing import override
 from unittest.mock import patch
@@ -12,7 +13,7 @@ import httpx
 from bazarr_scribe_adapter import settings
 from bazarr_scribe_adapter.automation import queue, service, worker
 from bazarr_scribe_adapter.automation.client import Bazarr
-from bazarr_scribe_adapter.settings import Instance, Settings
+from bazarr_scribe_adapter.settings import Instance, Settings, Sources
 from bazarr_scribe_adapter.storage import budget, jobs
 
 VIDEO = "/library/episode.mkv"
@@ -36,6 +37,8 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.change_during_search: bool = False
         self.lose_reply: bool = False
         self.duration: float = 2
+        self.languages: str = "tr:tur"
+        self.sources: Sources = ()
 
     @override
     async def asyncSetUp(self) -> None:
@@ -113,24 +116,38 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                 self.fail(f"unexpected {request.method} {request.url}")
 
     async def scan(self, mode: str, now: int = 1000, grace: int = 0) -> None:
-        config = Settings((INSTANCE,), mode=mode, grace_seconds=grace, limits=LIMITS)
+        instance = replace(INSTANCE, sources=self.sources)
+        config = Settings((instance,), mode=mode, grace_seconds=grace, limits=LIMITS)
         # Reopen state each time to exercise persistence across worker restarts.
         with (
             closing(jobs.connect()) as db,
-            patch.dict(os.environ, SCRIBE_LANGUAGES="tr:tur", SCRIBE_CAPTIONS="false"),
+            patch.dict(os.environ, SCRIBE_LANGUAGES=self.languages, SCRIBE_CAPTIONS="false"),
             patch.object(settings, "load_settings", return_value=config),
             patch("time.time", return_value=now),
         ):
             queue.initialize(db)
-            scanner = worker.Worker(config, INSTANCE, self.api, db)
+            scanner = worker.Worker(config, instance, self.api, db)
             await service.scan(scanner, "episode")
 
     async def test_dry_run_plans_both_paths_without_reserving_work(self) -> None:
-        with self.assertLogs(worker.logger, "INFO") as logs:
+        with self.assertLogs("bazarr_scribe_adapter", "DEBUG") as logs:
             await self.scan("dry-run")
             self.indexed = ("tr",)
             await self.scan("dry-run")
         self.assertNotIn(VIDEO, "".join(logs.output))
+        # Per-item plans stay at DEBUG. Each pass logs one summary.
+        self.assertEqual(
+            [record.getMessage() for record in logs.records if record.levelname == "INFO"],
+            [
+                "main · episodes · dry run · inspected 1 · would transcribe tr 1",
+                "main · episodes · dry run · inspected 1 · would translate tr→da 1",
+            ],
+        )
+        self.assertTrue(
+            any(
+                r.levelname == "DEBUG" and "would translate" in r.getMessage() for r in logs.records
+            )
+        )
         self.assertEqual(self.searches, 0)
         self.assertEqual(self.translations, [])
         await self.scan("translate")
@@ -201,9 +218,43 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.translations, [(SOURCE, "da")])
 
     async def test_ambiguous_or_disabled_audio_never_starts_provider_search(self) -> None:
-        for self.audio in ((), ("tr", "en"), ("en",)):
+        self.missing = ("tr", "en", "da")
+        for self.audio in ((), ("en",), ("en", "ar")):
             await self.scan("automatic")
+        self.languages = "tr:tur,en:eng"
+        self.audio = ("tr", "en")
+        await self.scan("automatic")
         self.assertEqual(self.searches, 0)
+
+    async def test_one_enabled_language_among_several_audio_tracks(self) -> None:
+        self.audio = ("ar", "tr")
+        await self.scan("automatic")
+        self.assertEqual(self.claims, [202])
+        # Another audio language's subtitle cannot become the source by default.
+        self.indexed = ("ar", "tr")
+        await self.scan("translate")
+        self.assertEqual(self.translations, [(SOURCE, "da")])
+
+    async def test_translation_sources_default_to_transcription_languages(self) -> None:
+        self.audio = ("en",)
+        self.missing = ("da",)
+        self.indexed = ("en",)
+        with self.assertLogs(service.logger, "INFO") as logs:
+            await self.scan("dry-run")
+            self.sources = ("en",)
+            await self.scan("dry-run")
+            self.audio = self.indexed = ("en", "ar")
+            self.sources = "all"
+            await self.scan("dry-run")
+        self.assertEqual(
+            [line.rpartition(" · ")[2] for line in logs.output],
+            ["nothing to do", "would translate en→da 1", "nothing to do"],
+        )
+        await self.scan("translate")
+        self.assertEqual(self.translations, [])
+        self.sources = ("ar",)
+        await self.scan("translate")
+        self.assertEqual(self.translations, [("/library/episode.ar.srt", "da")])
 
     async def test_active_grant_defers_work_then_callback_enforces_actual_duration(self) -> None:
         with closing(jobs.connect()) as db, db:

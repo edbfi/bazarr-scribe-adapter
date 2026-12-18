@@ -1,4 +1,5 @@
 import asyncio
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -30,6 +31,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             _ = key.write_text("test")
             config = settings.Settings((settings.Instance("home", "http://bazarr", key),))
             with (
+                patch.dict(os.environ),
                 patch.object(service, "STATE_DIR", state),
                 patch.object(settings, "STATE_DIR", state),
                 patch.object(service, "scan", scan),
@@ -37,7 +39,10 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertLogs(service.logger, "WARNING") as logs,
                 self.assertRaises(asyncio.CancelledError),
             ):
+                _ = os.environ.pop("SCRIBE_LANGUAGES", None)
                 await service.run(config)
         self.assertIn("RecursionError", "".join(logs.output))
+        # Default languages also scope translation sources, even in a dry run.
+        self.assertIn("Default languages enabled", "".join(logs.output))
         self.assertNotIn("private", "".join(logs.output))
         self.assertEqual(order, ["episode", "movie", "movie", "episode"])
