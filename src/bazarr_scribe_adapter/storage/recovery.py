@@ -174,7 +174,8 @@ def recheck(video_file: str, profile: Profile = DEFAULT_LEGACY_PROFILE) -> Reche
                 raise ValueError("invalid transcription record")
             duration = float(duration)
             if status == "claimed" and cached:
-                # An interrupted recheck retry: with the job lock held, serve it again.
+                # An interrupted recheck retry: with the job lock held, serve it again. If a
+                # check below refuses, the rollback leaves this to the next request.
                 restore(conn, fingerprint, profile)
                 status, reason = "success", "recheck"
             if status != "success":

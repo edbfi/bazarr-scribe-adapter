@@ -156,9 +156,10 @@ def claim(
             funding = None
             marked = (
                 status == "success"
+                and job_path == permit_key
                 and repairs.marked(conn, fingerprint, profile)
                 # Keep the mark and serve the cache while the saved primary is unavailable.
-                and repairs.primary_response(profile, fingerprint) is not None
+                and _primary_available(profile, fingerprint)
             )
             if (status == "failed" or marked) and job_path == permit_key:
                 funding = repairs.authorize(
@@ -221,6 +222,13 @@ def clear_unbilled(
         (fingerprint, profile.revision),
     )
     budget.refund(conn, key)
+
+
+def _primary_available(profile: Profile, fingerprint: str) -> bool:
+    try:
+        return repairs.primary_response(profile, fingerprint) is not None
+    except OSError:
+        return False
 
 
 def restore(conn: sqlite3.Connection, fingerprint: str, profile: Profile) -> None:

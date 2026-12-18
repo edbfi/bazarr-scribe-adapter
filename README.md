@@ -104,8 +104,9 @@ the full repair plan. The cached subtitle stays in service. Re-arm the path and 
 the subtitle again in Bazarr: the permit pays for a repair-only retry of that audio, which
 reuses saved slices whose cuts and settings match. A failed retry keeps the cached subtitle
 and the mark. After a stop mid-retry, the next request or an idle `--arm` serves it again.
-Running `--recheck` again reports the same plan. If a stopped retry already saved the
-missing slices, it publishes their subtitle offline instead. It leaves subtitles published with `--import-srt` alone.
+Running `--recheck` again reports the same plan. If a marked job's saved responses now pass,
+for example because a stopped retry saved the missing slices, it publishes their subtitle
+offline. `--recheck` leaves subtitles published with `--import-srt` alone.
 
 | Command | Effect |
 | --- | --- |

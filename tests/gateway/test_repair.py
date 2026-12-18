@@ -346,7 +346,12 @@ class RepairTests(GatewayCase):
         self.assertEqual(self.asr(AUDIO).text, delivered)
         jobs.arm(VIDEO, 30)
         with closing(jobs.connect()) as conn:
-            _ = jobs.claim(conn, FINGERPRINT, VIDEO, 30.0, TURKISH)
+            claimed = jobs.claim(conn, FINGERPRINT, VIDEO, 30.0, TURKISH)
+            self.assertEqual(claimed, jobs.Claim(202, repair=True, recheck=True))
+            # Automatic searches may replay the kept subtitle meanwhile.
+            limits = budget.Limits(60, 600, 600)
+            key = TURKISH.permit_key(VIDEO)
+            self.assertTrue(budget.eligible(conn, key, limits, time.time()))
         # So does re-arming while idle, which also issues a fresh permit for the next retry.
         with self.assertRaisesRegex(ValueError, "already used"), jobs.exclusive_job():
             jobs.arm(VIDEO, 30)

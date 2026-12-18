@@ -282,14 +282,6 @@ def _repair_slice(
     raise TimingFault("Timing repair did not produce valid timing")
 
 
-class Uncovered(TimingFault):
-    """Saved slices leave these planned windows without a valid repair."""
-
-    def __init__(self, windows: list[Window]) -> None:
-        super().__init__("Saved repairs do not cover every timing fault")
-        self.windows: list[Window] = windows
-
-
 def _bounds(window: Window, duration: float) -> tuple[int, int]:
     """Return the samples a repair must span: the window's interior."""
     need_first = max(0, math.floor(window.left[1] * pcm.SAMPLE_RATE))
@@ -394,7 +386,7 @@ def rebuild(
     pieces = list(valid.values())
     chosen, missing = _cover(pieces, windows, duration)
     if missing:
-        raise Uncovered(missing)
+        raise TimingFault("Saved repairs do not cover every timing fault")
     for piece in pieces:
         if all(other.end <= piece.first or piece.end <= other.first for other in chosen):
             chosen.append(piece)
