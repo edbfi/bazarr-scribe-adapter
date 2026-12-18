@@ -37,7 +37,8 @@ ANY_PAIR = ("*", "*")
 IN_FLIGHT: tuple[State, ...] = ("queued", "running")
 # Give up on an item after this many failures of its own. Library-wide failures, such as
 # a translation backend outage, pause every item through the breaker instead. Once it is
-# open they cost no attempt, so a long outage cannot run targets out and leave none to probe.
+# open they cost no attempt, and they stop an item only while Lingarr shows the backend
+# working, so no outage can run targets out and leave none to probe.
 MAX_ATTEMPTS = 8
 # Bazarr enqueues before it acknowledges, but allow it a moment before calling a job lost.
 SETTLE_SECONDS = 120
@@ -476,10 +477,11 @@ class Lifecycle:
             for row in self.rows()
             if row.state in (*IN_FLIGHT, "translated") and row.sent_at <= seen.at
         ]
-        if any(
+        confirmed = any(
             request is not None and request.status == "Completed" and row.state != "translated"
             for row, request in matched
-        ):
+        )
+        if confirmed:
             # A pass does not show which outcome came last. A translation proves the backend
             # works, so every failure beside it is its own subtitle's.
             self.success()
@@ -496,7 +498,7 @@ class Lifecycle:
                     sources[source] -= 1
                     jobs[row.pair] -= 1
             if request is not None:
-                self._observed(row, request, now, start)
+                self._observed(row, request, now, start, self._worked(row, seen, confirmed))
             elif row.state == "translated":
                 self._waiting_for_index(row, now)
             else:
@@ -530,7 +532,8 @@ class Lifecycle:
                 else:
                     # Bazarr lost the job, or it failed before Lingarr recorded it: against an
                     # unreachable Lingarr, or one Bazarr cannot reach although the adapter can.
-                    self._backend(row, now, UNREACHABLE if seen.requests is None else LOST, start)
+                    reason = UNREACHABLE if seen.requests is None else LOST
+                    self._backend(row, now, reason, start, self._worked(row, seen, confirmed))
 
     @staticmethod
     def _same(row: Translation, request: Request) -> bool:
@@ -551,7 +554,9 @@ class Lifecycle:
                 return request
         return None
 
-    def _observed(self, row: Translation, request: Request, now: float, start: Breaker) -> None:
+    def _observed(
+        self, row: Translation, request: Request, now: float, start: Breaker, worked: bool
+    ) -> None:
         status = request.status
         if status in ACTIVE:
             # Pin the request, even an older one adopted here, so its outcome is read later.
@@ -576,21 +581,36 @@ class Lifecycle:
                 case "permanent":
                     self._fail(row, now, "no Lingarr service supports this language pair")
                 case "backend":
-                    self._backend(row, now, SERVICES_FAILED, start)
+                    self._backend(row, now, SERVICES_FAILED, start, worked)
                 case "item":
                     self._retry(row, now, "failed in Lingarr", count=True)
 
-    def _backend(self, row: Translation, now: float, reason: str, start: Breaker) -> None:
+    @staticmethod
+    def _worked(row: Translation, seen: Observation, confirmed: bool) -> bool:
+        """Whether the backend translated something while this row was out.
+
+        That is a translation confirmed in this pass, or a Lingarr request sent after
+        this row that completed.
+        """
+        return confirmed or any(
+            request.status == "Completed" and request.id > row.lingarr_id
+            for request in seen.requests or ()
+        )
+
+    def _backend(
+        self, row: Translation, now: float, reason: str, start: Breaker, worked: bool
+    ) -> None:
         """Retry after a failure that may be the backend's, and count it for the breaker.
 
         ``start`` is the breaker as the pass found it.
         """
         self.failure(now, reason)
-        # While other requests succeed, the failure is this subtitle's, even one that opens
-        # the breaker, so subtitles that always fail stop. Once it is open, failures are the
-        # outage's and cost nothing: the breaker sends at most one probe an hour, taking
-        # turns, and a target the outage cannot stop is still there to see the recovery.
-        self._retry(row, now, reason, count=start.state == "closed")
+        # While the breaker is closed, the failure costs an attempt, even one that opens it.
+        # Once it is open, failures are the outage's and cost nothing: the breaker sends at
+        # most one probe an hour, taking turns. A target stops only while the backend is seen
+        # working, so the failure is the subtitle's. Otherwise it waits for the breaker, and
+        # is still there to see the recovery.
+        self._retry(row, now, reason, count=start.state == "closed", final=worked)
 
     def _waiting_for_index(self, row: Translation, now: float) -> None:
         if now - row.changed_at >= INDEX_SECONDS:
@@ -603,9 +623,10 @@ class Lifecycle:
         reason: str,
         *,
         count: bool = False,
+        final: bool = True,
     ) -> None:
         row = replace(row, attempts=row.attempts + count, changed_at=now)
-        if row.attempts >= MAX_ATTEMPTS:
+        if row.attempts >= MAX_ATTEMPTS and final:
             self._fail(row, now, f"gave up after {row.attempts} attempts · {reason}")
             return
         # Backend failures wait for the breaker, not for a per-item delay.
@@ -673,7 +694,8 @@ class Lifecycle:
             self._save(replace(breaker, failures=failures, reason=reason))
             return
         opens = breaker.opens + 1
-        wait = backoff.delay(opens, backoff.PROBE_BASE, backoff.PROBE_CAP)
+        # One probe at a time needs no spread, and the cap holds them to one an hour.
+        wait = backoff.ceiling(opens, backoff.PROBE_BASE, backoff.PROBE_CAP)
         self._save(Breaker("open", failures, opens, now + wait, reason))
         logger.warning(
             "%s · translation backend failing · %s · translations paused · next probe in %dm",

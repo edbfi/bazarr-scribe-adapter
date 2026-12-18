@@ -286,12 +286,14 @@ class Worker:
         item, source, target, failed_at = self.fallback
         if not due(self.lifecycle.get(item.ref, target), now):
             return
-        # The other media kind's scan probes its older target. One that no scan can send,
-        # such as one with incomplete metadata, holds the probe for one interval.
+        # The other media kind's scan probes its older target, or, on alternate probes, any
+        # target it has that has not failed with the backend, which this scan cannot see.
+        # Two intervals hold a full scan of the other kind. Then this target probes, so one
+        # that no scan can send, such as one with incomplete metadata, never blocks it.
+        turn = ("movie", "episode")[self.lifecycle.breaker().opens % 2]
         if (
-            self.lifecycle.others_first(now, item.ref.kind, failed_at)
-            and now - self.lifecycle.deferred(now) < self.config.interval_seconds
-        ):
+            item.ref.kind != turn or self.lifecycle.others_first(now, item.ref.kind, failed_at)
+        ) and now - self.lifecycle.deferred(now) < 2 * self.config.interval_seconds:
             return
         if self.lifecycle.admit(now):
             await self._dispatch(item, source, target, now)
@@ -320,10 +322,18 @@ class Worker:
                     failure_summary(exc),
                 )
                 return
+            code = exc.response.status_code
+            if code == 429:
+                # Bazarr queued nothing and asks for time. That is no fault of the target.
+                self.lifecycle.restore(ref, target, previous)
+                self.capacity = 0
+                logger.warning("%s · %s translation deferred · HTTP 429", label, target)
+                return
             # Bazarr checks the request before it queues anything.
-            self.lifecycle.refused(
-                ref, target, now, f"Bazarr refused it with {exc.response.status_code}"
-            )
+            self.lifecycle.refused(ref, target, now, f"Bazarr refused it with {code}")
+            if self.lifecycle.breaker().state != "closed":
+                # A refused probe leaves nothing in flight. Probe again next pass, not now.
+                self.capacity = 0
         except (httpx.HTTPError, ValueError) as exc:
             # Bazarr drops an identical request while one is queued, so the next
             # pass can safely send it again if its queue does not show it.

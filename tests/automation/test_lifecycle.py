@@ -268,6 +268,49 @@ class LifecycleTests(unittest.TestCase):
         self.rows.success()
         self.assertEqual([(r.state, r.ready_at) for r in self.rows.rows()], [("retry", 0)] * 2)
 
+    def test_the_failures_that_open_the_breaker_stop_no_target_without_a_translation(
+        self,
+    ) -> None:
+        error = "All configured batch translation services failed."
+        for item in (EPISODE, MOVIE):
+            self.send(item, 100)
+        _ = self.db.execute("UPDATE translations SET attempts=?", (lifecycle.MAX_ATTEMPTS - 1,))
+        self.rows.failure(0, "down")
+        failed = [
+            replace(running(1, EPISODE), status="Failed", error=error),
+            replace(running(2, MOVIE), status="Failed", error=error),
+        ]
+        self.rows.settle(Observation(Counter(), failed, 0, 1000), 1000)
+        # Each paid its last attempt, but nothing shows the backend working, so both wait
+        # for the probe instead of leaving none to see the recovery.
+        self.assertEqual(self.rows.breaker().state, "open")
+        self.assertEqual(
+            [(r.state, r.attempts) for r in self.rows.rows()],
+            [("retry", lifecycle.MAX_ATTEMPTS)] * 2,
+        )
+        self.assertIsNone(self.rows.admit(10_000, self.rows.get(EPISODE.ref, "da")))
+        # A translation Lingarr completed after them shows the subtitle failed, not the backend.
+        _ = self.db.execute("DELETE FROM breakers")
+        for item in (EPISODE, MOVIE):
+            self.send(item, 20_000)
+        _ = self.db.execute("UPDATE translations SET attempts=?", (lifecycle.MAX_ATTEMPTS - 1,))
+        later = Request(5, "Completed", "Episode", "en", "other", None)
+        failed = [replace(r, id=r.id + 2) for r in failed]
+        self.rows.settle(Observation(Counter(), [later, *failed], 0, 21_000), 21_000)
+        self.assertEqual([r.state for r in self.rows.rows()], ["failed"] * 2)
+
+    def test_probes_wait_without_jitter_up_to_a_full_hour(self) -> None:
+        waits: list[float] = []
+        with patch("random.random", return_value=0.0):
+            for _ in range(lifecycle.BREAKER_THRESHOLD):
+                self.rows.failure(0, "down")
+            for _ in range(5):
+                now = self.rows.breaker().ready_at
+                self.assertTrue(self.rows.admit(now))
+                self.rows.failure(now, "down")
+                waits.append(self.rows.breaker().ready_at - now)
+        self.assertEqual(waits, [600, 1200, 2400, 3600, 3600])
+
     def test_subtitles_that_always_fail_stop_while_other_translations_succeed(self) -> None:
         error = "All configured batch translation services failed."
         now = 0.0

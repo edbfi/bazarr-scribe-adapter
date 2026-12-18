@@ -11,8 +11,12 @@ PROBE_BASE = 300.0
 PROBE_CAP = 3600.0
 
 
+def ceiling(attempt: int, base: float, cap: float) -> float:
+    """Longest wait before retry number ``attempt`` (1 for the first retry)."""
+    return min(cap, math.ldexp(base, min(max(attempt - 1, 0), 32)))
+
+
 def delay(attempt: int, base: float, cap: float) -> float:
-    """Wait before retry number ``attempt`` (1 for the first retry)."""
-    ceiling = min(cap, math.ldexp(base, min(max(attempt - 1, 0), 32)))
+    """Wait before retry number ``attempt``, up to a quarter shorter."""
     # Spread retries so a recovered backend is not hit by the whole backlog at once.
-    return ceiling * (0.75 + 0.25 * random.random())
+    return ceiling(attempt, base, cap) * (0.75 + 0.25 * random.random())
