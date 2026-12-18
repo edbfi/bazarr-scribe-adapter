@@ -78,8 +78,9 @@ physical limits that do not depend on the language: spoken characters per second
 runs of zero-length words and implausibly long words. When a check fails, the adapter
 cuts the audio at quiet points around the failure, transcribes only those slices again
 and splices them in. Each slice is at most 60 seconds. If a slice still fails, the
-adapter retries it at `temperature=0.2` and then with `scribe_v2`. Clean episodes cost
-nothing extra.
+adapter retries it at `temperature=0.2` and then with `scribe_v2`. A slice that comes
+back otherwise valid but empty is rejected only if the original transcript had a normally
+timed, confident word in it. Clean episodes cost nothing extra.
 
 Each repair window is limited to the smaller of 10 minutes and a third of the episode.
 Together the windows may cover 10% of the episode, or one full window if that is more.

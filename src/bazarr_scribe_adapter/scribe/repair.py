@@ -16,9 +16,9 @@ from bazarr_scribe_adapter.scribe.spans import (
     TimingFault,
     Window,
     faults,
-    mistimed,
     plan,
     spoken,
+    suspicious,
 )
 from bazarr_scribe_adapter.scribe.transcript import parse_tokens, parse_words
 
@@ -68,8 +68,8 @@ def accept(
 ) -> bool:
     """Check a slice response against the same invariants as a whole transcript.
 
-    When the original transcript had speech in the slice, an empty response is rejected
-    rather than allowed to erase that dialogue.
+    When the original transcript had confident speech in the slice, an empty response is
+    rejected rather than allowed to erase that dialogue.
     """
     try:
         words = spoken(parse_tokens(transcript, (end - first) / pcm.SAMPLE_RATE, profile))
@@ -81,9 +81,13 @@ def accept(
 
 
 def credible(words: Sequence[Word]) -> list[Word]:
-    """Normally timed words, however confident. Collapsed ones may be hallucinations."""
+    """Words that are normally timed, confident and outside every hard fault.
+
+    A hallucination loop can end in a few normally timed words that score poorly. The
+    planner already treats those as suspicious, so they do not count as speech either.
+    """
     bad = faults(words)
-    return [w for index, w in enumerate(words) if index not in bad and not mistimed(w)]
+    return [w for index, w in enumerate(words) if index not in bad and not suspicious(w)]
 
 
 def had_speech(words: Sequence[Word], first: int, end: int, duration: float) -> bool:
