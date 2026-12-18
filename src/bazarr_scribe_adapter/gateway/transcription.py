@@ -13,7 +13,13 @@ from bazarr_scribe_adapter.scribe.rendering import render_srt
 from bazarr_scribe_adapter.scribe.repair import repair
 from bazarr_scribe_adapter.scribe.validation import validate_srt
 from bazarr_scribe_adapter.storage import repairs
-from bazarr_scribe_adapter.storage.jobs import claim, clear_unbilled, connect, settle
+from bazarr_scribe_adapter.storage.jobs import (
+    claim,
+    clear_unbilled,
+    connect,
+    keep_delivered,
+    settle,
+)
 from bazarr_scribe_adapter.storage.recovery import require_review_evidence
 
 if TYPE_CHECKING:
@@ -98,7 +104,10 @@ def process_audio(
                 return Response("", status_code=503)
             # Saved responses stay reusable. A fresh authorization retries repair only.
             logger.warning("Timing repair not submitted · %s", error)
-            settle(conn, fingerprint, profile, None)
+            if claimed.recheck:
+                keep_delivered(conn, fingerprint, profile)
+            else:
+                settle(conn, fingerprint, profile, None)
             return Response("", status_code=503)
         except Exception as error:
             try:
@@ -111,6 +120,10 @@ def process_audio(
             # ScribeError messages are short and safe. Other errors may carry private detail.
             detail = str(error) if isinstance(error, ScribeError) else type(error).__name__
             logger.warning("Audio %s · %s", fingerprint[:12], detail)
+            if claimed.recheck:
+                logger.warning("Audio %s · cached subtitle kept", fingerprint[:12])
+                keep_delivered(conn, fingerprint, profile)
+                return Response("", status_code=502)
             with conn:
                 repairs.block(conn, fingerprint, profile, type(error).__name__)
             settle(conn, fingerprint, profile, None)

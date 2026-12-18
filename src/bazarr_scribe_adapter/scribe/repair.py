@@ -4,8 +4,10 @@ Every paid slice is recorded by a ledger before it is sent and saved before it i
 Saved slices are reused, so a retry or an offline re-render never pays for them again.
 """
 
+import heapq
 import logging
 import math
+from collections import defaultdict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, TypeGuard, cast
 
@@ -280,23 +282,75 @@ def _repair_slice(
     raise TimingFault("Timing repair did not produce valid timing")
 
 
-def _covers(pieces: Sequence[Piece], window: Window, duration: float) -> bool:
-    """Check that one contiguous run of pieces spans the window's interior."""
+def _bounds(window: Window, duration: float) -> tuple[int, int]:
+    """Return the samples a repair must span: the window's interior."""
     need_first = max(0, math.floor(window.left[1] * pcm.SAMPLE_RATE))
     audio_end = round(duration * pcm.SAMPLE_RATE)
     need_end = (
         audio_end if window.right[0] >= duration else math.ceil(window.right[0] * pcm.SAMPLE_RATE)
     )
-    need_end = min(audio_end, need_end)
-    run: tuple[int, int] | None = None
-    for piece in sorted(pieces, key=lambda item: item.first):
-        if run is not None and piece.first == run[1]:
-            run = (run[0], piece.end)
+    return need_first, min(audio_end, need_end)
+
+
+def _reach(
+    ends: Mapping[int, list[Piece]],
+    pieces: Sequence[Piece],
+    starts: Mapping[int, list[Piece]],
+    need_first: int,
+    need_end: int,
+) -> dict[int, list[Piece]]:
+    """Return every sample a run spanning ``need_first`` can reach, with its pieces.
+
+    A run continues from one of ``ends`` or starts at or after it, by ``need_first``.
+    """
+    reached: dict[int, list[Piece]] = {}
+    queue: list[int] = []
+
+    def visit(sample: int, chosen: list[Piece]) -> None:
+        if sample not in reached:
+            reached[sample] = chosen
+            heapq.heappush(queue, sample)
+
+    for frontier, chosen in ends.items():
+        visit(frontier, chosen)
+        for piece in pieces:
+            if frontier <= piece.first <= need_first and piece.end not in reached:
+                visit(piece.end, [*chosen, piece])
+    while queue:
+        sample = heapq.heappop(queue)
+        if sample < need_end:
+            for piece in starts.get(sample, []):
+                if piece.end not in reached:
+                    visit(piece.end, [*reached[sample], piece])
+    return reached
+
+
+def _cover(
+    pieces: Sequence[Piece], windows: Sequence[Window], duration: float
+) -> tuple[list[Piece], list[Window]]:
+    """Choose non-overlapping pieces so that a contiguous run spans every window.
+
+    Windows are taken in time order. After each one, every sample where a covering run can
+    end is kept, because a run that ends later may already span the next window. A run may
+    continue from there or a new one may start at or after it. Any covering choice is
+    valid; earlier listed pieces are tried first. Returns the chosen pieces and the windows
+    no run can span.
+    """
+    starts: defaultdict[int, list[Piece]] = defaultdict(list)
+    for piece in pieces:
+        starts[piece.first].append(piece)
+    # Where the last run ends, and the pieces chosen to get there.
+    ends: dict[int, list[Piece]] = {0: []}
+    missing: list[Window] = []
+    for window in sorted(windows, key=lambda item: item.left):
+        need_first, need_end = _bounds(window, duration)
+        reached = _reach(ends, pieces, starts, need_first, need_end)
+        covered = {sample: chosen for sample, chosen in reached.items() if sample >= need_end}
+        if covered:
+            ends = covered
         else:
-            run = (piece.first, piece.end)
-        if run[0] <= need_first and run[1] >= need_end:
-            return True
-    return False
+            missing.append(window)
+    return next(iter(ends.values())), missing
 
 
 def rebuild(
@@ -307,21 +361,33 @@ def rebuild(
 ) -> object:
     """Offline: splice saved slices, taking the first valid response per slice in ladder order.
 
-    Every planned repair window must be covered by valid saved slices.
+    ``saved`` is in request order. Each planned window must be spanned by valid slices from
+    any mix of plans, so a window widened by a newer detector can use its own repair. Slices
+    from later plans are tried first. Other valid slices that overlap nothing chosen are
+    spliced in as well.
     """
     words = spoken(parse_words(transcript, duration, profile))
     windows = plan(words, duration)
     words = credible(words)
-    chosen: list[Piece] = []
-    for first, end, path in saved:
-        if any(piece.first < end and first < piece.end for piece in chosen):
+    requests = list(saved)
+    latest = {(first, end): index for index, (first, end, _) in enumerate(requests)}
+    # The sort is stable, so responses for the same slice keep their ladder order.
+    requests.sort(key=lambda request: -latest[request[0], request[1]])
+    valid: dict[tuple[int, int], Piece] = {}
+    for first, end, path in requests:
+        if (first, end) in valid:
             continue
         try:
             response = load_response(path)
         except ScribeError:
             continue
         if accept(response, first, end, profile, speech=had_speech(words, first, end, duration)):
-            chosen.append(Piece(first, end, cast("Mapping[str, object]", response)))
-    if not all(_covers(chosen, window, duration) for window in windows):
+            valid[first, end] = Piece(first, end, cast("Mapping[str, object]", response))
+    pieces = list(valid.values())
+    chosen, missing = _cover(pieces, windows, duration)
+    if missing:
         raise TimingFault("Saved repairs do not cover every timing fault")
+    for piece in pieces:
+        if all(other.end <= piece.first or piece.end <= other.first for other in chosen):
+            chosen.append(piece)
     return splice(transcript, chosen, duration)

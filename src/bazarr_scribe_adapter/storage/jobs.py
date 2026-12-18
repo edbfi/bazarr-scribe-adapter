@@ -71,12 +71,22 @@ def arm(path: str, max_seconds: float, profile: Profile = DEFAULT_LEGACY_PROFILE
             rows = cast(
                 "list[tuple[str]]",
                 conn.execute(
-                    "UPDATE jobs SET status = 'failed' WHERE path_hash = ? AND revision = ? AND status = 'claimed' RETURNING fingerprint",
+                    "UPDATE jobs SET status = 'failed' WHERE path_hash = ? AND revision = ? AND status = 'claimed' AND srt IS NULL RETURNING fingerprint",
                     (key, profile.revision),
                 ).fetchall(),
             )
             for (fingerprint,) in rows:
                 repairs.block(conn, fingerprint, profile, "interrupted")
+            # A repair of a delivered subtitle kept it. Serve it again and keep the mark.
+            rows = cast(
+                "list[tuple[str]]",
+                conn.execute(
+                    "SELECT fingerprint FROM jobs WHERE path_hash = ? AND revision = ? AND status = 'claimed' AND srt IS NOT NULL",
+                    (key, profile.revision),
+                ).fetchall(),
+            )
+            for (fingerprint,) in rows:
+                restore(conn, fingerprint, profile)
         permit = conn.execute(
             """
             INSERT INTO permits (path_hash, expires, max_seconds) VALUES (?, ?, ?)
@@ -90,6 +100,12 @@ def arm(path: str, max_seconds: float, profile: Profile = DEFAULT_LEGACY_PROFILE
                 AND EXISTS (
                     SELECT 1 FROM jobs WHERE path_hash = excluded.path_hash AND status = 'failed'
                 )
+            ) OR EXISTS (
+                -- So does re-arming a delivered job that a recheck marked for repair.
+                SELECT 1 FROM jobs JOIN repair_blocks AS b
+                  ON b.fingerprint = jobs.fingerprint AND b.revision = jobs.revision
+                WHERE jobs.path_hash = excluded.path_hash AND jobs.status = 'success'
+                  AND b.reason = 'recheck'
             )
             """,
             (key, time.time() + 86400, max_seconds),
@@ -106,6 +122,8 @@ class Claim:
     repair: bool = False
     # Automatic grants are metered by the daily and monthly limits. Operator permits are not.
     metered: bool = False
+    # A repair of a delivered subtitle, which stays cached if the repair fails.
+    recheck: bool = False
 
 
 def claim(
@@ -129,9 +147,21 @@ def claim(
         )
         if row is not None:
             status, srt, job_path = row
+            if status == "claimed" and srt is not None:
+                # Only a recheck retry keeps its subtitle while claimed. The gateway holds the
+                # job lock, so this one was interrupted: serve it again, still marked.
+                restore(conn, fingerprint, profile)
+                status = "success"
             # Only the path that paid for the rejected transcript may authorize its repair.
             funding = None
-            if status == "failed" and job_path == permit_key:
+            marked = (
+                status == "success"
+                and job_path == permit_key
+                and repairs.marked(conn, fingerprint, profile)
+                # Keep the mark and serve the cache while the saved primary is unavailable.
+                and _primary_available(profile, fingerprint)
+            )
+            if (status == "failed" or marked) and job_path == permit_key:
                 funding = repairs.authorize(
                     conn, fingerprint, profile, permit_key, duration, time.time()
                 )
@@ -140,7 +170,7 @@ def claim(
                     "UPDATE jobs SET status = 'claimed' WHERE fingerprint = ? AND revision = ?",
                     (fingerprint, profile.revision),
                 )
-                return Claim(202, repair=True, metered=funding == "grant")
+                return Claim(202, repair=True, metered=funding == "grant", recheck=marked)
             budget.revoke(conn, permit_key)
             if status != "success":
                 return Claim(409)
@@ -148,14 +178,19 @@ def claim(
                 raise sqlite3.DatabaseError("cached subtitle is missing")
             return Claim(200, srt)
 
-        # A permit re-armed for a rejected job pays for repairs of that audio only.
+        # A permit re-armed for a rejected or marked job pays for repairs of that audio only.
         permit = conn.execute(
             """
             UPDATE permits SET claimed = 1
             WHERE path_hash = ? AND expires >= ? AND max_seconds >= ? AND claimed = 0
               AND NOT EXISTS (SELECT 1 FROM jobs WHERE path_hash = ? AND status = 'failed')
+              AND NOT EXISTS (
+                SELECT 1 FROM jobs JOIN repair_blocks AS b
+                  ON b.fingerprint = jobs.fingerprint AND b.revision = jobs.revision
+                WHERE jobs.path_hash = ? AND b.reason = 'recheck'
+              )
             """,
-            (permit_key, time.time(), duration, permit_key),
+            (permit_key, time.time(), duration, permit_key, permit_key),
         )
         if not permit.rowcount:
             config = settings.load_settings()
@@ -187,6 +222,28 @@ def clear_unbilled(
         (fingerprint, profile.revision),
     )
     budget.refund(conn, key)
+
+
+def _primary_available(profile: Profile, fingerprint: str) -> bool:
+    try:
+        return repairs.primary_response(profile, fingerprint) is not None
+    except OSError:
+        return False
+
+
+def restore(conn: sqlite3.Connection, fingerprint: str, profile: Profile) -> None:
+    """Serve a rechecked job's cached subtitle again, still marked, in the caller's transaction."""
+    _ = conn.execute(
+        "UPDATE jobs SET status = 'success' WHERE fingerprint = ? AND revision = ?",
+        (fingerprint, profile.revision),
+    )
+    repairs.block(conn, fingerprint, profile, "recheck")
+
+
+def keep_delivered(conn: sqlite3.Connection, fingerprint: str, profile: Profile) -> None:
+    """Serve the cached subtitle again after a failed repair, still marked for repair."""
+    with conn:
+        restore(conn, fingerprint, profile)
 
 
 def settle(conn: sqlite3.Connection, fingerprint: str, profile: Profile, srt: str | None) -> None:

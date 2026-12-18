@@ -60,7 +60,9 @@ def _state(conn: sqlite3.Connection, key: str, now: float) -> str | None:
         conn.execute(
             """
             SELECT (claimed = 1 OR expires < ?) AND EXISTS (
-                SELECT 1 FROM jobs WHERE path_hash = ? AND status = 'success'
+                -- A claimed job that keeps its subtitle is an interrupted recheck retry.
+                SELECT 1 FROM jobs WHERE path_hash = ?
+                  AND (status = 'success' OR (status = 'claimed' AND srt IS NOT NULL))
             ),
             (claimed = 1 OR expires < ?) AND NOT EXISTS (
                 SELECT 1 FROM jobs WHERE path_hash = ? AND status != 'failed'
