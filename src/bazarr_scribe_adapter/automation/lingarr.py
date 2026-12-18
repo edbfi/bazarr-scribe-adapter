@@ -1,9 +1,9 @@
 """Read Lingarr's translation requests. The worker never submits content to Lingarr."""
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
-from bazarr_scribe_adapter.automation.models import digest, is_row, rows
+from bazarr_scribe_adapter.automation.models import decode, digest, is_row, rows
 
 if TYPE_CHECKING:
     import httpx
@@ -28,11 +28,7 @@ def _json(response: httpx.Response) -> object:
     _ = response.raise_for_status()
     if response.status_code != 200:
         raise ValueError("unexpected Lingarr response")
-    try:
-        return cast("object", response.json())
-    except ValueError:
-        # Decoding errors carry the body. Keep it out of anything that logs them.
-        raise ValueError("invalid Lingarr response") from None
+    return decode(response)
 
 
 def _request(row: object) -> Request | None:

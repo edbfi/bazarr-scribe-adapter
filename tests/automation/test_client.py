@@ -7,7 +7,7 @@ from bazarr_scribe_adapter.automation import models
 from bazarr_scribe_adapter.automation.client import Bazarr
 from bazarr_scribe_adapter.automation.lifecycle import classify
 from bazarr_scribe_adapter.automation.lingarr import Lingarr, Request
-from bazarr_scribe_adapter.automation.models import Item, Ref, Subtitle
+from bazarr_scribe_adapter.automation.models import Item, Ref, Subtitle, digest
 
 EPISODE = Ref("episode", 456, 123)
 MOVIE = Ref("movie", 42)
@@ -202,14 +202,15 @@ class BazarrTests(unittest.IsolatedAsyncioTestCase):
                     names = [
                         ("Translating from TR to DA using Lingarr", "pending"),
                         ("Extracting and translating from TR to EN", "running"),
-                        ("Translating from TR to DA using Lingarr", "running"),
+                        ("Translating from TR to DA using Lingarr", "running", "/tv/e.tr.srt"),
                         # Bazarr renames finished jobs, failed or not.
                         ("Translated from TR to UR using Lingarr", "failed"),
                         ("Translating from TR to UR using Lingarr", "completed"),
                         ("Searching missing subtitles", "running"),
                     ]
                     data = [
-                        {"job_name": n, "status": s, "job_id": i} for i, (n, s) in enumerate(names)
+                        {"job_name": n, "status": s, "job_id": i, "progress_message": m}
+                        for i, (n, s, m) in enumerate((*job, None)[:3] for job in names)
                     ]
                     return httpx.Response(200, json={"data": data})
                 case "/api/providers":
@@ -237,9 +238,10 @@ class BazarrTests(unittest.IsolatedAsyncioTestCase):
             base_url="http://test/api/", transport=httpx.MockTransport(reply)
         ) as client:
             api = Bazarr(client)
-            pairs, statuses = await api.translation_jobs()
+            pairs, statuses, sources = await api.translation_jobs()
             self.assertEqual(dict(pairs), {("tr", "da"): 2, ("tr", "en"): 1})
             self.assertEqual(dict(statuses), {"pending": 1, "running": 2})
+            self.assertEqual(dict(sources), {digest("/tv/e.tr.srt"): 1})
             self.assertEqual(
                 await api.provider_status("whisperai"), ("ConnectionError", "in 4 minutes")
             )
@@ -261,7 +263,7 @@ class BazarrTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError) as caught:
                 _ = await api.translator()
             self.assertNotIn("secret", repr(caught.exception.args))
-            self.assertIsNone(caught.exception.__cause__)
+            self.assertIsNone(caught.exception.__context__)
 
 
 class LingarrTests(unittest.IsolatedAsyncioTestCase):

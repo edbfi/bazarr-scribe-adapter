@@ -137,6 +137,8 @@ class Observation:
     at: float = 0
     # Bazarr translation jobs of any origin by status, "pending" or "running".
     queue: Counter[str] = field(default_factory=Counter[str])
+    # Digests of the source paths running Bazarr jobs report.
+    sources: Counter[str] = field(default_factory=Counter[str])
 
     @property
     def newest(self) -> int:
@@ -217,12 +219,15 @@ class Lifecycle:
     def busy(self, seen: Observation) -> int:
         """Translations queued or running for this instance, of any origin."""
         ours = sum(row.state in IN_FLIGHT for row in self.rows())
-        queue = seen.queue
         # A running Bazarr job is also active in Lingarr once its content arrives there.
-        # Only Bazarr sends content requests, so those are the overlap.
-        sent = sum(r.status in ("Pending", "InProgress") for r in seen.requests or ())
-        both = min(queue["running"], sent)
-        return max(ours, queue.total() + (seen.active or 0) - both)
+        # Both report the same source path, so only matching pairs are the same work.
+        sent = Counter(
+            r.source_file
+            for r in seen.requests or ()
+            if r.source_file and r.status in ("Pending", "InProgress")
+        )
+        both = (seen.sources & sent).total()
+        return max(ours, seen.queue.total() + (seen.active or 0) - both)
 
     def others_due(self, now: float, kind: Kind) -> bool:
         """Whether a target of the other media kind is due for a retry."""
@@ -369,6 +374,10 @@ class Lifecycle:
                     row.state in IN_FLIGHT and row.source_file is None
                 ):
                     continue
+                request = self._match(row, seen) if row.state in IN_FLIGHT else None
+                if request is not None and request.status in ("Pending", "InProgress"):
+                    # Its outcome is still evidence for the breaker. It settles first.
+                    continue
                 if row.language not in subtitles:
                     # Bazarr no longer wants this target. Let a request in flight finish.
                     if row.state not in IN_FLIGHT:
@@ -377,7 +386,6 @@ class Lifecycle:
                 self._delete(row)
                 indexed.append(row.language)
                 # A row already `translated` was credited when Lingarr completed it.
-                request = self._match(row, seen) if row.state in IN_FLIGHT else None
                 delivered |= request is not None and request.status == "Completed"
         if delivered:
             self.success()
@@ -443,11 +451,13 @@ class Lifecycle:
                 unmatched.append(row)
         # Bazarr runs its queue in order, so the jobs still queued are the newest requests.
         for row in sorted(unmatched, key=lambda row: row.sent_at, reverse=True):
-            pairs = (row.pair, ANY_PAIR) if seen.at - row.sent_at < QUEUE_SECONDS else ()
-            for pair in pairs:
-                if jobs[pair] > 0:
-                    jobs[pair] -= 1
-                    break
+            covered = [pair for pair in (row.pair, ANY_PAIR) if jobs[pair] > 0]
+            if covered and seen.at - row.sent_at < QUEUE_SECONDS:
+                jobs[covered[0]] -= 1
+            elif covered:
+                # A job of its pair may still be this request behind a long queue. Bazarr
+                # drops an identical job, so sending it again is free and costs no attempt.
+                self._retry(row, now, "unconfirmed in Bazarr's queue")
             else:
                 # Give Bazarr a moment before calling a request lost.
                 if seen.at - row.sent_at < SETTLE_SECONDS:
@@ -501,17 +511,20 @@ class Lifecycle:
                 case "permanent":
                     self._fail(row, now, "no Lingarr service supports this language pair")
                 case "backend":
-                    probe = self.breaker().state == "probing"
+                    before = self.breaker()
+                    target = key(row.ref, row.language)
+                    probe = before.state == "probing"
                     self.failure(now, SERVICES_FAILED)
                     breaker = self.breaker()
                     if probe:
                         # The next probe prefers another target. It costs no attempt.
-                        self._save(replace(breaker, probe=key(row.ref, row.language)))
-                    # While other requests succeed, the generic error is this subtitle's. Once
-                    # probes are hourly, a failed probe costs its target an attempt too, so a
-                    # subtitle that alone triggers the error cannot probe forever.
+                        self._save(replace(breaker, probe=target))
+                    # While other requests succeed, the generic error is this subtitle's. A
+                    # target probed again because no other could, once probes are hourly,
+                    # pays an attempt, so a subtitle that alone fails cannot probe forever.
                     count = breaker.state == "closed" or (
                         probe
+                        and before.probe == target
                         and backoff.capped(breaker.opens, backoff.PROBE_BASE, backoff.PROBE_CAP)
                     )
                     self._retry(row, now, SERVICES_FAILED, count=count)
@@ -626,8 +639,9 @@ class Lifecycle:
             return True
         if breaker.state == "open" and now < breaker.ready_at:
             return False
-        if any(row.state in IN_FLIGHT for row in self.rows()):
-            # A probe or an earlier request is still queued or running. Its outcome decides.
+        if any(row.state in IN_FLIGHT and now - row.sent_at < QUEUE_SECONDS for row in self.rows()):
+            # A probe or an earlier request is still queued or running. Its outcome decides,
+            # unless Lingarr has reported it running for hours. It still takes a slot.
             return False
         if target is not None and target == breaker.probe:
             return None

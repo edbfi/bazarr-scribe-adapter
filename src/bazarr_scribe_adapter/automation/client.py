@@ -4,7 +4,7 @@ import logging
 import re
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import httpx
 
@@ -46,11 +46,7 @@ class Bazarr:
     async def _get(self, path: str, params: Mapping[str, int | list[int]] | None = None) -> Row:
         response = await self.client.get(path, params=params)
         _ = response.raise_for_status()
-        try:
-            payload = cast("object", response.json())
-        except ValueError:
-            # Decoding errors carry the body, and the settings body holds every credential.
-            raise ValueError("invalid Bazarr response") from None
+        payload = models.decode(response)
         if not models.is_row(payload):
             raise ValueError("invalid Bazarr response")
         return payload
@@ -135,10 +131,17 @@ class Bazarr:
         response = await self.client.patch("subtitles", params={"action": "translate"}, data=data)
         _accepted(response)
 
-    async def translation_jobs(self) -> tuple[Counter[tuple[str, str]], Counter[str]]:
-        """Pending and running translation jobs by (source, target) language and by status."""
+    async def translation_jobs(
+        self,
+    ) -> tuple[Counter[tuple[str, str]], Counter[str], Counter[str]]:
+        """Pending and running translation jobs by language pair, by status and by source.
+
+        A running Lingarr job reports its source path, the one Lingarr records, as its
+        progress message. Only its digest is kept.
+        """
         counts = Counter[tuple[str, str]]()
         statuses = Counter[str]()
+        sources = Counter[str]()
         for row in models.rows((await self._get("system/jobs")).get("data")):
             name = row.get("job_name")
             status = row.get("status")
@@ -153,7 +156,10 @@ class Bazarr:
             else:
                 continue
             statuses[status] += 1
-        return counts, statuses
+            message = row.get("progress_message")
+            if status == "running" and isinstance(message, str) and message:
+                sources[models.digest(message)] += 1
+        return counts, statuses, sources
 
     async def provider_status(self, name: str) -> tuple[str, str] | None:
         """An enabled provider's throttle reason ("Good" when usable) and retry text."""

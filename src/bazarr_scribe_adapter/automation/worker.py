@@ -154,9 +154,10 @@ class Worker:
         at = time.time()
         jobs = None
         queue = Counter[str]()
+        sources = Counter[str]()
         requests, active = (None, None) if self.uses_lingarr else ((), 0)
         try:
-            jobs, queue = await self.api.translation_jobs()
+            jobs, queue, sources = await self.api.translation_jobs()
         except UNSENT:
             raise
         except (httpx.HTTPError, ValueError) as exc:
@@ -167,7 +168,7 @@ class Worker:
                 active = await self.lingarr.active()
             except (httpx.HTTPError, ValueError) as exc:
                 logger.warning("%s · cannot read Lingarr · %s", name, failure_summary(exc))
-        self.seen = Observation(jobs, requests, active, at, queue)
+        self.seen = Observation(jobs, requests, active, at, queue, sources)
 
     def plan(self) -> None:
         """Set this pass's translation capacity once finished work is reconciled."""

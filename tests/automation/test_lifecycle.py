@@ -2,6 +2,7 @@ import sqlite3
 import unittest
 from collections import Counter
 from contextlib import closing
+from dataclasses import replace
 from typing import override
 from unittest.mock import patch
 
@@ -57,7 +58,10 @@ class LifecycleTests(unittest.TestCase):
         # A stream of other jobs for the same pair, or of extractions, never ends.
         seen = Observation(Counter({("tr", "da"): 1, ANY_PAIR: 1}), [], 0, late)
         self.rows.settle(seen, late)
-        self.assertEqual(self.states(), {"episode": "retry"})
+        # Bazarr drops a resend while the job is still queued, so it costs no attempt.
+        row = self.rows.get(EPISODE.ref, "da")
+        assert row is not None
+        self.assertEqual((row.state, row.attempts, row.ready_at), ("retry", 0, late))
 
     def test_requests_sent_after_the_observation_are_not_judged_by_it(self) -> None:
         # An earlier attempt was cancelled just before this one was sent.
@@ -87,7 +91,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertTrue(self.rows.admit(10_000))
         self.send(EPISODE, 10_000)
         # The probe is still queued long after. No second probe.
-        self.assertFalse(self.rows.admit(100_000))
+        self.assertFalse(self.rows.admit(10_000 + lifecycle.QUEUE_SECONDS - 1))
         filled = Item(
             EPISODE.ref,
             EPISODE.path,
@@ -95,7 +99,11 @@ class LifecycleTests(unittest.TestCase):
             (),
             (*EPISODE.subtitles, Subtitle("da", "/tv/e.da.srt", 3)),
         )
-        # Another provider filled the target.
+        # Another provider filled the target while Lingarr still runs the probe.
+        active = Observation(Counter(), [running(1, EPISODE)], 1, 0)
+        self.assertEqual(self.rows.reconcile(filled, active), [])
+        self.assertFalse(self.rows.admit(20_000))
+        # Bazarr lost the probe instead.
         self.assertEqual(self.rows.reconcile(filled, Observation(Counter(), [], 0, 0)), ["da"])
         self.assertEqual(self.rows.breaker().state, "probing")
         # That probe ended without a verdict, so the next one goes at once.
@@ -113,15 +121,24 @@ class LifecycleTests(unittest.TestCase):
         # An older request fails meanwhile, and the breaker backs off again.
         self.rows.failure(10_100, "down")
         self.assertEqual(self.rows.breaker().state, "open")
-        self.assertFalse(self.rows.admit(100_000))
+        self.assertFalse(self.rows.admit(20_000))
+        # A request Lingarr reports running for hours stops holding up recovery.
+        self.assertTrue(self.rows.admit(10_000 + lifecycle.QUEUE_SECONDS))
 
     def test_busy_counts_both_queues_once(self) -> None:
         # Bazarr extracts one source while Lingarr runs two requests from elsewhere.
         seen = Observation(Counter(), [], 2, 0, Counter({"running": 1}))
         self.assertEqual(self.rows.busy(seen), 3)
         # Once Bazarr's job reaches Lingarr, it is the same work.
-        seen = Observation(Counter(), [running(5, EPISODE)], 3, 0, Counter({"running": 1}))
+        source = running(5, EPISODE).source_file
+        assert source is not None
+        jobs = Counter({"running": 1})
+        seen = Observation(Counter(), [running(5, EPISODE)], 3, 0, jobs, Counter([source]))
         self.assertEqual(self.rows.busy(seen), 3)
+        # Requests Bazarr no longer waits for are not the jobs it is running.
+        orphans = [running(5, EPISODE), running(6, MOVIE)]
+        seen = Observation(Counter(), orphans, 2, 0, Counter({"running": 2}), Counter(["x"]))
+        self.assertEqual(self.rows.busy(seen), 4)
 
     def test_the_next_probe_prefers_another_target(self) -> None:
         for _ in range(lifecycle.BREAKER_THRESHOLD):
@@ -140,6 +157,20 @@ class LifecycleTests(unittest.TestCase):
         # A new attempt no longer reports the old fault.
         self.send(EPISODE, 30_000)
         self.assertEqual([r.reason for r in self.rows.rows()], [None])
+
+    def test_an_outage_costs_targets_that_take_turns_probing_nothing(self) -> None:
+        for _ in range(lifecycle.BREAKER_THRESHOLD):
+            self.rows.failure(0, "down")
+        error = "All configured batch translation services failed."
+        now = 0.0
+        for request_id in range(1, 30):
+            item = (EPISODE, MOVIE)[request_id % 2]
+            now = self.rows.breaker().ready_at + 1
+            self.assertTrue(self.rows.admit(now, lifecycle.key(item.ref, "da")))
+            self.send(item, now)
+            failed = replace(running(request_id, item), status="Failed", error=error)
+            self.rows.settle(Observation(Counter(), [failed], 0, now + 1), now + 1)
+        self.assertEqual([(r.state, r.attempts) for r in self.rows.rows()], [("retry", 0)] * 2)
 
     def test_a_target_that_alone_fails_every_probe_eventually_stops(self) -> None:
         for _ in range(lifecycle.BREAKER_THRESHOLD):
