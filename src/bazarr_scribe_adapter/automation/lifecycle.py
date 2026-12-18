@@ -483,8 +483,8 @@ class Lifecycle:
             request is not None and request.status == "Completed" and row.state != "translated"
             for row, request in matched
         ):
-            # A pass does not show which outcome came last. A translation proves the backend
-            # works, so every failure beside it is its own subtitle's.
+            # A pass does not show which outcome came last. A translation closes the breaker
+            # first, so the failures beside it are judged, and charged, with it closed.
             self.success()
         # Every outcome of the pass is judged by the breaker as the pass found it, so their
         # order does not matter. The breaker itself still counts each failure.

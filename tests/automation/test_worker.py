@@ -993,7 +993,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(sent), 1)
         self.assertEqual((self.breaker(), self.missing, self.tracked()), ("closed", (), {}))
 
-    async def test_a_poisoned_target_stops_without_holding_the_breaker(self) -> None:
+    async def test_a_poisoned_target_retries_daily_without_holding_the_breaker(self) -> None:
         self.indexed = ("tr",)
         self.missing = ("da", "en", "ur")
         self.targets = ()
