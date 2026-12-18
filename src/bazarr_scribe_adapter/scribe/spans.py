@@ -5,7 +5,6 @@ Soft signals never fail a transcript, but they widen a repair window that alread
 them. Audio events have their own timeline and are excluded from these checks.
 """
 
-import bisect
 import itertools
 from collections import deque
 from dataclasses import dataclass
@@ -159,12 +158,13 @@ def retime(words: Sequence[Word], length: float) -> dict[int, tuple[float, float
     result through ``faults``: retiming never relaxes the character-rate, cluster or
     long-word rules.
     """
-    starts = [word.start for word in words]
-    if any(
-        bisect.bisect_right(starts, start + CLUSTER_WINDOW_SECONDS) - index >= MAX_CLUSTER_WORDS
-        for index, start in enumerate(starts)
-    ):
-        return None
+    # The same window as the cluster rule in ``faults``, applied to the original stamps.
+    oldest = 0
+    for index, word in enumerate(words):
+        while word.start - words[oldest].start > CLUSTER_WINDOW_SECONDS:
+            oldest += 1
+        if index - oldest + 1 >= MAX_CLUSTER_WORDS:
+            return None
     reach = list(itertools.accumulate((word.end for word in words), max))
     times: dict[int, tuple[float, float]] = {}
     for first, last in stacked(words):

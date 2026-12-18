@@ -157,6 +157,10 @@ class RetimeRuleTests(unittest.TestCase):
         words = [*stack("dur", 3.0, 12), spoken("bir", 3.0, 3.2), *stack("dur", 3.2, 12)]
         self.assertTrue(faults(words))
         self.assertIsNone(retime([spoken("a", 0.0, 0.2), *words, spoken("b", 9.0, 9.5)], LENGTH))
+        # The window edge rounds exactly as the cluster rule's does.
+        words = [*stack("dur", 0.18, 12), *stack("dur", 0.68, 12)]
+        self.assertTrue(faults(words))
+        self.assertIsNone(retime([*words, spoken("b", 9.0, 9.5)], LENGTH))
 
     def test_every_word_in_the_run_must_be_confident(self) -> None:
         for logprob, expected in ((None, True), (LOW_LOGPROB, True), (LOW_LOGPROB - 0.01, False)):
