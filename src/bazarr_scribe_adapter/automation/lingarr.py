@@ -31,7 +31,7 @@ def _json(response: httpx.Response) -> object:
     return decode(response)
 
 
-def _request(row: object) -> Request | None:
+def _request(row: object) -> Request:
     if not is_row(row):
         raise ValueError("expected a Lingarr request")
     identifier = row.get("id")
@@ -51,8 +51,8 @@ def _request(row: object) -> Request | None:
     ):
         raise ValueError("invalid Lingarr request")
     if row.get("jobId") is not None:
-        # Lingarr's own file jobs. Bazarr's content requests carry no job.
-        return None
+        # Lingarr's own file jobs count as its work, but are never Bazarr's requests.
+        source = None
     return Request(identifier, status, media_type, target.lower(), source and digest(source), error)
 
 
@@ -63,14 +63,14 @@ class Lingarr:
     client: httpx.AsyncClient
 
     async def recent(self) -> list[Request]:
-        """Bazarr's latest content requests, newest first."""
+        """Lingarr's latest requests, newest first."""
         # Lingarr's default order is the newest request first.
         payload = _json(
             await self.client.get("TranslationRequest/requests", params={"pageSize": RECENT})
         )
         if not is_row(payload):
             raise ValueError("expected a Lingarr page")
-        return [r for row in rows(payload.get("items")) if (r := _request(row)) is not None]
+        return [_request(row) for row in rows(payload.get("items"))]
 
     async def active(self) -> int:
         """Pending and running requests of any origin, including manual ones."""

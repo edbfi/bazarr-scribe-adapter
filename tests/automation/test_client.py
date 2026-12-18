@@ -290,8 +290,9 @@ class LingarrTests(unittest.IsolatedAsyncioTestCase):
                 {**request, "id": 3, "status": "Failed", "targetLanguage": "zh-CN",
                  "subtitleToTranslate": SOURCE,
                  "errorMessage": "All configured batch translation services failed."},
-                # Lingarr's own file jobs are not Bazarr's.
-                {**request, "id": 2, "jobId": "7", "status": "Completed", "targetLanguage": "da"},
+                # Lingarr's own file jobs are never Bazarr's.
+                {**request, "id": 2, "jobId": "7", "status": "InProgress", "targetLanguage": "da",
+                 "subtitleToTranslate": SOURCE},
                 {**request, "id": 1, "status": "Completed", "targetLanguage": "da"},
             ]  # fmt: skip
             return httpx.Response(200, json={"items": items, "totalCount": 3})
@@ -307,6 +308,7 @@ class LingarrTests(unittest.IsolatedAsyncioTestCase):
                 [
                     Request(3, "Failed", "Episode", "zh-cn", models.digest(SOURCE),
                             "All configured batch translation services failed."),
+                    Request(2, "InProgress", "Episode", "da", None, None),
                     Request(1, "Completed", "Episode", "da", None, None),
                 ],
             )  # fmt: skip
