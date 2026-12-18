@@ -9,7 +9,8 @@ Repair-only authorization applies when Bazarr sends the same audio again for a f
 - A job is blocked by any failure except an unbilled refusal, such as a spent budget
   or an account cooldown, which a later grant may retry.
 - A block on a published job records its source, ``imported`` or ``rerendered``. A recheck
-  that reopens a delivered job blocks it as ``recheck``, so only a re-armed permit pays.
+  marks a delivered job as ``recheck``: it keeps serving its cached subtitle, and only a
+  permit re-armed for its path pays for a repair-only retry. A failed retry restores it.
 - Each retry reuses the saved primary response and every saved slice that matches the
   plan, so it pays only for missing slices.
 """
@@ -105,6 +106,17 @@ def block(conn: sqlite3.Connection, fingerprint: str, profile: Profile, reason: 
     _ = conn.execute(
         "INSERT OR REPLACE INTO repair_blocks VALUES (?, ?, ?)",
         (fingerprint, profile.revision, reason),
+    )
+
+
+def marked(conn: sqlite3.Connection, fingerprint: str, profile: Profile) -> bool:
+    """Whether a recheck marked this delivered job for a repair-only retry."""
+    return (
+        conn.execute(
+            "SELECT 1 FROM repair_blocks WHERE fingerprint = ? AND revision = ? AND reason = 'recheck'",
+            (fingerprint, profile.revision),
+        ).fetchone()
+        is not None
     )
 
 

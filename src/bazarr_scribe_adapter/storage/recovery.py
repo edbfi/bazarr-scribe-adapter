@@ -1,6 +1,5 @@
 """Review saved responses, re-render, recheck or import subtitles, or release unbilled jobs."""
 
-import math
 import os
 import stat
 from contextlib import closing
@@ -9,11 +8,10 @@ from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
 from bazarr_scribe_adapter.profiles import DEFAULT_LEGACY_PROFILE, Profile
-from bazarr_scribe_adapter.scribe import pcm
 from bazarr_scribe_adapter.scribe.errors import ScribeError
 from bazarr_scribe_adapter.scribe.provider import load_response
 from bazarr_scribe_adapter.scribe.rendering import render_srt
-from bazarr_scribe_adapter.scribe.repair import Uncovered, rebuild
+from bazarr_scribe_adapter.scribe.repair import rebuild
 from bazarr_scribe_adapter.scribe.spans import TimingFault, Window, plan, spoken
 from bazarr_scribe_adapter.scribe.transcript import parse_words
 from bazarr_scribe_adapter.scribe.validation import validate_srt
@@ -130,18 +128,20 @@ def _publish(
 
 @dataclass(frozen=True)
 class Recheck:
-    """The repair plan a recheck found, empty when nothing changed, and the job's duration."""
+    """Whether a recheck marked the job for repair, its repair plan and its duration."""
 
+    marked: bool
     windows: list[Window]
     duration: float
 
 
 def recheck(video_file: str, profile: Profile = DEFAULT_LEGACY_PROFILE) -> Recheck:
-    """Check a delivered job against the current detector without any provider request.
+    """Check a delivered job against the current timing checks without a provider request.
 
-    Returns the full repair plan and reopens the job for a repair-only retry when its saved
-    responses no longer produce a valid subtitle. Returns no windows and changes nothing
-    when they do. Running it again on a reopened job reports the same plan.
+    When its saved responses no longer produce a valid subtitle, the job is marked so that a
+    re-armed permit pays for a repair-only retry, and the full repair plan is returned. The
+    cached subtitle stays in service until that retry succeeds. Otherwise nothing changes,
+    and an earlier mark is cleared.
     """
     with exclusive_job() as acquired:
         if not acquired:
@@ -167,18 +167,15 @@ def recheck(video_file: str, profile: Profile = DEFAULT_LEGACY_PROFILE) -> Reche
             if not isinstance(fingerprint, str) or not isinstance(duration, (int, float)):
                 raise ValueError("invalid transcription record")
             duration = float(duration)
-            if status == "failed" and reason != "recheck":
-                raise ValueError("job is rejected; use --arm, --rerender or --import-srt")
-            if status not in ("success", "failed"):
-                raise ValueError("job is not delivered")
+            if status != "success":
+                raise ValueError("job is not delivered; use --arm, --rerender or --import-srt")
             if reason not in (None, "rerendered", "recheck"):
                 raise ValueError("subtitle was published by an operator; review it by hand")
             primary = repairs.primary_response(profile, fingerprint)
             if primary is None:
                 raise ValueError("job has no complete saved response")
-            # Unmetered: only the job's own repair cap applies to this check.
             ledger = repairs.Ledger(
-                conn, fingerprint, profile, profile.permit_key(video_file), duration, False
+                conn, fingerprint, profile, profile.permit_key(video_file), duration
             )
             try:
                 transcript = load_response(primary)
@@ -191,30 +188,15 @@ def recheck(video_file: str, profile: Profile = DEFAULT_LEGACY_PROFILE) -> Reche
                 rebuilt = rebuild(transcript, ledger.saved_slices(), duration, profile)
                 # The same checks a re-render or a repair applies before publishing.
                 validate_srt(render_srt(rebuilt, duration, profile), duration)
-            except Uncovered as error:
-                # Each uncovered window needs at least its interior re-transcribed.
-                needed = sum(
-                    max(0, math.floor((w.right[0] - w.left[1]) * pcm.SAMPLE_RATE))
-                    for w in error.windows
-                )
-                try:
-                    ledger.admit_locked(needed)
-                except TimingFault:
-                    raise ValueError("a retry would exceed the job's repair allowance") from None
             except ScribeError:
-                pass
-            else:
-                if status != "success":
-                    raise ValueError("saved responses pass again; publish them with --rerender")
-                return Recheck([], duration)
-            if status == "success":
-                # Keep the cached subtitle for review. Only a re-armed permit pays the retry.
+                repairs.block(conn, fingerprint, profile, "recheck")
+                return Recheck(True, windows, duration)
+            if reason == "recheck":
                 _ = conn.execute(
-                    "UPDATE jobs SET status = 'failed' WHERE fingerprint = ? AND revision = ?",
+                    "DELETE FROM repair_blocks WHERE fingerprint = ? AND revision = ?",
                     (fingerprint, profile.revision),
                 )
-                repairs.block(conn, fingerprint, profile, "recheck")
-            return Recheck(windows, duration)
+            return Recheck(False, [], duration)
 
 
 def release(video_file: str, profile: Profile = DEFAULT_LEGACY_PROFILE) -> None:

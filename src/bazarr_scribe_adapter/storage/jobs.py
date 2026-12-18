@@ -71,12 +71,22 @@ def arm(path: str, max_seconds: float, profile: Profile = DEFAULT_LEGACY_PROFILE
             rows = cast(
                 "list[tuple[str]]",
                 conn.execute(
-                    "UPDATE jobs SET status = 'failed' WHERE path_hash = ? AND revision = ? AND status = 'claimed' RETURNING fingerprint",
+                    "UPDATE jobs SET status = 'failed' WHERE path_hash = ? AND revision = ? AND status = 'claimed' AND srt IS NULL RETURNING fingerprint",
                     (key, profile.revision),
                 ).fetchall(),
             )
             for (fingerprint,) in rows:
                 repairs.block(conn, fingerprint, profile, "interrupted")
+            # A repair of a delivered subtitle kept it. Serve it again and keep the mark.
+            rows = cast(
+                "list[tuple[str]]",
+                conn.execute(
+                    "UPDATE jobs SET status = 'success' WHERE path_hash = ? AND revision = ? AND status = 'claimed' AND srt IS NOT NULL RETURNING fingerprint",
+                    (key, profile.revision),
+                ).fetchall(),
+            )
+            for (fingerprint,) in rows:
+                repairs.block(conn, fingerprint, profile, "recheck")
         permit = conn.execute(
             """
             INSERT INTO permits (path_hash, expires, max_seconds) VALUES (?, ?, ?)
@@ -90,6 +100,12 @@ def arm(path: str, max_seconds: float, profile: Profile = DEFAULT_LEGACY_PROFILE
                 AND EXISTS (
                     SELECT 1 FROM jobs WHERE path_hash = excluded.path_hash AND status = 'failed'
                 )
+            ) OR EXISTS (
+                -- So does re-arming a delivered job that a recheck marked for repair.
+                SELECT 1 FROM jobs JOIN repair_blocks AS b
+                  ON b.fingerprint = jobs.fingerprint AND b.revision = jobs.revision
+                WHERE jobs.path_hash = excluded.path_hash AND jobs.status = 'success'
+                  AND b.reason = 'recheck'
             )
             """,
             (key, time.time() + 86400, max_seconds),
@@ -106,6 +122,8 @@ class Claim:
     repair: bool = False
     # Automatic grants are metered by the daily and monthly limits. Operator permits are not.
     metered: bool = False
+    # A repair of a delivered subtitle, which stays cached if the repair fails.
+    recheck: bool = False
 
 
 def claim(
@@ -131,7 +149,8 @@ def claim(
             status, srt, job_path = row
             # Only the path that paid for the rejected transcript may authorize its repair.
             funding = None
-            if status == "failed" and job_path == permit_key:
+            marked = status == "success" and repairs.marked(conn, fingerprint, profile)
+            if (status == "failed" or marked) and job_path == permit_key:
                 funding = repairs.authorize(
                     conn, fingerprint, profile, permit_key, duration, time.time()
                 )
@@ -140,7 +159,7 @@ def claim(
                     "UPDATE jobs SET status = 'claimed' WHERE fingerprint = ? AND revision = ?",
                     (fingerprint, profile.revision),
                 )
-                return Claim(202, repair=True, metered=funding == "grant")
+                return Claim(202, repair=True, metered=funding == "grant", recheck=marked)
             budget.revoke(conn, permit_key)
             if status != "success":
                 return Claim(409)
@@ -187,6 +206,16 @@ def clear_unbilled(
         (fingerprint, profile.revision),
     )
     budget.refund(conn, key)
+
+
+def keep_delivered(conn: sqlite3.Connection, fingerprint: str, profile: Profile) -> None:
+    """Serve the cached subtitle again after a failed repair, still marked for repair."""
+    with conn:
+        _ = conn.execute(
+            "UPDATE jobs SET status = 'success' WHERE fingerprint = ? AND revision = ?",
+            (fingerprint, profile.revision),
+        )
+        repairs.block(conn, fingerprint, profile, "recheck")
 
 
 def settle(conn: sqlite3.Connection, fingerprint: str, profile: Profile, srt: str | None) -> None:

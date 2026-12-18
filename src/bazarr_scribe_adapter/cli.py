@@ -31,19 +31,19 @@ def _clock(seconds: int) -> str:
 
 
 def _report(video_file: str, profile: Profile, result: Recheck) -> None:
-    windows = result.windows
-    if not windows:
-        print("Saved responses cover every timing fault. Nothing changed.")
+    if not result.marked:
+        print("Saved responses pass the current checks. Nothing to repair.")
         return
+    windows = result.windows
     seconds = sum(window.longest for window in windows)
-    print(f"Reopened for a repair-only retry · {len(windows)} window(s) · up to {seconds:.1f}s")
+    print(f"Marked for a repair-only retry · {len(windows)} window(s) · up to {seconds:.1f}s")
     for window in windows:
         print(f"  {_clock(math.floor(window.left[0]))} to {_clock(math.ceil(window.right[1]))}")
     captions = "--captions" if profile.captions else "--no-captions"
     options = f"--language {profile.language} {captions}"
     command = f"{options} --arm {shlex.quote(video_file)} {math.ceil(result.duration)}"
     print(f"Run {command}, then search for the subtitle again in Bazarr.")
-    print("Saved slices whose cuts and settings match are reused.")
+    print("The cached subtitle stays in service until the retry succeeds.")
 
 
 class OperatorArguments(argparse.Namespace):
