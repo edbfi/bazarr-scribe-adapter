@@ -275,6 +275,69 @@ class RebuildTests(unittest.TestCase):
         with self.assertRaisesRegex(ScribeError, "do not cover"):
             _ = rebuild(original, [*saved[:2], (40 * RATE, 50 * RATE, empty)], duration, PROFILE)
 
+    def test_a_later_plan_wins_over_older_overlapping_slices(self) -> None:
+        original = {
+            "language_code": "tur",
+            "words": [
+                word("a", 1, 2),
+                *(word("hayır", 10, 10) for _ in range(9)),
+                word("b", 11.9, 12.2),
+            ],
+        }
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        # An older detector repaired a narrower window. A newer one repaired the whole fault.
+        narrow = write(directory, "1.json", {"words": [word("eski", 4.5, 5.0)]})
+        wide = write(directory, "2.json", {"words": [word("bir", 1.5, 2.0), word("yeni", 9.5, 10)]})
+        end = round(11.7 * RATE)
+        result = rebuild(original, [(5 * RATE, end, narrow), (0, end, wide)], DURATION, PROFILE)
+        self.assertEqual(texts(result), ["bir", "yeni", "b"])
+        # A newer slice that covers only part of the fault does not displace a complete set.
+        head = write(directory, "3.json", {"words": [word("bir", 1.5, 2.0)]})
+        partial = write(directory, "4.json", {"words": [word("kısmi", 0.5, 1.0)]})
+        saved = [(0, 5 * RATE, head), (5 * RATE, end, narrow), (4 * RATE, 8 * RATE, partial)]
+        result = rebuild(original, saved, DURATION, PROFILE)
+        self.assertEqual(texts(result), ["bir", "eski", "b"])
+        # Neither recency nor request order alone finds a whole slice between partial ones.
+        saved = [(4 * RATE, 8 * RATE, partial), (0, end, wide), (5 * RATE, end, narrow)]
+        result = rebuild(original, saved, DURATION, PROFILE)
+        self.assertEqual(texts(result), ["bir", "yeni", "b"])
+
+    def test_a_slice_spanning_two_faults_does_not_block_a_valid_pair(self) -> None:
+        loop = [word("hayır", 0, 0) for _ in range(9)]
+        original = {
+            "language_code": "tur",
+            "words": [
+                word("a", 98, 99),
+                *({**token, "start": 100, "end": 100} for token in loop),
+                word("b", 101.5, 102),
+                word("c", 128, 129),
+                *({**token, "start": 130, "end": 130} for token in loop),
+                word("d", 131.5, 132),
+            ],
+        }
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        first = write(directory, "1.json", {"words": [word("bir", 0.5, 1.0)]})
+        second = write(directory, "2.json", {"words": [word("iki", 0.5, 1.0)]})
+        both = write(directory, "3.json", {"words": [word("ikisi", 0.5, 1.0)]})
+        saved = [
+            (99 * RATE, round(101.4 * RATE), first),
+            (129 * RATE, round(131.4 * RATE), second),
+            # A newer slice that spans both faults ends after the first one needs.
+            (99 * RATE, 130 * RATE, both),
+        ]
+        result = rebuild(original, saved, 200.0, PROFILE)
+        self.assertEqual(texts(result), ["a", "bir", "b", "c", "iki", "d"])
+        # An older slice spanning both faults still counts when a newer pair is incomplete.
+        merged = write(directory, "4.json", {"words": [word("ikisi", 0.5, 1.0)]})
+        looped = write(directory, "5.json", {"words": loop})
+        saved = [
+            (99 * RATE, round(131.4 * RATE), merged),
+            (99 * RATE, round(101.4 * RATE), first),
+            (129 * RATE, round(131.4 * RATE), looped),
+        ]
+        result = rebuild(original, saved, 200.0, PROFILE)
+        self.assertEqual(texts(result), ["a", "ikisi", "d"])
+
     def test_first_valid_response_per_range_wins(self) -> None:
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         original = {
@@ -312,7 +375,7 @@ class RebuildTests(unittest.TestCase):
             (first, end, clustered),
             (first, end, good),
             (first, end, later),
-            # Overlaps the chosen range, so it is skipped even though it is valid.
+            # Overlaps a chosen range, so it is skipped even though it is valid.
             (5 * RATE, 15 * RATE, later),
             # Touches the chosen range without overlapping it.
             (end, 20 * RATE, adjacent),

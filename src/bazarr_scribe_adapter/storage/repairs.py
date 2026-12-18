@@ -8,6 +8,8 @@ Repair-only authorization applies when Bazarr sends the same audio again for a f
   recorded repair request either saved its response or was confirmed unbilled.
 - A job is blocked by any failure except an unbilled refusal, such as a spent budget
   or an account cooldown, which a later grant may retry.
+- A block on a published job records its source, ``imported`` or ``rerendered``. A recheck
+  that reopens a delivered job blocks it as ``recheck``, so only a re-armed permit pays.
 - Each retry reuses the saved primary response and every saved slice that matches the
   plan, so it pays only for missing slices.
 """

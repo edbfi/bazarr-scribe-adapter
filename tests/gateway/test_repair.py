@@ -1,14 +1,15 @@
 import hashlib
 import io
 import json
+import sys
 import time
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 from typing import TYPE_CHECKING, BinaryIO, cast, final, override
 from unittest.mock import patch
 
 import httpx
 
-from bazarr_scribe_adapter import settings
+from bazarr_scribe_adapter import cli, settings
 from bazarr_scribe_adapter.gateway import transcription
 from bazarr_scribe_adapter.scribe import provider, spans
 from bazarr_scribe_adapter.settings import Settings
@@ -190,6 +191,8 @@ class RepairTests(GatewayCase):
         # Offline publication retires the re-armed permit.
         self.assertEqual(self.asr(AUDIO[:-2] + b"\x01\x00").status_code, 403)
         self.assertEqual((len(self.provider.calls), len(self.slices)), (1, 1))
+        # A re-rendered subtitle comes from saved responses, so a recheck may judge it.
+        self.assertEqual(recovery.recheck(VIDEO, TURKISH).windows, [])
 
     def test_unresolved_repair_blocks_until_operator_re_arms(self) -> None:
         jobs.arm(VIDEO, 30)
@@ -284,3 +287,63 @@ class RepairTests(GatewayCase):
             _ = conn.execute("BEGIN IMMEDIATE")
             self.assertFalse(budget.eligible(conn, key, limits, later))
             self.assertFalse(budget.authorize(conn, key, later))
+
+    def test_recheck_reopens_a_delivered_job_for_a_repair_only_retry(self) -> None:
+        jobs.arm(VIDEO, 30)
+        # An older detector missed the loop and delivered it.
+        with patch.object(spans, "MAX_ZERO_LENGTH_RUN", 100):
+            self.assertIn("hayır,", self.asr(AUDIO).text)
+        with jobs.exclusive_job(), self.assertRaisesRegex(ValueError, "active"):
+            _ = recovery.recheck(VIDEO, TURKISH)
+        argv = ["scribe", "--language", "tr", "--recheck", VIDEO]
+        with patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()) as output:
+            cli.main()
+        self.assertIn("Reopened for a repair-only retry · 1 window(s)", output.getvalue())
+        self.assertIn("0:00:08 to 0:00:12", output.getvalue())
+        self.assertIn(
+            "Run --language tr --no-captions --arm '/tv/Türkçe/episode.mkv' 30,", output.getvalue()
+        )
+        # Idempotent: the reopened job reports the same window and stays reopened.
+        self.assertEqual(len(recovery.recheck(VIDEO, TURKISH).windows), 1)
+        # Bazarr sees a rejection, and only a re-armed permit pays for the retry.
+        self.assertEqual(self.asr(AUDIO).status_code, 409)
+        with closing(jobs.connect()) as conn:
+            limits = budget.Limits(60, 600, 600)
+            key = TURKISH.permit_key(VIDEO)
+            self.assertFalse(budget.eligible(conn, key, limits, time.time()))
+        self.assertEqual((len(self.provider.calls), self.slices), (1, []))
+        jobs.arm(VIDEO, 30)
+        self.answers = [httpx.Response(200, json=GOOD)]
+        self.assertIn("Hayır dedim.", self.asr(AUDIO).text)
+        self.assertEqual((len(self.provider.calls), len(self.slices)), (1, 1))
+        self.assertEqual(recovery.recheck(VIDEO, TURKISH).windows, [])
+        (self.review_dir / f"{FINGERPRINT}.json").unlink()
+        with self.assertRaisesRegex(ValueError, "no complete saved response"):
+            _ = recovery.recheck(VIDEO, TURKISH)
+
+    def test_recheck_leaves_rejected_and_imported_subtitles_to_the_operator(self) -> None:
+        jobs.arm(VIDEO, 30)
+        with patch.object(spans, "repair_allowance", return_value=1.0):
+            self.assertEqual(self.asr(AUDIO).status_code, 502)
+        with self.assertRaisesRegex(ValueError, "rejected"):
+            _ = recovery.recheck(VIDEO, TURKISH)
+        subtitle = self.state_dir / "verified.srt"
+        _ = subtitle.write_text("1\n00:00:01,000 --> 00:00:02,000\nGel\n\n", encoding="utf-8")
+        recovery.import_srt(VIDEO, subtitle, TURKISH)
+        with self.assertRaisesRegex(ValueError, "published by an operator"):
+            _ = recovery.recheck(VIDEO, TURKISH)
+        self.assertEqual(self.asr(AUDIO).text, subtitle.read_text(encoding="utf-8"))
+
+    def test_recheck_keeps_a_job_whose_repair_allowance_is_spent(self) -> None:
+        jobs.arm(VIDEO, 30)
+        with patch.object(spans, "MAX_ZERO_LENGTH_RUN", 100):
+            delivered = self.asr(AUDIO).text
+        # Earlier repairs already billed 29 of the 30 seconds this job may spend.
+        with closing(jobs.connect()) as conn, conn:
+            _ = conn.execute(
+                "INSERT INTO repairs VALUES (?, ?, 1, ?, 0, ?, 'scribe_v3', NULL, '@single', '2026-01-01', 'lost')",
+                (FINGERPRINT, TURKISH.revision, TURKISH.permit_key(VIDEO), 29 * 16_000),
+            )
+        with self.assertRaisesRegex(ValueError, "repair allowance"):
+            _ = recovery.recheck(VIDEO, TURKISH)
+        self.assertEqual(self.asr(AUDIO).text, delivered)

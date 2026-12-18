@@ -1,16 +1,21 @@
-"""Review saved responses, re-render or import subtitles, or release confirmed unbilled jobs."""
+"""Review saved responses, re-render, recheck or import subtitles, or release unbilled jobs."""
 
+import math
 import os
 import stat
 from contextlib import closing
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
 from bazarr_scribe_adapter.profiles import DEFAULT_LEGACY_PROFILE, Profile
+from bazarr_scribe_adapter.scribe import pcm
 from bazarr_scribe_adapter.scribe.errors import ScribeError
 from bazarr_scribe_adapter.scribe.provider import load_response
 from bazarr_scribe_adapter.scribe.rendering import render_srt
-from bazarr_scribe_adapter.scribe.repair import rebuild
+from bazarr_scribe_adapter.scribe.repair import Uncovered, rebuild
+from bazarr_scribe_adapter.scribe.spans import TimingFault, Window, plan, spoken
+from bazarr_scribe_adapter.scribe.transcript import parse_words
 from bazarr_scribe_adapter.scribe.validation import validate_srt
 from bazarr_scribe_adapter.settings import REVIEW_DIR
 from bazarr_scribe_adapter.storage import repairs
@@ -73,7 +78,7 @@ def import_srt(
         srt = data.decode("utf-8-sig")
     except UnicodeError:
         raise ValueError("subtitle did not pass validation: invalid UTF-8") from None
-    _publish(video_file, profile, lambda _fingerprint, _duration, _conn: srt)
+    _publish(video_file, profile, lambda _fingerprint, _duration, _conn: srt, "imported")
 
 
 def rerender(video_file: str, profile: Profile = DEFAULT_LEGACY_PROFILE) -> None:
@@ -89,13 +94,14 @@ def rerender(video_file: str, profile: Profile = DEFAULT_LEGACY_PROFILE) -> None
         transcript = rebuild(load_response(primary), ledger.saved_slices(), duration, profile)
         return render_srt(transcript, duration, profile)
 
-    _publish(video_file, profile, render)
+    _publish(video_file, profile, render, "rerendered")
 
 
 def _publish(
     video_file: str,
     profile: Profile,
     subtitle: Callable[[str, float, sqlite3.Connection], str],
+    source: str,
 ) -> None:
     with exclusive_job() as acquired:
         if not acquired:
@@ -113,11 +119,102 @@ def _publish(
                 "UPDATE jobs SET status = 'success', srt = ? WHERE fingerprint = ? AND revision = ?",
                 (srt, fingerprint, profile.revision),
             )
+            # Record who published it. A recheck must not replace an imported subtitle.
+            repairs.block(conn, fingerprint, profile, source)
             # Retire a permit re-armed for repairs so it cannot fund a new transcript.
             _ = conn.execute(
                 "UPDATE permits SET claimed = 1 WHERE path_hash = ?",
                 (profile.permit_key(video_file),),
             )
+
+
+@dataclass(frozen=True)
+class Recheck:
+    """The repair plan a recheck found, empty when nothing changed, and the job's duration."""
+
+    windows: list[Window]
+    duration: float
+
+
+def recheck(video_file: str, profile: Profile = DEFAULT_LEGACY_PROFILE) -> Recheck:
+    """Check a delivered job against the current detector without any provider request.
+
+    Returns the full repair plan and reopens the job for a repair-only retry when its saved
+    responses no longer produce a valid subtitle. Returns no windows and changes nothing
+    when they do. Running it again on a reopened job reports the same plan.
+    """
+    with exclusive_job() as acquired:
+        if not acquired:
+            raise ValueError("a transcription is active")
+        with closing(connect()) as conn, conn:
+            _ = conn.execute("BEGIN IMMEDIATE")
+            # Connections use SQLite's default tuple row factory.
+            rows = cast(
+                "list[tuple[object, object, object, object]]",
+                conn.execute(
+                    """
+                    SELECT j.fingerprint, j.status, j.duration, b.reason FROM jobs AS j
+                    LEFT JOIN repair_blocks AS b
+                      ON b.fingerprint = j.fingerprint AND b.revision = j.revision
+                    WHERE j.revision = ? AND j.path_hash = ? LIMIT 2
+                    """,
+                    (profile.revision, profile.permit_key(video_file)),
+                ).fetchall(),
+            )
+            if len(rows) != 1:
+                raise ValueError("expected exactly one transcription for the video path")
+            fingerprint, status, duration, reason = rows[0]
+            if not isinstance(fingerprint, str) or not isinstance(duration, (int, float)):
+                raise ValueError("invalid transcription record")
+            duration = float(duration)
+            if status == "failed" and reason != "recheck":
+                raise ValueError("job is rejected; use --arm, --rerender or --import-srt")
+            if status not in ("success", "failed"):
+                raise ValueError("job is not delivered")
+            if reason not in (None, "rerendered", "recheck"):
+                raise ValueError("subtitle was published by an operator; review it by hand")
+            primary = repairs.primary_response(profile, fingerprint)
+            if primary is None:
+                raise ValueError("job has no complete saved response")
+            # Unmetered: only the job's own repair cap applies to this check.
+            ledger = repairs.Ledger(
+                conn, fingerprint, profile, profile.permit_key(video_file), duration, False
+            )
+            try:
+                transcript = load_response(primary)
+                windows = plan(spoken(parse_words(transcript, duration, profile)), duration)
+            except TimingFault as error:
+                raise ValueError(f"repair would be blocked: {error}") from None
+            except ScribeError as error:
+                raise ValueError(f"saved response is unusable: {error}") from None
+            try:
+                rebuilt = rebuild(transcript, ledger.saved_slices(), duration, profile)
+                # The same checks a re-render or a repair applies before publishing.
+                validate_srt(render_srt(rebuilt, duration, profile), duration)
+            except Uncovered as error:
+                # Each uncovered window needs at least its interior re-transcribed.
+                needed = sum(
+                    max(0, math.floor((w.right[0] - w.left[1]) * pcm.SAMPLE_RATE))
+                    for w in error.windows
+                )
+                try:
+                    ledger.admit_locked(needed)
+                except TimingFault:
+                    raise ValueError("a retry would exceed the job's repair allowance") from None
+            except ScribeError:
+                pass
+            else:
+                if status != "success":
+                    raise ValueError("saved responses pass again; publish them with --rerender")
+                return Recheck([], duration)
+            if status == "success":
+                # Keep the cached subtitle for review. Only a re-armed permit pays the retry.
+                _ = conn.execute(
+                    "UPDATE jobs SET status = 'failed' WHERE fingerprint = ? AND revision = ?",
+                    (fingerprint, profile.revision),
+                )
+                repairs.block(conn, fingerprint, profile, "recheck")
+            return Recheck(windows, duration)
 
 
 def release(video_file: str, profile: Profile = DEFAULT_LEGACY_PROFILE) -> None:
