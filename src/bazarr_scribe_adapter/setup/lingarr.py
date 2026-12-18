@@ -18,17 +18,37 @@ class _Service:
     configured: bool
 
 
+# Lingarr 1.5.0 sends every subtitle line as its own model request unless batching is on.
+# A batch size of 0 sends the whole subtitle in one request. Below this range, long episodes
+# stay close to Bazarr's timeout. Above it, one request risks Lingarr's per-request timeout
+# and the model's output limit. A size the operator chose inside the range is kept.
+_BATCH_SIZES = range(50, 201)
+_BATCH_SIZE = 100
+_FLAGS = ("auth_enabled", "automation_enabled", "use_batch_translation")
+
+
 @dataclass(frozen=True)
 class Plan:
     auth_enabled: bool
     automation_enabled: bool
+    batch_translation: bool
+    max_batch_size: int
     _url: httpx.URL = field(repr=False)
     _services: tuple[_Service, ...] = field(repr=False)
     _disable_automation: bool = False
+    _enable_batching: bool = False
 
     @property
     def service_count(self) -> int:
         return len(self._services)
+
+    @property
+    def batching_ready(self) -> bool:
+        return self.batch_translation and self.max_batch_size in _BATCH_SIZES
+
+    @property
+    def proposed_batch_size(self) -> int:
+        return self.max_batch_size if self.max_batch_size in _BATCH_SIZES else _BATCH_SIZE
 
     @property
     def warnings(self) -> tuple[str, ...]:
@@ -37,6 +57,8 @@ class Plan:
             warnings.append("Lingarr authentication is disabled. Its API cannot verify a key.")
         if self.automation_enabled and not self._disable_automation:
             warnings.append("Lingarr's schedule may duplicate translations requested by Bazarr.")
+        if not self._enable_batching:
+            warnings.extend(self._batching_warnings())
         for index, service in enumerate(self._services, start=1):
             if not service.configured:
                 warnings.append(
@@ -45,42 +67,118 @@ class Plan:
                 )
         return tuple(warnings)
 
+    def _batching_warnings(self) -> tuple[str, ...]:
+        if not self.batch_translation:
+            return (
+                "Lingarr batch translation is off. One model request per subtitle line makes "
+                + "long subtitles exceed Bazarr's Lingarr timeout (32 minutes by default).",
+            )
+        if self.max_batch_size == 0:
+            return (
+                "Lingarr's batch size is 0, so a whole subtitle goes in one model request. "
+                + "Long subtitles can exceed Lingarr's request timeout or the model's output limit.",
+            )
+        if self.max_batch_size < _BATCH_SIZES.start:
+            return (
+                f"Lingarr's batch size is below {_BATCH_SIZES.start}. "
+                + "Long subtitles can still exceed Bazarr's Lingarr timeout.",
+            )
+        if self.max_batch_size >= _BATCH_SIZES.stop:
+            return (
+                f"Lingarr's batch size is above {_BATCH_SIZES.stop - 1}. One model request can "
+                + "exceed Lingarr's request timeout or the model's output limit.",
+            )
+        return ()
+
     def without_automation(self) -> Plan:
         return replace(self, _disable_automation=self.automation_enabled)
 
+    def with_batching(self) -> Plan:
+        return replace(self, _enable_batching=not self.batching_ready)
+
+    def _proposals(self) -> tuple[tuple[str, Change], ...]:
+        proposals: list[tuple[str, Change]] = []
+        if self._disable_automation:
+            proposals.append(
+                (
+                    "automation_enabled",
+                    Change(
+                        "Scheduled translation (automation_enabled)",
+                        "true",
+                        "false",
+                        "Avoid duplicate translations. Stops Lingarr's scheduled translations "
+                        + "across all libraries. Existing translation requests and Bazarr "
+                        + "submissions continue.",
+                    ),
+                )
+            )
+        if self._enable_batching and not self.batch_translation:
+            proposals.append(
+                (
+                    "use_batch_translation",
+                    Change(
+                        "Batch translation (use_batch_translation)",
+                        "false",
+                        "true",
+                        "Send many subtitle lines per model request so long subtitles finish "
+                        + "within Bazarr's timeout. Applies to every Lingarr translation by "
+                        + "services that support batches, such as LocalAI and OpenAI.",
+                    ),
+                )
+            )
+        if self._enable_batching and self.max_batch_size != self.proposed_batch_size:
+            proposals.append(
+                (
+                    "max_batch_size",
+                    Change(
+                        "Batch size (max_batch_size)",
+                        str(self.max_batch_size),
+                        str(self.proposed_batch_size),
+                        f"Send at most {self.proposed_batch_size} lines per request. Small batches "
+                        + "stay slow. Large ones, or 0 for a whole subtitle, can exceed Lingarr's "
+                        + "request timeout or the model's output limit.",
+                    ),
+                )
+            )
+        return tuple(proposals)
+
     @property
     def changes(self) -> tuple[Change, ...]:
-        if not self._disable_automation:
-            return ()
-        return (
-            Change(
-                "Scheduled translation (automation_enabled)",
-                "true",
-                "false",
-                "Avoid duplicate translations. Stops Lingarr's scheduled translations across "
-                + "all libraries. Existing translation requests and Bazarr submissions continue.",
-            ),
-        )
+        return tuple(change for _, change in self._proposals())
+
+    def _inspected(self) -> Plan:
+        return replace(self, _disable_automation=False, _enable_batching=False)
 
     def check(self, client: httpx.Client) -> None:
-        if client.base_url != self._url or plan(client) != replace(self, _disable_automation=False):
+        if client.base_url != self._url or plan(client) != self._inspected():
             raise SetupError("Lingarr changed since inspection. Review a new plan before applying.")
 
     def apply(self, client: httpx.Client) -> None:
         self.check(client)
-        if not self.changes:
+        updates = {key: change.proposed for key, change in self._proposals()}
+        if not updates:
             return
-        response = client.post(
-            "Setting/multiple/set", json={"automation_enabled": "false"}, follow_redirects=False
-        )
+        # Lingarr saves every key in one transaction or rejects the whole request.
+        response = client.post("Setting/multiple/set", json=updates, follow_redirects=False)
         _ = response.raise_for_status()
         # The controller returns Ok() with no body despite the boolean OpenAPI schema.
         if response.status_code != 200 or response.content.strip() not in (b"", b"true"):
             raise SetupError(
-                "Lingarr did not confirm the update. Check its schedule before retrying."
+                "Lingarr did not confirm the update. Check its schedule and batch translation "
+                + "before retrying."
             )
-        if plan(client) != replace(self, automation_enabled=False, _disable_automation=False):
-            raise SetupError("Lingarr verification failed. Recheck its schedule and services.")
+        expected = replace(
+            self._inspected(),
+            automation_enabled=self.automation_enabled and not self._disable_automation,
+            batch_translation=self.batch_translation or self._enable_batching,
+            max_batch_size=(
+                self.proposed_batch_size if self._enable_batching else self.max_batch_size
+            ),
+        )
+        if plan(client) != expected:
+            raise SetupError(
+                "Lingarr verification failed. Recheck its schedule, batch translation and services."
+            )
 
 
 def _array(value: object) -> TypeGuard[list[object]]:
@@ -148,15 +246,19 @@ def plan(client: httpx.Client) -> Plan:
     settings = _read(
         client.post(
             "Setting/multiple/get",
-            json=["auth_enabled", "automation_enabled"],
+            json=[*_FLAGS, "max_batch_size"],
             follow_redirects=False,
         )
     )
-    if not is_row(settings) or any(
-        settings.get(key) not in ("true", "false") for key in ("auth_enabled", "automation_enabled")
-    ):
+    if not is_row(settings) or any(settings.get(key) not in ("true", "false") for key in _FLAGS):
         raise SetupError(
-            "Invalid Lingarr authentication or scheduling settings. Check the version."
+            "Invalid Lingarr authentication, scheduling or batch settings. Check the version."
+        )
+    # Lingarr stores every setting as a string and parses this one with int.TryParse.
+    batch_size = settings.get("max_batch_size")
+    if not isinstance(batch_size, str) or not re.fullmatch(r"[0-9]{1,9}", batch_size):
+        raise SetupError(
+            "Invalid Lingarr batch size. Set a whole number in Settings > Translation."
         )
     services = tuple(_status(client, *item) for item in _providers(client))
     if not any(service.configured for service in services):
@@ -166,6 +268,8 @@ def plan(client: httpx.Client) -> Plan:
     return Plan(
         settings["auth_enabled"] == "true",
         settings["automation_enabled"] == "true",
+        settings["use_batch_translation"] == "true",
+        int(batch_size),
         client.base_url,
         services,
     )

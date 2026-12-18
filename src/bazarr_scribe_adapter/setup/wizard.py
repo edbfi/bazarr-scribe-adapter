@@ -111,7 +111,7 @@ class Session:
             raise SetupError("That Lingarr was already added. Select its number when pairing.")
         _, key = questions.credential(ui, files, "Lingarr API key", optional=True)
         client = self.client(address, key)
-        ui.say("Reading scheduler and translation service requirements…")
+        ui.say("Reading scheduler, batch translation and translation service requirements…")
         plan = lingarr.plan(client)
         ui.say(
             f"Found {plan.service_count} translation service(s). At least one has all required fields.",
@@ -123,6 +123,15 @@ class Session:
             )
             if ui.yes("Stop scheduled translation across ALL libraries on this Lingarr?"):
                 plan = plan.without_automation()
+        if not plan.batching_ready:
+            ui.say(
+                "Lingarr batch translation sends many subtitle lines per model request. Without it, or with an unsuitable batch size, long subtitles can outlast Bazarr's timeout."
+            )
+            if ui.yes(
+                f"Translate up to {plan.proposed_batch_size} lines per request on this Lingarr?",
+                default=True,
+            ):
+                plan = plan.with_batching()
         for warning in plan.warnings:
             ui.note(warning)
         translator = Translator(Remote(label, client, plan), address, key, first_pair)
