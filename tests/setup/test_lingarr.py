@@ -237,12 +237,15 @@ def test_batching_follows_the_services_that_support_it() -> None:
         assert not plan.with_batching().changes
         server.settings["use_batch_translation"] = "true"
         assert not any("batch" in m.lower() for m in lingarr.plan(client).warnings)
+        # A plugin beside a line-only service changes the cascade only if it batches.
+        server.services.append({**_SERVICE, "id": 4, "provider": "google"})
+        assert any("If a plugin service batches" in m for m in lingarr.plan(client).warnings)
         # Beside a known batch service, the plugin cannot make batching optional advice,
         # and Lingarr still skips services that cannot batch.
         server.services.append(dict(_SERVICE))
         assert any("does not fall back" in m for m in lingarr.plan(client).warnings)
         server.settings["use_batch_translation"] = "false"
-        assert any("unless your plugin" in m for m in lingarr.plan(client).warnings)
+        assert any("so localai translate" in m for m in lingarr.plan(client).warnings)
 
 
 def test_batching_rechecks_before_writing_and_verifies_afterward() -> None:
@@ -257,11 +260,11 @@ def test_batching_rechecks_before_writing_and_verifies_afterward() -> None:
         with pytest.raises(SetupError, match="changed"):
             plan.apply(client)
         server.settings.update(max_batch_size="0", use_batch_translation="True")
-        assert lingarr.plan(client).batch_translation is False
-        flag = lingarr.plan(client).with_batching().changes[0]
-        assert flag.current == "'True' (read as false)"
+        raw = lingarr.plan(client).with_batching()
+        assert raw.changes[0].current == "'True' (read as false)"
+        server.settings["use_batch_translation"] = "false"
         with pytest.raises(SetupError, match="changed"):
-            plan.apply(client)
+            raw.apply(client)
         server.settings["max_batch_size"] = "0"
         server.settings["use_batch_translation"] = "false"
         with pytest.raises(SetupError, match="changed"):

@@ -86,24 +86,30 @@ class Plan:
         if not self._enable_batching and not self.batching_ready:
             warnings.extend(self._batching_warnings())
         usable = self._usable
+        known = ", ".join(sorted({p for p in usable if p in _BATCH_PROVIDERS}))
         if self.batch_support == "plugin" and not self.batch_translation:
             warnings.append(
-                "Lingarr batch translation is off, so LocalAI, OpenAI and similar services "
-                + "translate one line per request. Turn it on unless your plugin needs it off."
-                if any(p in _BATCH_PROVIDERS for p in usable)
+                f"Lingarr batch translation is off, so {known} translate one line per request. "
+                + "Turn it on in Lingarr's translation settings, and in USE_BATCH_TRANSLATION if "
+                + "set, unless your plugin needs it off. Batch mode skips services that "
+                + "cannot batch."
+                if known
                 else "Lingarr batch translation is off. If your plugin service supports batches, "
                 + "turn it on so long subtitles finish within Bazarr's Lingarr timeout."
             )
-        line_only = [p for p in usable if p not in _BATCH_PROVIDERS]
         if (
             self.batch_support in ("some", "plugin")
-            and line_only
+            and any(p not in _BATCH_PROVIDERS for p in usable)
             and len(usable) > 1
             and (self.batch_translation or self._enable_batching)
         ):
+            # Without a known batch provider, only a batching plugin changes the cascade.
             warnings.append(
-                "Batch translation uses only batch-capable services, such as LocalAI or OpenAI. "
-                + "If they all fail, Lingarr does not fall back to the others."
+                "Batch translation uses only batch-capable services. If they all fail, "
+                + "Lingarr does not fall back to the others."
+                if known
+                else "If a plugin service batches, batch translation uses only batch-capable "
+                + "services and Lingarr does not fall back to the others."
             )
         for index, service in enumerate(self._services, start=1):
             if not service.configured:
