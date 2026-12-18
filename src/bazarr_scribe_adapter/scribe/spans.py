@@ -39,7 +39,7 @@ MERGE_GAP_SECONDS = 10.0
 # ladder rung, so a window of a third of the media keeps worst-case billing within one
 # fresh transcript. The allowance never drops below one permitted window.
 MAX_WINDOW_SECONDS = 600.0
-REPAIR_ATTEMPTS = 3
+REPAIR_ATTEMPTS = 3  # len(repair.LADDER), which imports this module
 REPAIR_FRACTION = 0.10
 
 

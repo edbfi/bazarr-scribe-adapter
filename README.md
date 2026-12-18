@@ -81,11 +81,11 @@ and splices them in. Each slice is at most 60 seconds. If a slice still fails, t
 adapter retries it at `temperature=0.2` and then with `scribe_v2`. Clean episodes cost
 nothing extra.
 
-Each repair window is at most 10 minutes, or a third of a shorter episode. Together the
-windows may cover 10% of the episode, or one full window if that is more. The ladder may
-send each slice up to three times, and the billed repair audio of a job, counted across
-re-armed retries, is capped at three times that allowance. Repairs therefore never bill
-more audio than a fresh transcription. Repairs of automatic jobs
+Each repair window is limited to the smaller of 10 minutes and a third of the episode.
+Together the windows may cover 10% of the episode, or one full window if that is more.
+These retries may send each slice up to three times, and the billed repair audio of a
+job, counted across re-armed retries, is capped at three times that allowance. Repairs
+therefore never bill more audio than a fresh transcription. Repairs of automatic jobs
 count against the automatic budget. Every repair request is recorded before it is sent,
 and its response is saved before it is used.
 

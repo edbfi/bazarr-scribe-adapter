@@ -136,6 +136,7 @@ class RepairTests(GatewayCase):
 
     def test_caps_block_before_any_repair_request(self) -> None:
         jobs.arm(VIDEO, 30)
+        # The planner gate refuses the plan before the ledger sees any slice.
         with patch.object(spans, "repair_allowance", return_value=1.0):
             self.assertEqual(self.asr(AUDIO).status_code, 502)
         self.assertEqual((self.slices, self.records()), ([], []))

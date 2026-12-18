@@ -4,6 +4,7 @@ from typing import final
 from bazarr_scribe_adapter.scribe.repair import LADDER
 from bazarr_scribe_adapter.scribe.spans import (
     PAUSE_MARGIN_SECONDS,
+    REPAIR_ATTEMPTS,
     TimingFault,
     Window,
     faults,
@@ -224,6 +225,7 @@ class CapTests(unittest.TestCase):
         self.assertGreater(total(windows), 0.99 * repair_allowance(8000.0))
 
     def test_repairs_never_bill_more_than_a_fresh_transcript(self) -> None:
+        self.assertEqual(REPAIR_ATTEMPTS, len(LADDER))
         for duration in (30.0, 1200.0, 2880.0, 8000.0):
             self.assertGreaterEqual(repair_allowance(duration), window_limit(duration))
             self.assertLessEqual(repair_allowance(duration) * len(LADDER), duration)
@@ -240,7 +242,7 @@ class CapTests(unittest.TestCase):
         with self.assertRaisesRegex(TimingFault, "window limit"):
             _ = plan(island(10, 420), 1200.0)
         (window,) = plan(island(10, 390), 1200.0)
-        self.assertLess(window.longest, 400.0)
+        self.assertGreater(window.longest, 0.10 * 1200.0)
 
     def test_short_episode_total_over_one_window_raises(self) -> None:
         words = [w for base in (10, 1000) for w in island(base, 300)]
