@@ -189,8 +189,13 @@ def recheck(video_file: str, profile: Profile = DEFAULT_LEGACY_PROFILE) -> Reche
                 # The same checks a re-render or a repair applies before publishing.
                 validate_srt(render_srt(rebuilt, duration, profile), duration)
             except ScribeError:
-                repairs.block(conn, fingerprint, profile, "recheck")
-                return Recheck(True, windows, duration)
+                # Without a planned window, a repair-only retry has nothing to repair.
+                if windows:
+                    repairs.block(conn, fingerprint, profile, "recheck")
+                    return Recheck(True, windows, duration)
+                raise ValueError(
+                    "saved responses fail validation; review the job by hand"
+                ) from None
             if reason == "recheck":
                 _ = conn.execute(
                     "DELETE FROM repair_blocks WHERE fingerprint = ? AND revision = ?",

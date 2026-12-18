@@ -322,13 +322,14 @@ def _reach(
     for frontier, chosen in ends.items():
         visit(frontier, chosen)
         for piece in pieces:
-            if frontier <= piece.first <= need_first:
+            if frontier <= piece.first <= need_first and piece.end not in reached:
                 visit(piece.end, [*chosen, piece])
     while queue:
         sample = heapq.heappop(queue)
         if sample < need_end:
             for piece in starts.get(sample, []):
-                visit(piece.end, [*reached[sample], piece])
+                if piece.end not in reached:
+                    visit(piece.end, [*reached[sample], piece])
     return reached
 
 
@@ -339,8 +340,9 @@ def _cover(
 
     Windows are taken in time order. After each one, every sample where a covering run can
     end is kept, because a run that ends later may already span the next window. A run may
-    continue from there or a new one may start at or after it. Earlier listed pieces win
-    ties. Returns the chosen pieces and the windows no run can span.
+    continue from there or a new one may start at or after it. Any covering choice is
+    valid; earlier listed pieces are tried first. Returns the chosen pieces and the windows
+    no run can span.
     """
     starts: defaultdict[int, list[Piece]] = defaultdict(list)
     for piece in pieces:
@@ -367,9 +369,10 @@ def rebuild(
 ) -> object:
     """Offline: splice saved slices, taking the first valid response per slice in ladder order.
 
-    ``saved`` is in request order. Each planned window must be spanned by valid slices, and
-    slices from a later plan are preferred, so a window widened by a newer detector uses its
-    own repair. Other valid slices that overlap nothing chosen are spliced in as well.
+    ``saved`` is in request order. Each planned window must be spanned by valid slices from
+    any mix of plans, so a window widened by a newer detector can use its own repair. Slices
+    from later plans are tried first. Other valid slices that overlap nothing chosen are
+    spliced in as well.
     """
     words = spoken(parse_words(transcript, duration, profile))
     windows = plan(words, duration)
