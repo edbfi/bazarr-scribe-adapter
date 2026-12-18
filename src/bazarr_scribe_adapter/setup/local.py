@@ -186,6 +186,13 @@ def _changes(old: Settings, new: Settings) -> list[Change]:
             _sources(item),
             "Translate only from subtitles in these audio languages.",
         )
+        add(
+            f"{label} Lingarr URL",
+            (previous.lingarr_url or "") if previous else "",
+            item.lingarr_url or "",
+            "Read Lingarr here instead of at the address Bazarr uses.",
+            True,
+        )
     return changes
 
 

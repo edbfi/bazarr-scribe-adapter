@@ -3,6 +3,7 @@
 import io
 import json
 from collections import deque
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 from urllib.parse import parse_qs
@@ -13,7 +14,7 @@ from rich.console import Console
 
 from bazarr_scribe_adapter import settings
 from bazarr_scribe_adapter.profiles import configured_languages, default_captions
-from bazarr_scribe_adapter.setup import questions
+from bazarr_scribe_adapter.setup import local, questions
 from bazarr_scribe_adapter.setup.terminal import Terminal
 from bazarr_scribe_adapter.setup.wizard import run
 
@@ -340,6 +341,33 @@ def test_existing_config_repeat_and_new_paid_budget(home: Path) -> None:
     updated = settings.parse_settings(Path(str(home) + ".new").read_text())
     assert updated.mode == "automatic" and updated.grace_seconds == 0
     assert updated.limits and updated.limits.max_seconds == 300
+
+
+def test_rerun_with_one_lingarr_url_drops_the_adapter_override(home: Path) -> None:
+    services = Services()
+    _ = drive(services, start(home) + connection(1, 1) + ["n", "n", "APPLY"])
+    config = settings.parse_settings(home.read_text())
+    stale = replace(config.instances[0], lingarr_url="https://old.private")
+    _ = home.write_text(local.render(replace(config, instances=(stale,))))
+    services.writes.clear()
+    repeated = [
+        "",
+        "",
+        "y",
+        "https://callback.private/prefix",
+        "y",
+        "y",
+        "https://l1.private/prefix",
+        "private-key-l1",
+        "y",
+        "n",
+        "n",
+        "APPLY",
+    ]
+    ui = drive(services, [str(home), "y", "", "", "", "", *repeated])
+    assert "Lingarr URL" in ui.summary.json()
+    updated = settings.parse_settings(Path(str(home) + ".new").read_text())
+    assert updated.instances[0].lingarr_url is None
 
 
 def test_retry_replaces_the_failed_pair_only(home: Path) -> None:
