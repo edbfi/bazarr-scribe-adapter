@@ -17,7 +17,7 @@ from bazarr_scribe_adapter.scribe.transcript import parse_words
 from bazarr_scribe_adapter.scribe.validation import validate_srt
 from bazarr_scribe_adapter.settings import REVIEW_DIR
 from bazarr_scribe_adapter.storage import repairs
-from bazarr_scribe_adapter.storage.jobs import clear_unbilled, connect, exclusive_job
+from bazarr_scribe_adapter.storage.jobs import clear_unbilled, connect, exclusive_job, restore
 
 if TYPE_CHECKING:
     import sqlite3
@@ -128,11 +128,15 @@ def _publish(
 
 @dataclass(frozen=True)
 class Recheck:
-    """Whether a recheck marked the job for repair, its repair plan and its duration."""
+    """Whether a recheck marked the job for repair, its repair plan and its duration.
+
+    ``published`` is set when a marked job's saved responses passed and replaced its subtitle.
+    """
 
     marked: bool
     windows: list[Window]
     duration: float
+    published: bool = False
 
 
 def recheck(video_file: str, profile: Profile = DEFAULT_LEGACY_PROFILE) -> Recheck:
@@ -140,8 +144,9 @@ def recheck(video_file: str, profile: Profile = DEFAULT_LEGACY_PROFILE) -> Reche
 
     When its saved responses no longer produce a valid subtitle, the job is marked so that a
     re-armed permit pays for a repair-only retry, and the full repair plan is returned. The
-    cached subtitle stays in service until that retry succeeds. Otherwise nothing changes,
-    and an earlier mark is cleared.
+    cached subtitle stays in service until that retry succeeds. If the responses pass and
+    the job was marked, a retry stopped before publishing left them: their subtitle replaces
+    the cached one offline. Otherwise nothing changes.
     """
     with exclusive_job() as acquired:
         if not acquired:
@@ -150,10 +155,11 @@ def recheck(video_file: str, profile: Profile = DEFAULT_LEGACY_PROFILE) -> Reche
             _ = conn.execute("BEGIN IMMEDIATE")
             # Connections use SQLite's default tuple row factory.
             rows = cast(
-                "list[tuple[object, object, object, object]]",
+                "list[tuple[object, object, object, object, object]]",
                 conn.execute(
                     """
-                    SELECT j.fingerprint, j.status, j.duration, b.reason FROM jobs AS j
+                    SELECT j.fingerprint, j.status, j.duration, b.reason, j.srt IS NOT NULL
+                    FROM jobs AS j
                     LEFT JOIN repair_blocks AS b
                       ON b.fingerprint = j.fingerprint AND b.revision = j.revision
                     WHERE j.revision = ? AND j.path_hash = ? LIMIT 2
@@ -163,10 +169,14 @@ def recheck(video_file: str, profile: Profile = DEFAULT_LEGACY_PROFILE) -> Reche
             )
             if len(rows) != 1:
                 raise ValueError("expected exactly one transcription for the video path")
-            fingerprint, status, duration, reason = rows[0]
+            fingerprint, status, duration, reason, cached = rows[0]
             if not isinstance(fingerprint, str) or not isinstance(duration, (int, float)):
                 raise ValueError("invalid transcription record")
             duration = float(duration)
+            if status == "claimed" and cached:
+                # An interrupted recheck retry: with the job lock held, serve it again.
+                restore(conn, fingerprint, profile)
+                status, reason = "success", "recheck"
             if status != "success":
                 raise ValueError("job is not delivered; use --arm, --rerender or --import-srt")
             if reason not in (None, "rerendered", "recheck"):
@@ -187,7 +197,8 @@ def recheck(video_file: str, profile: Profile = DEFAULT_LEGACY_PROFILE) -> Reche
             try:
                 rebuilt = rebuild(transcript, ledger.saved_slices(), duration, profile)
                 # The same checks a re-render or a repair applies before publishing.
-                validate_srt(render_srt(rebuilt, duration, profile), duration)
+                srt = render_srt(rebuilt, duration, profile)
+                validate_srt(srt, duration)
             except ScribeError:
                 # Without a planned window, a repair-only retry has nothing to repair.
                 if windows:
@@ -196,17 +207,19 @@ def recheck(video_file: str, profile: Profile = DEFAULT_LEGACY_PROFILE) -> Reche
                 raise ValueError(
                     "saved responses fail validation; review the job by hand"
                 ) from None
-            if reason == "recheck":
-                _ = conn.execute(
-                    "DELETE FROM repair_blocks WHERE fingerprint = ? AND revision = ?",
-                    (fingerprint, profile.revision),
-                )
-                # Retire a permit re-armed for the mark so it cannot fund a new transcript.
-                _ = conn.execute(
-                    "UPDATE permits SET claimed = 1 WHERE path_hash = ?",
-                    (profile.permit_key(video_file),),
-                )
-            return Recheck(False, [], duration)
+            if reason != "recheck":
+                return Recheck(False, [], duration)
+            _ = conn.execute(
+                "UPDATE jobs SET srt = ? WHERE fingerprint = ? AND revision = ?",
+                (srt, fingerprint, profile.revision),
+            )
+            repairs.block(conn, fingerprint, profile, "rerendered")
+            # Retire a permit re-armed for the mark so it cannot fund a new transcript.
+            _ = conn.execute(
+                "UPDATE permits SET claimed = 1 WHERE path_hash = ?",
+                (profile.permit_key(video_file),),
+            )
+            return Recheck(False, [], duration, published=True)
 
 
 def release(video_file: str, profile: Profile = DEFAULT_LEGACY_PROFILE) -> None:

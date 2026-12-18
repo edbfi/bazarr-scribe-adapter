@@ -303,7 +303,7 @@ class RepairTests(GatewayCase):
         argv = ["scribe", "--language", "tr", "--recheck", VIDEO]
         with patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()) as output:
             cli.main()
-        self.assertIn("Marked for a repair-only retry · 1 window(s)", output.getvalue())
+        self.assertIn("Marked for a repair-only retry · 1 window(s) cover", output.getvalue())
         self.assertIn("0:00:08 to 0:00:12", output.getvalue())
         self.assertIn(
             "Run --language tr --no-captions --arm '/tv/Türkçe/episode.mkv' 30,", output.getvalue()
@@ -353,6 +353,22 @@ class RepairTests(GatewayCase):
             row = cast("tuple[str, str]", conn.execute("SELECT status, srt FROM jobs").fetchone())
             self.assertEqual(row, ("success", delivered))
             self.assertTrue(repairs.marked(conn, FINGERPRINT, TURKISH))
+
+        # A retry that saved its slice before stopping is published offline by a recheck.
+        class Crash(BaseException):
+            pass
+
+        self.answers = [httpx.Response(200, json=GOOD)]
+        with (
+            patch.object(transcription, "render_srt", side_effect=Crash),
+            self.assertRaises(Crash),
+        ):
+            _ = transcription.process_audio(
+                io.BytesIO(AUDIO), len(AUDIO), bytes.fromhex(FINGERPRINT), VIDEO, TURKISH, "srt"
+            )
+        self.assertTrue(recovery.recheck(VIDEO, TURKISH).published)
+        self.assertIn("Hayır dedim.", self.asr(AUDIO).text)
+        self.assertFalse(recovery.recheck(VIDEO, TURKISH).marked)
 
     def test_recheck_leaves_rejected_and_imported_subtitles_to_the_operator(self) -> None:
         jobs.arm(VIDEO, 30)

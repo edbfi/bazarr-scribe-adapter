@@ -31,12 +31,15 @@ def _clock(seconds: int) -> str:
 
 
 def _report(video_file: str, profile: Profile, result: Recheck) -> None:
+    if result.published:
+        print("Saved responses now pass. Their subtitle replaced the cached one.")
+        return
     if not result.marked:
         print("Saved responses pass the current checks. Nothing to repair.")
         return
     windows = result.windows
     seconds = sum(window.longest for window in windows)
-    print(f"Marked for a repair-only retry · {len(windows)} window(s) · up to {seconds:.1f}s")
+    print(f"Marked for a repair-only retry · {len(windows)} window(s) cover {seconds:.1f}s")
     for window in windows:
         print(f"  {_clock(math.floor(window.left[0]))} to {_clock(math.ceil(window.right[1]))}")
     captions = "--captions" if profile.captions else "--no-captions"
