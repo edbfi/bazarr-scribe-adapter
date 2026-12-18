@@ -487,6 +487,9 @@ def rebuild(
                 fallbacks.append(piece)
     # Retimed slices are a last resort, only where valid slices cannot cover a window.
     chosen, missing = _cover(pieces, windows, duration, fallbacks)
+    if missing and fallbacks:
+        # A retimed slice dropped for one window may be the only one that spans the next.
+        chosen, missing = _cover([*pieces, *fallbacks], windows, duration)
     if missing:
         raise TimingFault("Saved repairs do not cover every timing fault")
     for piece in pieces:

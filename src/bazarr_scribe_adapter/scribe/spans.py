@@ -154,12 +154,14 @@ def retime(words: Sequence[Word], length: float) -> dict[int, tuple[float, float
     slice edges, at no more than ``MAX_RETIMED_WORD_SECONDS`` per word and centred on its
     stamps. A run qualifies only if it is stacked within one cluster window, every word
     reports a confident logprob and the silence fits it at ``MIN_RETIMED_WORD_SECONDS`` per
-    word. A slice may hold fewer zero-length words than one cluster fault, must have some
-    credible speech, and must not already break the cluster rule. The caller must still
+    word. A slice may hold fewer zero-length words than one cluster fault, must have a
+    credible word at least that long, and must not already break the cluster rule. The caller must still
     pass the result through ``faults``: retiming never relaxes the character-rate,
     cluster or long-word rules.
     """
-    if sum(map(_zero_length, words)) >= MAX_CLUSTER_WORDS or all(map(suspicious, words)):
+    if sum(map(_zero_length, words)) >= MAX_CLUSTER_WORDS or not any(
+        not suspicious(w) and w.end - w.start >= MIN_RETIMED_WORD_SECONDS for w in words
+    ):
         return None
     # The cluster rule of ``faults`` on the original stamps: spreading must not hide it.
     if any(

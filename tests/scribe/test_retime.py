@@ -169,6 +169,7 @@ class RetimeRuleTests(unittest.TestCase):
             ),
             # Speech beside the stack must be credible, not stretched or doubtful.
             "doubtful speech": ([*stack("dur", 5.0, 8), spoken("bir", 9.0, 9.4, -2.0)], False),
+            "only a sliver": ([*stack("hayır", 5.0, 8), spoken("hayır", 5.0, 5.02)], False),
         }
         for name, (words, expected) in shapes.items():
             with self.subTest(name):
@@ -419,3 +420,26 @@ class RebuildRetimeTests(unittest.TestCase):
             word_texts(result, 200.0),
             ["a", "bir", "iki", "b", "c", "Haydi", *["dur"] * 8, "git", "d"],
         )
+
+    def test_a_retimed_slice_spanning_two_windows_still_covers_both(self) -> None:
+        loop = [word("hayır", 0, 0) for _ in range(9)]
+        original = {
+            "language_code": "tur",
+            "words": [
+                word("a", 98, 99),
+                *({**token, "start": 100, "end": 100} for token in loop),
+                word("b", 101.5, 102),
+                word("c", 128, 129),
+                *({**token, "start": 130, "end": 130} for token in loop),
+                word("d", 131.5, 132),
+            ],
+        }
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        small = [spoken("Haydi", 0.1, 0.4, -0.1), *stack("dur", 1.5, 8), spoken("git", 2.0, 2.3)]
+        stacked = write(directory, "stacked.json", response(tokens(small)))
+        # A valid slice covers only the first window. One retimed slice spans both.
+        head = write(directory, "head.json", response([word("bir", 0.5, 0.9)]))
+        saved = [(99 * RATE, 110 * RATE, head)]
+        saved += [(99 * RATE, round(131.4 * RATE), stacked)] * len(LADDER)
+        result = rebuild(original, saved, 200.0, PROFILE)
+        self.assertEqual(word_texts(result, 200.0), ["a", "Haydi", *["dur"] * 8, "git", "d"])
