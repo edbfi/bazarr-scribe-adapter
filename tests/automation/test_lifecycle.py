@@ -88,6 +88,16 @@ class LifecycleTests(unittest.TestCase):
         assert row is not None
         self.assertEqual((row.state, row.attempts, self.rows.breaker().failures), ("retry", 1, 0))
 
+    def test_recovery_keeps_a_target_bazarr_asked_to_wait(self) -> None:
+        for _ in range(lifecycle.BREAKER_THRESHOLD):
+            self.rows.failure(0, "down")
+        self.send(EPISODE, 100)
+        self.rows.throttled(EPISODE.ref, "da", 100, 400)
+        self.rows.success()
+        row = self.rows.get(EPISODE.ref, "da")
+        assert row is not None
+        self.assertEqual(row.ready_at, 400)
+
     def test_without_lingarr_a_target_stops_after_its_attempts(self) -> None:
         # Nothing shows why another translator failed, so it is not retried daily.
         late = 1000 + lifecycle.QUEUE_SECONDS

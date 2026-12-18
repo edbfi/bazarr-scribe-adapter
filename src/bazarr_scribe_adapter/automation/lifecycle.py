@@ -29,7 +29,8 @@ UNREACHABLE = "lost while Lingarr was unreachable"
 LOST = "lost before reaching Lingarr"
 THROTTLED = "Bazarr asked to wait"
 # Outcomes that are not the subtitle's fault. While the breaker is open, such a target
-# waits its turn as a probe behind any other. All but THROTTLED also feed the breaker.
+# waits its turn as a probe behind any other. All but THROTTLED also feed the breaker,
+# and recovery releases them.
 BACKEND = (SERVICES_FAILED, UNREACHABLE, LOST, THROTTLED)
 UNINDEXED = "translated but not indexed by Bazarr"
 ACTIVE = ("Pending", "InProgress")
@@ -715,11 +716,12 @@ class Lifecycle:
             # Targets held back by the outage need not wait out their own delay.
             with self.db:
                 # One past its attempts keeps its daily retry, so a subtitle that always
-                # fails is not sent again on every recovery.
+                # fails is not sent again on every recovery. One Bazarr asked to wait waits.
+                held = (SERVICES_FAILED, UNREACHABLE, LOST)
                 _ = self.db.execute(
                     "UPDATE translations SET ready_at=0 WHERE instance=? AND state='retry' "
-                    + f"AND attempts<? AND reason IN ({','.join('?' * len(BACKEND))})",
-                    (self.instance, MAX_ATTEMPTS, *BACKEND),
+                    + f"AND attempts<? AND reason IN ({','.join('?' * len(held))})",
+                    (self.instance, MAX_ATTEMPTS, *held),
                 )
         if breaker != CLOSED:
             self._save(CLOSED)
