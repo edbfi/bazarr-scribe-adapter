@@ -183,24 +183,24 @@ class AcceptTests(unittest.TestCase):
         late = {"language_code": "tur", "words": [word("geç", 2.1, 2.2)]}
         self.assertFalse(accept(late, 0, 2 * RATE, PROFILE, speech=True))
 
-    def test_confident_speech_is_protected_but_mistimed_words_are_not(self) -> None:
-        for start, end, expected in ((3.0, 3.5, True), (3.0, 3.0, False), (3.0, 12.0, False)):
-            with self.subTest(start=start, end=end):
-                words = credible([Word("sessiz", start, end, True, False, logprob=-0.2)])
+    def test_mistimed_or_unconfident_words_do_not_protect_a_slice(self) -> None:
+        cases = (
+            (3.0, 3.5, None, True),
+            (3.0, 3.5, LOW_LOGPROB, True),
+            (3.0, 3.5, -1.02, False),
+            (3.0, 3.0, None, False),
+            (3.0, 12.0, None, False),
+        )
+        for start, end, logprob, expected in cases:
+            with self.subTest(start=start, end=end, logprob=logprob):
+                words = credible([Word("yok,", start, end, True, False, logprob=logprob)])
                 self.assertIs(had_speech(words, 0, 10 * RATE, DURATION), expected)
-
-    def test_only_confident_words_count_as_speech(self) -> None:
-        cases = ((None, True), (-0.04, True), (LOW_LOGPROB, True), (-1.02, False), (-2.47, False))
-        for logprob, expected in cases:
-            with self.subTest(logprob=logprob):
-                words = [Word("yok,", 3.0, 3.12, True, False, logprob=logprob)]
-                self.assertIs(had_speech(words, 0, 10 * RATE, DURATION), expected)
-        # One confident word among low-confidence ones still protects the slice.
+        # One confident word among unconfident ones still protects the slice.
         mixed = [
             Word("yok,", 3.0, 3.12, True, False, logprob=-2.32),
             Word("Anne.", 6.0, 6.4, True, False, logprob=-0.5),
         ]
-        self.assertTrue(had_speech(mixed, 0, 10 * RATE, DURATION))
+        self.assertTrue(had_speech(credible(mixed), 0, 10 * RATE, DURATION))
 
     def test_wrong_language_is_rejected(self) -> None:
         response = {"language_code": "eng", "words": [word("Hello", 0.5, 1.0)]}

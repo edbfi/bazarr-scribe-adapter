@@ -13,13 +13,12 @@ from bazarr_scribe_adapter.scribe import pcm, pool
 from bazarr_scribe_adapter.scribe.errors import ScribeError
 from bazarr_scribe_adapter.scribe.provider import Params, Recorder, load_response, submit
 from bazarr_scribe_adapter.scribe.spans import (
-    LOW_LOGPROB,
     TimingFault,
     Window,
     faults,
-    mistimed,
     plan,
     spoken,
+    suspicious,
 )
 from bazarr_scribe_adapter.scribe.transcript import parse_tokens, parse_words
 
@@ -82,23 +81,19 @@ def accept(
 
 
 def credible(words: Sequence[Word]) -> list[Word]:
-    """Normally timed words, however confident. Collapsed ones may be hallucinations."""
+    """Words that are normally timed, confident and outside every hard fault.
+
+    A hallucination loop can end in a few normally timed words that score poorly. The
+    planner already treats those as suspicious, so they do not count as speech either.
+    """
     bad = faults(words)
-    return [w for index, w in enumerate(words) if index not in bad and not mistimed(w)]
+    return [w for index, w in enumerate(words) if index not in bad and not suspicious(w)]
 
 
 def had_speech(words: Sequence[Word], first: int, end: int, duration: float) -> bool:
-    """Whether a confident credible original word starts inside the slice.
-
-    A hallucination loop can end in a few normally timed words that the model scored
-    poorly. Low-confidence words alone do not outweigh an empty re-transcription.
-    """
+    """Whether any credible original word starts inside the slice."""
     low, high = first / pcm.SAMPLE_RATE, end / pcm.SAMPLE_RATE
-    return any(
-        (low <= w.start < high or w.start >= high >= duration)
-        and (w.logprob is None or w.logprob >= LOW_LOGPROB)
-        for w in words
-    )
+    return any(low <= w.start < high or w.start >= high >= duration for w in words)
 
 
 def _rebased(token: object, offset: float, length: float) -> object | None:
