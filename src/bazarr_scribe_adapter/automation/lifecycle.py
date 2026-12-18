@@ -64,7 +64,7 @@ def initialize(db: sqlite3.Connection) -> None:
         _ = db.execute("""
             CREATE TABLE IF NOT EXISTS breakers (
                 instance TEXT PRIMARY KEY, state TEXT NOT NULL, failures INTEGER NOT NULL,
-                opens INTEGER NOT NULL, ready_at REAL NOT NULL, reason TEXT, probe TEXT
+                opens INTEGER NOT NULL, ready_at REAL NOT NULL, reason TEXT
             )
         """)
 
@@ -160,8 +160,6 @@ class Breaker:
     opens: int
     ready_at: float
     reason: str | None
-    # The target of the last failed probe. The next probe prefers another one.
-    probe: str | None = None
 
 
 CLOSED = Breaker("closed", 0, 0, 0, None)
@@ -237,10 +235,17 @@ class Lifecycle:
         both = (jobs & sent).total()
         return max(ours, seen.queue.total() + (seen.active or 0) - both)
 
-    def others_due(self, now: float, kind: Kind) -> bool:
-        """Whether a target of the other media kind is due for a retry."""
+    def others_first(self, now: float, kind: Kind, failed_at: float) -> bool:
+        """Whether the other media kind has a due target to probe before this one.
+
+        That is one that failed for another reason, or with the backend before ``failed_at``.
+        """
         return any(
-            row.ref.kind != kind and due(row, now) for row in self.rows() if row.state == "retry"
+            row.ref.kind != kind
+            and due(row, now)
+            and (row.reason not in BACKEND or row.changed_at < failed_at)
+            for row in self.rows()
+            if row.state == "retry"
         )
 
     def extracting(self, ref: Ref) -> bool:
@@ -515,21 +520,14 @@ class Lifecycle:
 
     def _backend(self, row: Translation, now: float, reason: str) -> None:
         """Retry after a failure that may be the backend's, and count it for the breaker."""
-        before = self.breaker()
-        target = key(row.ref, row.language)
-        probe = before.state == "probing"
+        probe = self.breaker().state == "probing"
         self.failure(now, reason)
         breaker = self.breaker()
-        if probe:
-            # A failed probe costs no attempt.
-            self._save(replace(breaker, probe=target))
-        # While other requests succeed, the failure is this subtitle's. A target probed
-        # again because no other could, once probes are hourly, pays an attempt, so a
-        # subtitle that alone fails cannot probe forever.
+        # While other requests succeed, the failure is this subtitle's. Probes are free while
+        # they back off. Once they are hourly, each failed probe costs its target an
+        # attempt, so subtitles that always fail cannot probe forever, alone or in turn.
         count = breaker.state == "closed" or (
-            probe
-            and before.probe == target
-            and backoff.capped(breaker.opens, backoff.PROBE_BASE, backoff.PROBE_CAP)
+            probe and backoff.capped(breaker.opens, backoff.PROBE_BASE, backoff.PROBE_CAP)
         )
         self._retry(row, now, reason, count=count)
 
@@ -572,9 +570,9 @@ class Lifecycle:
 
     def breaker(self) -> Breaker:
         row = cast(
-            "tuple[BreakerState, int, int, float, str | None, str | None] | None",
+            "tuple[BreakerState, int, int, float, str | None] | None",
             self.db.execute(
-                """SELECT state, failures, opens, ready_at, reason, probe
+                """SELECT state, failures, opens, ready_at, reason
                 FROM breakers WHERE instance=?""",
                 (self.instance,),
             ).fetchone(),
@@ -584,9 +582,9 @@ class Lifecycle:
     def _save(self, breaker: Breaker) -> None:
         with self.db:
             _ = self.db.execute(
-                """INSERT INTO breakers VALUES (?,?,?,?,?,?,?) ON CONFLICT(instance) DO UPDATE SET
+                """INSERT INTO breakers VALUES (?,?,?,?,?,?) ON CONFLICT(instance) DO UPDATE SET
                 state=excluded.state, failures=excluded.failures, opens=excluded.opens,
-                ready_at=excluded.ready_at, reason=excluded.reason, probe=excluded.probe""",
+                ready_at=excluded.ready_at, reason=excluded.reason""",
                 (
                     self.instance,
                     breaker.state,
@@ -594,7 +592,6 @@ class Lifecycle:
                     breaker.opens,
                     breaker.ready_at,
                     breaker.reason,
-                    breaker.probe,
                 ),
             )
 

@@ -174,19 +174,27 @@ class LifecycleTests(unittest.TestCase):
         self.send(EPISODE, 30_000)
         self.assertEqual([r.reason for r in self.rows.rows()], [None])
 
-    def test_an_outage_costs_targets_that_take_turns_probing_nothing(self) -> None:
+    def test_subtitles_that_always_fail_stop_even_when_they_take_turns(self) -> None:
         for _ in range(lifecycle.BREAKER_THRESHOLD):
             self.rows.failure(0, "down")
         error = "All configured batch translation services failed."
-        now = 0.0
-        for request_id in range(1, 30):
-            item = (EPISODE, MOVIE)[request_id % 2]
-            now = self.rows.breaker().ready_at + 1
+        sent = 0
+        for item in [EPISODE, MOVIE] * 20:
+            row = self.rows.get(item.ref, "da")
+            if row is not None and row.state == "failed":
+                continue
+            now = max(self.rows.breaker().ready_at, row.ready_at if row else 0) + 1
             self.assertTrue(self.rows.admit(now))
             self.send(item, now)
-            failed = replace(running(request_id, item), status="Failed", error=error)
+            sent += 1
+            failed = replace(running(sent, item), status="Failed", error=error)
             self.rows.settle(Observation(Counter(), [failed], 0, now + 1), now + 1)
-        self.assertEqual([(r.state, r.attempts) for r in self.rows.rows()], [("retry", 0)] * 2)
+        self.assertEqual(
+            [(r.state, r.attempts) for r in self.rows.rows()],
+            [("failed", lifecycle.MAX_ATTEMPTS)] * 2,
+        )
+        # Three probes back off to hourly for free. From then on each costs an attempt.
+        self.assertEqual(sent, 3 + 2 * lifecycle.MAX_ATTEMPTS)
 
     def test_a_target_that_alone_fails_every_probe_eventually_stops(self) -> None:
         for _ in range(lifecycle.BREAKER_THRESHOLD):
@@ -213,6 +221,10 @@ class LifecycleTests(unittest.TestCase):
     def test_due_targets_of_the_other_media_type_take_the_probe_first(self) -> None:
         self.send(MOVIE, 0)
         self.rows.refused(MOVIE.ref, "da", 0, "test")
-        self.assertFalse(self.rows.others_due(100, "episode"))
-        self.assertTrue(self.rows.others_due(10_000, "episode"))
-        self.assertFalse(self.rows.others_due(10_000, "movie"))
+        self.assertFalse(self.rows.others_first(100, "episode", 0))
+        self.assertTrue(self.rows.others_first(10_000, "episode", 0))
+        self.assertFalse(self.rows.others_first(10_000, "movie", 0))
+        # Among backend failures, only an older one goes first.
+        self.rows.refused(MOVIE.ref, "da", 50, lifecycle.SERVICES_FAILED)
+        self.assertTrue(self.rows.others_first(10_000, "episode", 100))
+        self.assertFalse(self.rows.others_first(10_000, "episode", 50))

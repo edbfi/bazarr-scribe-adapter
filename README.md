@@ -94,12 +94,13 @@ Retries wait 5 minutes, then double up to 6 hours, with jitter. After 8 failures
 own, a target stops and is reported. Three backend failures in a row pause translation
 for the whole instance. After 5 minutes, then up to an hour between probes, the worker
 sends one request. When a translation succeeds, translation resumes. Probes take turns,
-starting with the target that failed longest ago. Failed probes cost no retry while other
-targets can take the next turn. A target probed again because no other could pays one
-once probes are hourly, so a subtitle that alone keeps failing every service stops after
-8. So does a sole good target in an outage longer than about half a day. Jobs that Bazarr
-loses before Lingarr records them also count as backend failures. Settled targets of
-media removed from Bazarr are forgotten.
+starting with the target that failed longest ago. Failed probes cost no retry while they
+back off. Once they are hourly, each failed probe costs its target one, so subtitles that
+always fail stop after 8 each instead of probing forever. The price is that an outage of
+more than about 8 hours per waiting target stops those targets too. Jobs that Bazarr
+loses before Lingarr records them also count as backend failures, so a Bazarr restart
+can pause translation until the next probe. Settled targets of media removed from Bazarr
+are forgotten.
 
 At most `max_translations` translations are queued or running at once per instance.
 The count includes requests Lingarr is running for anyone else. Bazarr runs only a few
