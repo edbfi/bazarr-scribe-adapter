@@ -50,14 +50,19 @@ AMBIGUOUS_TAGS = frozenset(
 )
 
 
-def source_for(item: Item, scope: Container[str] | None = None) -> Subtitle | None:
-    """Pick the one subtitle to translate from. A ``None`` scope allows any audio language."""
-    # Prefer the post-processed external file. Forced subtitles cover only fragments.
-    sources = [
+def eligible(item: Item, scope: Container[str] | None) -> list[Subtitle]:
+    """Subtitles that may be translated. A ``None`` scope allows any audio language."""
+    # Forced subtitles cover only fragments.
+    return [
         s
         for s in item.subtitles
         if not s.forced and s.language in item.audio and (scope is None or s.language in scope)
     ]
+
+
+def source_for(item: Item, scope: Container[str] | None = None) -> Subtitle | None:
+    # Prefer the post-processed external file.
+    sources = eligible(item, scope)
     if len({s.language for s in sources}) != 1:
         return None
     return min(sources, key=lambda s: (s.path is None, s.hi, s.id))
@@ -184,11 +189,7 @@ class Worker:
         scope = self.sources()
         # Without a single eligible source today, a transcript feeds translation only if
         # no other in-scope subtitle language is indexed.
-        others = {
-            s.language
-            for s in item.subtitles
-            if not s.forced and s.language in item.audio and (scope is None or s.language in scope)
-        } - {language}
+        others = {s.language for s in eligible(item, scope)} - {language}
         feeds = (scope is None or language in scope) and not others
         if language not in self.targets(item) and not feeds:
             logger.debug("%s · %s would fill no target or translation source", label, language)
