@@ -1027,15 +1027,26 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.refuse = 429
         for at in (1000, 1100, 1599):
             await self.scan("translate", at)
-        self.assertEqual((len(self.translations), self.tracked()), (1, {}))
-        # Bazarr refuses the request itself. The target pays, and the wait doubles again.
+        self.assertEqual((len(self.translations), self.tracked()), (1, {"da": ("retry", 0)}))
+        # Bazarr refuses the request itself. A target not tried yet takes that probe, so one
+        # Bazarr keeps throttling cannot hold the others back. It pays, and the wait doubles.
         self.refuse = 400
         await self.scan("translate", 1600)
         await self.scan("translate", 2799)
-        self.assertEqual((len(self.translations), self.tracked()), (2, {"da": ("retry", 1)}))
+        self.assertEqual(self.translations[1:], [(SOURCE, "en")])
+        self.assertEqual(self.tracked(), {"da": ("retry", 0), "en": ("retry", 1)})
         self.refuse = None
         await self.scan("translate", 2800)
         self.assertEqual(len(self.translations), 3)
+
+    async def test_a_redirect_leaves_the_request_unconfirmed(self) -> None:
+        self.indexed = ("tr",)
+        self.missing = ("da",)
+        # A proxy redirected the request. Bazarr may have queued it, and the target pays
+        # nothing until its queue says otherwise.
+        self.refuse = 307
+        await self.scan("translate", 1000)
+        self.assertEqual(self.tracked(), {"da": ("queued", 0)})
 
     async def test_bazarr_throttling_holds_every_scan_until_the_next_pass(self) -> None:
         self.indexed = ("tr",)
@@ -1043,7 +1054,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.targets = ()
         self.refuse = 429
         await self.scan("translate", 1000, kinds=("episode",))
-        self.assertEqual((len(self.translations), self.tracked()), (1, {}))
+        self.assertEqual((len(self.translations), self.tracked()), (1, {"da": ("retry", 0)}))
         # Another scan of the instance in the same pass sends nothing, even once Bazarr
         # would take it.
         self.refuse = None

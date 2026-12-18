@@ -103,14 +103,15 @@ Three backend failures in a row pause translation for the whole instance. Each o
 costs its target an attempt, like any failure while translation runs. While translation
 is paused, backend failures cost nothing. After 5 minutes the worker sends one request
 as a probe, and each probe doubles the wait for the next, up to an hour, whether it
-fails or ends without a verdict, for example when Bazarr refuses it. When a translation
-succeeds, translation resumes and every target the outage held back with attempts left
-is due again. Probes go to targets that have not failed with the backend first, then to
+fails or ends without a verdict, for example when Bazarr refuses it. When the worker sees
+Lingarr complete a request it tracks, translation resumes and every target the outage
+held back with attempts left is due again. Probes go to targets that have not failed with the backend first, then to
 the target that failed with it longest ago. A scan of episodes or movies probes with a
 target that failed with the backend only if the other kind's last scan offered nothing
 better. Jobs that Bazarr loses before Lingarr records them also count as backend
 failures, so a Bazarr restart can pause translation until the next probe. If Bazarr
-answers a translation request with 429, the instance sends no more until the next pass.
+answers a translation request with 429, the instance sends no more until the next pass,
+and that target probes after the others.
 Settled targets of media removed from Bazarr are forgotten.
 
 At most `max_translations` translations are queued or running at once per instance.

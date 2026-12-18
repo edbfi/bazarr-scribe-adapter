@@ -329,8 +329,9 @@ class Worker:
             self.lifecycle.restore(ref, target, previous)
             raise
         except httpx.HTTPStatusError as exc:
-            if exc.response.is_server_error:
-                # A proxy may answer after Bazarr queued it. Its queue tells next pass.
+            if not exc.response.is_client_error:
+                # A proxy may answer, or redirect, after Bazarr queued it. Its queue tells
+                # next pass.
                 logger.warning(
                     "%s · %s translation unconfirmed · %s · checking Bazarr's queue next pass",
                     label,
@@ -344,9 +345,7 @@ class Worker:
                 # fail. A refused probe also holds the next one until its wait is over.
                 self.capacity = 0
                 THROTTLED.add(self.instance.name)
-                # Bazarr queued nothing and asks for time. That is no fault of the target.
-                self.lifecycle.restore(ref, target, previous)
-                logger.warning("%s · %s translation deferred · HTTP 429", label, target)
+                self.lifecycle.throttled(ref, target, now)
             else:
                 # Bazarr checks the request before it queues anything.
                 self.lifecycle.refused(ref, target, now, f"Bazarr refused it with {code}")

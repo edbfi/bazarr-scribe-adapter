@@ -27,8 +27,10 @@ type State = Literal["queued", "running", "translated", "retry", "failed"]
 SERVICES_FAILED = "all Lingarr services failed"
 UNREACHABLE = "lost while Lingarr was unreachable"
 LOST = "lost before reaching Lingarr"
-# Failures that may be the backend's rather than the subtitle's. They feed the breaker.
-BACKEND = (SERVICES_FAILED, UNREACHABLE, LOST)
+THROTTLED = "Bazarr asked to wait"
+# Outcomes that are not the subtitle's fault. While the breaker is open, such a target
+# waits its turn as a probe behind any other. All but THROTTLED also feed the breaker.
+BACKEND = (SERVICES_FAILED, UNREACHABLE, LOST, THROTTLED)
 UNINDEXED = "translated but not indexed by Bazarr"
 ACTIVE = ("Pending", "InProgress")
 # Bazarr renames a running embedded translation while it extracts, so its pair is unknown.
@@ -447,6 +449,12 @@ class Lifecycle:
         if row is not None:
             self._retry(row, now, reason, count=True)
 
+    def throttled(self, ref: Ref, language: str, now: float) -> None:
+        """Bazarr queued nothing and asked for time. Retry at no cost, behind other probes."""
+        row = self.get(ref, language)
+        if row is not None:
+            self._retry(row, now, THROTTLED)
+
     def settle(self, seen: Observation, now: float) -> None:
         """Advance in-flight rows from what Bazarr and Lingarr reported.
 
@@ -619,7 +627,7 @@ class Lifecycle:
             row.ref.kind,
             row.ref.id,
             row.language,
-            f"in {round(wait / 60)}m" if wait else "when the backend recovers",
+            f"in {round(wait / 60)}m" if wait else "when translation may go on",
             reason,
         )
 
