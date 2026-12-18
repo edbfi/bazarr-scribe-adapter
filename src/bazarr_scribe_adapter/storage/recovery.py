@@ -201,6 +201,11 @@ def recheck(video_file: str, profile: Profile = DEFAULT_LEGACY_PROFILE) -> Reche
                     "DELETE FROM repair_blocks WHERE fingerprint = ? AND revision = ?",
                     (fingerprint, profile.revision),
                 )
+                # Retire a permit re-armed for the mark so it cannot fund a new transcript.
+                _ = conn.execute(
+                    "UPDATE permits SET claimed = 1 WHERE path_hash = ?",
+                    (profile.permit_key(video_file),),
+                )
             return Recheck(False, [], duration)
 
 
@@ -217,7 +222,8 @@ def release(video_file: str, profile: Profile = DEFAULT_LEGACY_PROFILE) -> None:
             rows = cast(
                 "list[tuple[object, object]]",
                 conn.execute(
-                    "SELECT fingerprint, status FROM jobs WHERE revision = ? AND path_hash = ? LIMIT 2",
+                    # A claimed job that keeps a subtitle is an interrupted recheck retry.
+                    "SELECT fingerprint, status FROM jobs WHERE revision = ? AND path_hash = ? AND srt IS NULL LIMIT 2",
                     (profile.revision, profile.permit_key(video_file)),
                 ).fetchall(),
             )

@@ -317,8 +317,9 @@ class RepairTests(GatewayCase):
             self.assertTrue(budget.authorize(conn, key, time.time()))
         self.assertEqual(self.asr(AUDIO).text, delivered)
         self.assertEqual((len(self.provider.calls), self.slices), (1, []))
-        # Only a permit re-armed for the path pays for the retry.
+        # Only a permit re-armed for the path pays for the retry, and only of that audio.
         jobs.arm(VIDEO, 30)
+        self.assertEqual(self.asr(AUDIO[:-2] + b"\x01\x00").status_code, 403)
         self.answers = [httpx.Response(200, json=GOOD)]
         self.assertIn("Hayır dedim.", self.asr(AUDIO).text)
         self.assertEqual((len(self.provider.calls), len(self.slices)), (1, 1))
@@ -339,8 +340,12 @@ class RepairTests(GatewayCase):
         with closing(jobs.connect()) as conn:
             claimed = jobs.claim(conn, FINGERPRINT, VIDEO, 30.0, TURKISH)
         self.assertEqual(claimed, jobs.Claim(202, repair=True, recheck=True))
-        # The service stopped mid-repair. Re-arming while idle restores the delivered job,
-        # still marked, with a fresh permit for the next retry.
+        # The service stopped mid-repair. The next request serves the subtitle again.
+        self.assertEqual(self.asr(AUDIO).text, delivered)
+        jobs.arm(VIDEO, 30)
+        with closing(jobs.connect()) as conn:
+            _ = jobs.claim(conn, FINGERPRINT, VIDEO, 30.0, TURKISH)
+        # So does re-arming while idle, which also issues a fresh permit for the next retry.
         with self.assertRaisesRegex(ValueError, "already used"), jobs.exclusive_job():
             jobs.arm(VIDEO, 30)
         jobs.arm(VIDEO, 30)

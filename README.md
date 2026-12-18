@@ -101,14 +101,15 @@ A delivered subtitle is served from the cache, so a better detector does not rea
 its own. `--recheck` runs the current checks on the saved responses offline, without a
 provider request. If they no longer produce a valid subtitle, it marks the job and prints
 the full repair plan. The cached subtitle stays in service. Re-arm the path and search for
-the subtitle again in Bazarr: the permit pays for a repair-only retry that reuses saved
-slices whose cuts and settings match. A failed or interrupted retry keeps the cached
-subtitle and the mark. Running `--recheck` again reports the same plan, or clears the mark
-once the saved responses pass. It leaves subtitles published with `--import-srt` alone.
+the subtitle again in Bazarr: the permit pays for a repair-only retry of that audio, which
+reuses saved slices whose cuts and settings match. A failed retry keeps the cached subtitle
+and the mark. After a stop mid-retry, the next request or an idle `--arm` serves it again.
+Running `--recheck` again reports the same plan, or clears the mark once the saved
+responses pass. It leaves subtitles published with `--import-srt` alone.
 
 | Command | Effect |
 | --- | --- |
-| `--arm PATH SECONDS` | Authorizes a new job, or a repair-only retry of a rejected one |
+| `--arm PATH SECONDS` | Authorizes a new job, or a repair-only retry of a rejected or marked one |
 | `--rerender PATH` | Rebuilds a rejected job's subtitle offline from saved responses |
 | `--recheck PATH` | Marks a delivered job for a repair-only retry if current checks find new faults |
 | `--import-srt PATH FILE` | Publishes a reviewed subtitle for a rejected job |
