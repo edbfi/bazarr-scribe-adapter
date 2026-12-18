@@ -406,6 +406,20 @@ class RetimeRuleTests(unittest.TestCase):
         for count, expected in ((MAX_CLUSTER_WORDS, False), (3, True)):
             theirs = [*heard[:2], *stack("Bravo!", 2.5, count), *heard[2:]]
             self.assertIs(agree(words, theirs, spread), expected)
+        # Nor do timed words that break the character rate, but a chant the other model
+        # stacks on one instant still counts, however many letters pile up there.
+        loop = [spoken("Bravo!", 2.0 + 0.025 * i, 2.02 + 0.025 * i) for i in range(40)]
+        for theirs, expected in ((loop, False), (stack("Bravo!", 2.5, 13), True)):
+            self.assertIs(agree(words, [*heard[:2], *theirs, *heard[2:]], spread), expected)
+        # Context the other model only says inside a pileup is not shared either.
+        context = [spoken(w.text, w.start * 5, w.start * 5 + 0.3) for w in heard]
+        words = [*context[:2], *stack("Bravo!", 7.5, 8), *context[2:]]
+        spread = {2 + i: (7.0 + 0.125 * i, 7.125 + 0.125 * i) for i in range(8)}
+        piled = [w for t in context for w in stack(t.text, t.start, MAX_CLUSTER_WORDS)]
+        for said, expected in ((context, True), (piled, False)):
+            half = len(said) // 2
+            theirs = [*said[:half], *stack("Bravo!", 7.5, 3), *said[half:]]
+            self.assertIs(agree(words, theirs, spread), expected)
         # Copies of the candidate's own spoken repeats beside the stack do not count.
         said = [spoken("dur,", 5.3 + 0.1 * i, 5.38 + 0.1 * i) for i in range(4)]
         words = [*heard[:2], *said, *stack("dur,", 7.3, 12), *heard[2:]]

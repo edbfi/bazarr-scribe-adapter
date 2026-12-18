@@ -120,7 +120,9 @@ and `scribe_v2` attempts hear the same words: their word sequences must match by
 and the other model must hear every stack: at least one in three of its words, and at
 least two for a repeat that is respaced, starting within half a second of where the stack
 ends up. Each heard word vouches for one stack only, and never when it matches a word the
-respaced response says outside a stack. The production chant this was built for passes
+respaced response says outside a stack. Words the other model says inside its own loop
+(a pileup of 24 words in half a second, or timed words that break the character-rate or
+long-word limits) count neither as heard nor as shared. The production chant this was built for passes
 with little margin, so a similar chant may still be rejected. Two independent models
 rarely invent the same speech. The adapter then takes the first agreeing response it can
 respace. Each stack is spread evenly across the silence around it, at 0.125 to 0.5 seconds

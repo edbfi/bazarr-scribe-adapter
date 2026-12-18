@@ -307,22 +307,42 @@ def _paired(mine: Sequence[float], theirs: Sequence[float]) -> list[int]:
     return positions
 
 
+def _witnesses(words: Sequence[Word]) -> list[Word]:
+    """Words of another transcript that may vouch for speech: none from a loop.
+
+    A loop repeats anything. Pileups that break the cluster rule are loops, and so are
+    timed words that break any hard rule. Zero-length words face the cluster rule only,
+    so the other model may stack a chant too.
+    """
+    timed = [index for index, word in enumerate(words) if not _zero_length(word)]
+    looped = {timed[index] for index in faults([words[index] for index in timed])}
+    looped.update(
+        index
+        for first in range(len(words) - MAX_CLUSTER_WORDS + 1)
+        if words[first + MAX_CLUSTER_WORDS - 1].start - words[first].start <= CLUSTER_WINDOW_SECONDS
+        for index in range(first, first + MAX_CLUSTER_WORDS)
+    )
+    return [word for index, word in enumerate(words) if index not in looped]
+
+
 def agree(
     words: Sequence[Word], other: Sequence[Word], times: Mapping[int, tuple[float, float]]
 ) -> bool:
     """Whether another model heard the same words, repeating where ``words`` stack.
 
     ``words`` and ``other`` are the spoken words of two independent transcripts and
-    ``times`` the new timing ``retime`` gives ``words``. The sequences must match by at
+    ``times`` the new timing ``retime`` gives ``words``. Words of ``other`` caught in a
+    loop are left out first (see ``_witnesses``). The sequences must match by at
     least ``MIN_AGREEMENT`` once back-to-back repeats are collapsed, however often each
     repeats, and must share a word the retiming does not move. Collapsing hides how often
     a word repeats, so every stack in ``words``, moved or not, must also be heard by
     ``other``: at least one in ``HEARD_ONE_IN`` of its words, and two if retiming spreads
     a repeat, starting within one cluster window of where the stack ends up. Each word
     of ``other`` vouches for one stack only, and none paired with a word ``words`` says
-    outside any stack or piled up in a cluster fault of ``other``. Agreeing on context
-    alone, on a repeat elsewhere or on a loop proves nothing.
+    outside any stack. Agreeing on context alone, on a repeat elsewhere or with a loop
+    proves nothing.
     """
+    other = _witnesses(other)
     mine = [text for text, _ in itertools.groupby(map(_bare, words))]
     theirs = [text for text, _ in itertools.groupby(map(_bare, other))]
     matcher = difflib.SequenceMatcher(None, mine, theirs, autojunk=False)
@@ -330,17 +350,9 @@ def agree(
     shared = {text for a, _, size in matcher.get_matching_blocks() for text in mine[a : a + size]}
     if matcher.ratio() < MIN_AGREEMENT or not shared - moved:
         return False
-    # A pileup that breaks the cluster rule is a loop, and a loop repeats anything.
-    piled = {
-        index
-        for first in range(len(other) - MAX_CLUSTER_WORDS + 1)
-        if other[first + MAX_CLUSTER_WORDS - 1].start - other[first].start <= CLUSTER_WINDOW_SECONDS
-        for index in range(first, first + MAX_CLUSTER_WORDS)
-    }
     heard: dict[str, list[float]] = {}
-    for index, word in enumerate(other):
-        if index not in piled:
-            heard.setdefault(_bare(word), []).append(word.start)
+    for word in other:
+        heard.setdefault(_bare(word), []).append(word.start)
     stacks = _stacks(words)
     inside = {index for first, last in stacks for index in range(first, last + 1)}
     said: dict[str, list[float]] = {}
@@ -364,7 +376,8 @@ def agree(
     ]
     # Earliest window end first, taking the earliest free words, assigns the most.
     for (low, high), first, last in sorted(windows, key=lambda item: item[0][1]):
-        low, high = low - CLUSTER_WINDOW_SECONDS, high + CLUSTER_WINDOW_SECONDS
+        margin = CLUSTER_WINDOW_SECONDS + ROUNDING_SECONDS
+        low, high = low - margin, high + margin
         for text, count in Counter(map(_bare, words[first : last + 1])).items():
             # A repeat that retiming spreads must be heard repeating.
             needed = max(-(-count // HEARD_ONE_IN), 2 if first in times and count > 1 else 1)
