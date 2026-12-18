@@ -210,6 +210,8 @@ class Session:
                 target_url = translator.url
             else:
                 target_url = questions.url(ui, "Lingarr base URL as seen by this Bazarr")
+                # The adapter reads Lingarr at the address setup reached, not at Bazarr's.
+                item = replace(item, lingarr_url=translator.url)
                 ui.note(
                     "This alternate route cannot be verified here. Confirm it reaches the same Lingarr before applying."
                 )

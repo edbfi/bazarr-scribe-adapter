@@ -257,6 +257,7 @@ def test_multiple_instances_and_shared_translator(
     for number, instance in enumerate(config.instances, 1):
         assert instance.key_file.read_text().strip() == f"private-key-b{number}"
         assert instance.targets == ("en", "da")
+        assert instance.lingarr_url is None
     assert [instance.sources for instance in config.instances] == [(), "all", ("tr", "ar")]
 
 
@@ -403,7 +404,10 @@ def test_mounted_keys_and_translate_only_keep_whisper_and_schedule(home: Path) -
     assert data["whisperai"]["pass_video_name"] is False
     assert data["translator"]["lingarr_url"] == "https://other.private"
     assert len(list(home.parent.iterdir())) == 4
-    assert settings.parse_settings(home.read_text()).key_file == Path(paths[0])
+    saved = settings.parse_settings(home.read_text())
+    assert saved.key_file == Path(paths[0])
+    # The adapter keeps reading Lingarr at the address setup reached.
+    assert saved.instances[0].lingarr_url == "https://l1.private/prefix"
 
 
 def test_running_adapter_not_ready(home: Path) -> None:
