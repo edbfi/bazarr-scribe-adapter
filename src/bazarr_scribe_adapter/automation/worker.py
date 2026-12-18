@@ -22,6 +22,32 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 UNSENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.UnsupportedProtocol)
+# Bazarr selects among several audio tracks by the ISO 639-2/B tag and otherwise
+# falls back to the first track. Files may tag these languages with the T code.
+AMBIGUOUS_TAGS = frozenset(
+    [
+        "bo",
+        "cs",
+        "cy",
+        "de",
+        "el",
+        "eu",
+        "fa",
+        "fr",
+        "hy",
+        "is",
+        "ka",
+        "mi",
+        "mk",
+        "ms",
+        "my",
+        "nl",
+        "ro",
+        "sk",
+        "sq",
+        "zh",
+    ]
+)
 
 
 def source_for(item: Item, scope: Container[str] | None = None) -> Subtitle | None:
@@ -148,7 +174,7 @@ class Worker:
         # language, so one enabled language among several tracks is unambiguous.
         allowed = configured_languages()
         enabled = [language for language in item.audio if language in allowed]
-        if len(enabled) != 1:
+        if len(enabled) != 1 or (len(item.audio) > 1 and enabled[0] in AMBIGUOUS_TAGS):
             logger.debug("%s · no unambiguous enabled audio language", label)
             return 0
         language = enabled[0]

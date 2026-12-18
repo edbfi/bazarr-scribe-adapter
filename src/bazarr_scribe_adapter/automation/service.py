@@ -66,8 +66,8 @@ async def _lead(config: Settings) -> None:
             and (config.mode == "automatic" or any(not i.sources for i in config.instances))
         ):
             logger.warning(
-                "Default languages enabled · restrict transcription and translation sources "
-                + "with SCRIBE_LANGUAGES"
+                "Default languages enabled · set SCRIBE_LANGUAGES to restrict transcription "
+                + "and default translation sources"
             )
         with closing(connect()) as db:
             initialize(db)

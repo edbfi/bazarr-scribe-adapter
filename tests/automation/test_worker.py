@@ -224,6 +224,11 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.languages = "tr:tur,en:eng"
         self.audio = ("tr", "en")
         await self.scan("automatic")
+        # Bazarr may send the wrong track when a file uses the other ISO 639-2 code.
+        self.languages = "fr:fra"
+        self.missing = ("fr", "da")
+        self.audio = ("en", "fr")
+        await self.scan("automatic")
         self.assertEqual(self.searches, 0)
 
     async def test_one_enabled_language_among_several_audio_tracks(self) -> None:
@@ -243,12 +248,18 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             await self.scan("dry-run")
             self.sources = ("en",)
             await self.scan("dry-run")
-            self.audio = self.indexed = ("en", "ar")
             self.sources = "all"
+            await self.scan("dry-run")
+            self.audio = self.indexed = ("en", "ar")
             await self.scan("dry-run")
         self.assertEqual(
             [line.rpartition(" · ")[2] for line in logs.output],
-            ["nothing to do", "would translate en→da 1", "nothing to do"],
+            [
+                "nothing to do",
+                "would translate en→da 1",
+                "would translate en→da 1",
+                "nothing to do",
+            ],
         )
         await self.scan("translate")
         self.assertEqual(self.translations, [])
