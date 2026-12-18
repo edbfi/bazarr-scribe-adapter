@@ -1,6 +1,7 @@
 """Decide when to request source audio or translate an indexed subtitle."""
 
 import logging
+import math
 import time
 from collections import Counter
 from dataclasses import dataclass, field, replace
@@ -8,7 +9,13 @@ from typing import TYPE_CHECKING
 
 import httpx
 
-from bazarr_scribe_adapter.automation.queue import Queue, forget
+from bazarr_scribe_adapter.automation.lifecycle import (
+    EXHAUSTED_SECONDS,
+    Lifecycle,
+    Observation,
+    due,
+)
+from bazarr_scribe_adapter.automation.queue import Queue
 from bazarr_scribe_adapter.profiles import (
     configured_languages,
     default_captions,
@@ -23,10 +30,18 @@ if TYPE_CHECKING:
     from collections.abc import Container
 
     from bazarr_scribe_adapter.automation.client import Bazarr
-    from bazarr_scribe_adapter.automation.models import Item, Ref, Subtitle
+    from bazarr_scribe_adapter.automation.lingarr import Lingarr
+    from bazarr_scribe_adapter.automation.models import Item, Kind, Ref, Subtitle
     from bazarr_scribe_adapter.settings import Instance, Settings
 
 logger = logging.getLogger(__name__)
+# The best probe each media kind's last scan of an instance could send but did not: -inf
+# for a target not tried yet, otherwise when the target that went longest ago last went.
+# Only consulted while the breaker is not closed. A scan that fails leaves none.
+OFFERS: dict[tuple[str, str], float] = {}
+# Instances whose Bazarr answered a translation request with 429 in this scheduler pass.
+# None of their scans sends another before the next pass.
+THROTTLED: set[str] = set()
 UNSENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.UnsupportedProtocol)
 # Queue key for an item whose audio language must be checked first.
 UNKNOWN_AUDIO = "und"
@@ -101,13 +116,30 @@ class Worker:
     instance: Instance
     api: Bazarr
     db: sqlite3.Connection
+    # Bazarr's translator is Lingarr, and its client if the worker can reach it.
+    uses_lingarr: bool = False
+    lingarr: Lingarr | None = None
     queue: Queue = field(init=False)
+    lifecycle: Lifecycle = field(init=False)
     granted: bool = field(init=False, default=False)
+    # A transcription or language check waited for the busy job slot this pass.
+    held: bool = field(init=False, default=False)
     # Dry-run actions by (action, language pair), summarized once per pass.
     planned: Counter[tuple[str, str]] = field(init=False, default_factory=Counter)
+    seen: Observation = field(init=False, default=Observation(None, None, None))
+    # Translations this pass may still send under the instance's concurrency cap.
+    capacity: int = field(init=False, default=0)
+    # The target tried before that went longest ago, probed only if no other target probed
+    # this pass, with when it last changed.
+    fallback: tuple[Item, Subtitle, str, float] | None = field(init=False, default=None)
+    # The best probe this scan could send, ranked as in OFFERS.
+    offer: float | None = field(init=False, default=None)
+    # Whether Bazarr offers whisperai now. Checked once per pass.
+    whisper: bool | None = field(init=False, default=None)
 
     def __post_init__(self) -> None:
         self.queue = Queue(self.db, self.instance.name)
+        self.lifecycle = Lifecycle(self.db, self.instance.name)
 
     def label(self, ref: Ref) -> str:
         return f"{self.instance.name} · {ref.kind} {ref.id}"
@@ -132,11 +164,80 @@ class Worker:
         language = enabled_language(found.language) if found and found.confident else None
         return replace(item, audio=(language,)) if language else item
 
+    async def observe(self) -> None:
+        """Read Bazarr's queue and Lingarr's requests before planning translations."""
+        name = self.instance.name
+        at = time.time()
+        jobs = None
+        queue = Counter[str]()
+        sources = Counter[tuple[str, str]]()
+        requests, active = (None, None) if self.uses_lingarr else ((), 0)
+        try:
+            jobs, queue, sources = await self.api.translation_jobs()
+        except UNSENT:
+            raise
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.warning("%s · cannot read Bazarr jobs · %s", name, failure_summary(exc))
+        if self.lingarr is not None:
+            try:
+                requests = await self.lingarr.recent()
+                active = await self.lingarr.active()
+            except (httpx.HTTPError, ValueError) as exc:
+                logger.warning("%s · cannot read Lingarr · %s", name, failure_summary(exc))
+        self.seen = Observation(jobs, requests, active, at, queue, sources, self.uses_lingarr)
+
+    def plan(self) -> None:
+        """Set this pass's translation capacity once finished work is reconciled."""
+        seen = self.seen
+        # Without both queues, a new request could not be told apart from older ones and
+        # other work could not be counted. Translation waits until both can be read.
+        unseen = seen.jobs is None or seen.requests is None or seen.active is None
+        self.capacity = 0 if unseen else self.instance.max_translations - self.lifecycle.busy(seen)
+        if self.instance.name in THROTTLED:
+            self.capacity = 0
+
+    async def whisper_ready(self) -> bool:
+        """Wait out a whisperai throttle in Bazarr instead of searching into it."""
+        if self.whisper is None:
+            name = self.instance.name
+            try:
+                status = await self.api.provider_status("whisperai")
+            except UNSENT:
+                raise
+            except (httpx.HTTPError, ValueError) as exc:
+                status = None
+                logger.warning(
+                    "%s · cannot read Bazarr providers · transcription waits · %s",
+                    name,
+                    failure_summary(exc),
+                )
+            else:
+                if status is None:
+                    logger.warning("%s · whisperai is not enabled in Bazarr", name)
+                elif status[0] != "Good":
+                    logger.info(
+                        "%s · Bazarr throttles whisperai (%s, retry %s) · transcription waits",
+                        name,
+                        *status,
+                    )
+            self.whisper = status is not None and status[0] == "Good"
+        return self.whisper
+
+    def busy(self, now: float) -> bool:
+        """Whether a granted transcription or language check still holds the job slot."""
+        busy = budget.active(self.db, now) or detections.active(self.db, now)
+        self.held |= busy
+        return busy
+
+    def reconcile(self, item: Item) -> None:
+        for language in self.queue.reconcile(item):
+            logger.info("%s · indexed %s", self.label(item.ref), language)
+        for language in self.lifecycle.reconcile(item, self.seen):
+            logger.info("%s · indexed %s translation", self.label(item.ref), language)
+
     async def process(self, item: Item, remaining: int) -> int:
-        # Reconcile queued jobs even if the item has left Wanted.
         if self.config.mode != "dry-run":
-            for language in self.queue.reconcile(item):
-                logger.info("%s · indexed %s", self.label(item.ref), language)
+            self.reconcile(item)
         item = self.resolved(item)
         if self.config.mode != "dry-run" and (item.audio or not item.untagged):
             # No check is needed. A waiting one would only skew the queue order.
@@ -156,40 +257,124 @@ class Worker:
     ) -> int:
         ref = item.ref
         label = self.label(ref)
+        if self.config.mode == "dry-run":
+            for target in targets:
+                if target != source.language:
+                    logger.debug("%s · would translate %s → %s", label, source.language, target)
+                    self.planned["translate", f"{source.language}→{target}"] += 1
+            return 0
         now = time.time()
-        extracting = source.language if source.path is None else None
-        if extracting and self.config.mode != "dry-run":
+        if source.path is None:
             # Bazarr extracts to one shared filename. Wait until it has indexed
             # that external file before dispatching the remaining targets.
-            if self.queue.pending_extraction(ref):
+            if self.lifecycle.extracting(ref):
                 return 0
             remaining = 1
         queued = 0
         for target in targets:
-            if target == source.language or queued >= remaining:
+            row = self.lifecycle.get(ref, target)
+            if target == source.language or not due(row, now):
                 continue
-            if self.config.mode == "dry-run":
-                logger.debug("%s · would translate %s → %s", label, source.language, target)
-                self.planned["translate", f"{source.language}→{target}"] += 1
+            # Even with no room to send, track what Lingarr is already doing.
+            if self.lifecycle.follow(item, source, target, now, self.seen):
+                # An earlier request for it still runs in Lingarr. Follow that one.
+                logger.info("%s · %s translation still running in Lingarr", label, target)
                 continue
-            # A 204 acknowledges enqueue only. Persist before sending, even if the
-            # connection is lost before we see the acknowledgement.
-            if self.queue.remember(item, "translate", target, now + 3600, extracting=extracting):
-                logger.info("%s · requesting translation %s → %s", label, source.language, target)
-                queued += 1
-                try:
-                    await self.api.translate(ref, source, target)
-                except UNSENT:
-                    forget(self.db, self.instance.name, ref.kind, ref.id, target)
-                    raise
-                except (httpx.HTTPError, ValueError) as exc:
-                    logger.warning(
-                        "%s · %s translation unconfirmed · %s · check Bazarr jobs before clearing",
-                        label,
-                        target,
-                        failure_summary(exc),
-                    )
+            if queued >= remaining or self.capacity <= 0:
+                continue
+            admitted = self.lifecycle.admit(now, row)
+            if not admitted:
+                rank = -math.inf if row is None else row.changed_at
+                self.offer = rank if self.offer is None else min(self.offer, rank)
+            if admitted is None:
+                # It went before. Probe a target not tried yet first.
+                assert row is not None
+                if self.fallback is None or row.changed_at < self.fallback[3]:
+                    self.fallback = (item, source, target, row.changed_at)
+                continue
+            if not admitted:
+                continue
+            queued += 1
+            await self._dispatch(item, source, target, now)
         return queued
+
+    async def probe_fallback(self, kind: Kind) -> None:
+        """Probe with the target that went longest ago when no untried target could."""
+        name = self.instance.name
+        if self.offer is not None:
+            OFFERS[name, kind] = self.offer
+        if self.fallback is None or self.capacity <= 0:
+            return
+        now = time.time()
+        item, source, target, failed_at = self.fallback
+        if not due(self.lifecycle.get(item.ref, target), now):
+            return
+        # The other media kind's last scan offered a target not tried yet, or one that went
+        # before this one. Its next scan probes that one.
+        if any(
+            offer < failed_at
+            for (instance, other), offer in OFFERS.items()
+            if instance == name and other != kind
+        ):
+            return
+        if self.lifecycle.admit(now):
+            # It is no longer on offer.
+            _ = OFFERS.pop((name, kind), None)
+            await self._dispatch(item, source, target, now)
+
+    async def _dispatch(self, item: Item, source: Subtitle, target: str, now: float) -> None:
+        ref = item.ref
+        label = self.label(ref)
+        # A 204 acknowledges enqueue only. Persist before sending, even if the
+        # connection is lost before we see the acknowledgement.
+        previous = self.lifecycle.send(item, source, target, now, self.seen)
+        self.capacity -= 1
+        retry = f" · retry {previous.attempts + 1}" if previous else ""
+        logger.info("%s · requesting translation %s → %s%s", label, source.language, target, retry)
+        try:
+            await self.api.translate(ref, source, target)
+        except UNSENT:
+            self.lifecycle.restore(ref, target, previous)
+            raise
+        except httpx.HTTPStatusError as exc:
+            if not exc.response.is_client_error:
+                # A proxy may answer, or redirect, after Bazarr queued it. Its queue tells
+                # next pass.
+                logger.warning(
+                    "%s · %s translation unconfirmed · %s · checking Bazarr's queue next pass",
+                    label,
+                    target,
+                    failure_summary(exc),
+                )
+                return
+            code = exc.response.status_code
+            if code == 429:
+                # Bazarr is throttling. Wait for the next pass, held before anything else can
+                # fail. A refused probe also holds the next one until its wait is over.
+                self.capacity = 0
+                THROTTLED.add(self.instance.name)
+                logger.warning("%s · %s translation deferred · HTTP 429", label, target)
+                # Honour Bazarr's Retry-After, or let other targets go first next pass.
+                after: str = exc.response.headers.get("Retry-After") or ""
+                # Only plain seconds count, capped at the daily retry. Anything else waits a pass.
+                wait = (
+                    min(int(after), EXHAUSTED_SECONDS)
+                    if after.isascii() and after.isdigit()
+                    else self.config.interval_seconds
+                )
+                self.lifecycle.throttled(ref, target, now, now + wait)
+            else:
+                # Bazarr checks the request before it queues anything.
+                self.lifecycle.refused(ref, target, now, f"Bazarr refused it with {code}")
+        except (httpx.HTTPError, ValueError) as exc:
+            # Bazarr drops an identical request while one is queued, so the next
+            # pass can safely send it again if its queue does not show it.
+            logger.warning(
+                "%s · %s translation unconfirmed · %s · checking Bazarr's queue next pass",
+                label,
+                target,
+                failure_summary(exc),
+            )
 
     def useful(self, item: Item, language: str) -> bool:
         """Whether a transcript in this language fills a target or feeds translation."""
@@ -235,15 +420,18 @@ class Worker:
         ready = now if checked else now + self.config.grace_seconds
         _ = self.queue.remember(item, "source", language, ready)
         due = self.queue.due(ref, language, now)
-        if due is None or budget.active(self.db, now) or detections.active(self.db, now):
+        if due is None or self.busy(now):
             return 0
         limits = self.config.limits
         permit = profile_for(language, default_captions()).permit_key(item.path)
         if limits is None or not budget.eligible(self.db, permit, limits, now):
             logger.debug("%s · no automatic headroom or path unavailable", label)
             return 0
+        if not await self.whisper_ready():
+            return 0
         with jobs.exclusive_job() as idle:
             if not idle:
+                self.held = True
                 return 0
 
         try:
@@ -277,17 +465,16 @@ class Worker:
 
         _ = self.queue.remember(item, "source", UNKNOWN_AUDIO, now + self.config.grace_seconds)
         limits = self.config.limits
-        if (
-            self.queue.due(ref, UNKNOWN_AUDIO, now) is None
-            or budget.active(self.db, now)
-            or detections.active(self.db, now)
-        ):
+        if self.queue.due(ref, UNKNOWN_AUDIO, now) is None or self.busy(now):
             return 0
         if limits is None or not budget.fits(self.db, now, limits, FIRST_SAMPLES):
             logger.debug("%s · no automatic headroom for a language check", label)
             return 0
+        if not await self.whisper_ready():
+            return 0
         with jobs.exclusive_job() as idle:
             if not idle:
+                self.held = True
                 return 0
         self.queue.defer(ref, UNKNOWN_AUDIO, now)
         with self.db:
@@ -350,6 +537,7 @@ class Worker:
             return 1
         with jobs.exclusive_job() as idle:
             if not idle:
+                self.held = True
                 return 1
             self.queue.defer(ref, language, time.time())
             with self.db:

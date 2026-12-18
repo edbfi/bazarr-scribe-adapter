@@ -62,6 +62,8 @@ class SettingsTests(unittest.TestCase):
             + BAZARR
             + 'targets = ["en", "ur", "da"]\n'
             + 'sources = ["tr", "ar"]\n'
+            + "max_translations = 5\n"
+            + 'lingarr_url = "http://lingarr.local:9876/"\n'
             + ACCOUNT
             + "reserve_credits = 60\n"
             + ACCOUNT.replace("primary", "backup").replace("/one", "/two")
@@ -76,6 +78,8 @@ class SettingsTests(unittest.TestCase):
                         Path("/keys/tv"),
                         ("en", "ur", "da"),
                         ("tr", "ar"),
+                        5,
+                        "http://lingarr.local:9876",
                     ),
                 ),
                 accounts=(
@@ -112,6 +116,11 @@ class SettingsTests(unittest.TestCase):
             BAZARR + 'sources = ["all"]',
             BAZARR + "sources = [1]",
             BAZARR + "unknown = true",
+            BAZARR + "max_translations = 0",
+            BAZARR + 'max_translations = "3"',
+            BAZARR + 'lingarr_url = "ftp://lingarr"',
+            BAZARR + 'lingarr_url = "http://user:secret@lingarr"',
+            BAZARR + 'lingarr_url = ""',
             BAZARR.replace("https://", "https://user:password@"),
             BAZARR.replace("bazarr/", "bazarr/?key=value"),
             BAZARR.replace("/keys", "keys"),

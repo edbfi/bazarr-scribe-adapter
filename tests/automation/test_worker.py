@@ -1,26 +1,36 @@
 import hashlib
 import io
+import itertools
 import json
+import math
 import os
 import tempfile
 import unittest
-from contextlib import closing
+from collections import Counter
+from contextlib import AsyncExitStack, closing
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
-from typing import cast, override
+from typing import TYPE_CHECKING, cast, override
 from unittest.mock import patch
 from urllib.parse import parse_qs
 
 import httpx
 
-from bazarr_scribe_adapter import settings
-from bazarr_scribe_adapter.automation import queue, service, worker
+from bazarr_scribe_adapter import cli, settings
+from bazarr_scribe_adapter.automation import lifecycle, queue, service, worker
 from bazarr_scribe_adapter.automation.client import Bazarr
+from bazarr_scribe_adapter.automation.lingarr import Lingarr
+from bazarr_scribe_adapter.automation.models import Item, Kind, Ref, Subtitle
 from bazarr_scribe_adapter.gateway import detection
 from bazarr_scribe_adapter.profiles import Profile
 from bazarr_scribe_adapter.scribe.detect import Detection
 from bazarr_scribe_adapter.settings import Instance, Settings, Sources
 from bazarr_scribe_adapter.storage import budget, detections, jobs
+
+if TYPE_CHECKING:
+    import sqlite3
+    from collections.abc import Callable
 
 VIDEO = "/library/episode.mkv"
 SOURCE = "/library/episode.tr.srt"
@@ -35,6 +45,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
         self.api: Bazarr
+        self.lingarr: Lingarr
         self.audio: tuple[str, ...] = ("tr",)
         self.missing: tuple[str, ...] = ("tr", "da")
         self.indexed: tuple[str, ...] = ()
@@ -45,6 +56,9 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.native_searches: int = 0
         self.change_during_search: bool = False
         self.lose_reply: bool = False
+        # A status Bazarr answers translation requests with before queuing anything.
+        self.refuse: int | None = None
+        self.retry_after: str | None = None
         self.duration: float = 2
         self.languages: str = "tr:tur"
         self.sources: Sources = ()
@@ -54,18 +68,80 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.checks: int = 0
         self.bazarr_asks: bool = True
         self.slow_search: bool = False
+        # Bazarr's in-memory job queue and Lingarr's request history.
+        self.jobs: list[dict[str, object]] = []
+        self.requests: list[dict[str, object]] = []
+        self.lingarr_up: bool = True
+        self.whisper_status: str = "Good"
+        self.targets: tuple[str, ...] = INSTANCE.targets
+        self.max_translations: int = 3
+        # Bazarr's movies. None of them by default, as if every one had been removed.
+        self.movies: list[dict[str, object]] = []
 
     @override
     async def asyncSetUp(self) -> None:
         state = self.enterContext(tempfile.TemporaryDirectory())
         _ = self.enterContext(patch.object(settings, "STATE_DIR", Path(state)))
         _ = self.enterContext(patch("bazarr_scribe_adapter.scribe.pool._SPACING", 0.0))
+        worker.OFFERS.clear()
+        self.addCleanup(worker.OFFERS.clear)
+        worker.THROTTLED.clear()
+        self.addCleanup(worker.THROTTLED.clear)
         client = await self.enterAsyncContext(
             httpx.AsyncClient(
                 base_url="http://bazarr/api/", transport=httpx.MockTransport(self.reply)
             )
         )
         self.api = Bazarr(client)
+        self.lingarr = Lingarr(
+            await self.enterAsyncContext(
+                httpx.AsyncClient(
+                    base_url="http://lingarr/api/",
+                    transport=httpx.MockTransport(self.lingarr_reply),
+                )
+            )
+        )
+
+    def lingarr_reply(self, request: httpx.Request) -> httpx.Response:
+        if not self.lingarr_up:
+            raise httpx.ConnectError("connection refused")
+        match request.method, request.url.path:
+            case "GET", "/api/TranslationRequest/requests":
+                self.assertEqual(request.url.params["pageSize"], "100")
+                items = sorted(self.requests, key=lambda r: cast("int", r["id"]), reverse=True)
+                return httpx.Response(200, json={"items": items, "totalCount": len(items)})
+            case "GET", "/api/TranslationRequest/active":
+                active = [
+                    {"mediaType": r["mediaType"], "status": r["status"]}
+                    for r in self.requests
+                    if r["status"] in ("Pending", "InProgress")
+                ]
+                return httpx.Response(200, json=active)
+            case _:
+                self.fail(f"unexpected Lingarr {request.method} {request.url}")
+
+    def run_job(self, target: str, status: str, error: str | None = None) -> None:
+        """Bazarr runs its oldest queued job for ``target`` and Lingarr records the outcome."""
+        name = f"Translating from TR to {target.upper()} using Lingarr"
+        self.jobs.remove(next(job for job in self.jobs if job["job_name"] == name))
+        self.requests.append(
+            {
+                "id": len(self.requests) + 1,
+                "title": "Show - S01E01 · episode.tr.srt",
+                "sourceLanguage": "tr",
+                "targetLanguage": target,
+                "mediaType": "Episode",
+                "subtitleToTranslate": SOURCE,
+                "status": status,
+                **({"errorMessage": error} if error else {}),
+            }
+        )
+        if status == "Completed":
+            self.index(target)
+
+    def index(self, target: str) -> None:
+        self.indexed = (*self.indexed, target)
+        self.missing = tuple(code for code in self.missing if code != target)
 
     def reply(self, request: httpx.Request) -> httpx.Response:
         ids = {"sonarrEpisodeId": 7, "sonarrSeriesId": 3}
@@ -86,6 +162,10 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                     ],
                 }
                 return httpx.Response(200, json={"data": [item]})
+            case "GET", "/api/movies/wanted":
+                return httpx.Response(200, json={"data": [], "total": 0})
+            case "GET", "/api/movies":
+                return httpx.Response(200, json={"data": self.movies})
             case "GET", "/api/providers/episodes":
                 self.searches += 1
                 if self.change_during_search:
@@ -133,9 +213,27 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             case "PATCH", "/api/subtitles":
                 form = parse_qs(request.content.decode())
                 self.translations.append((form["path"][0], form["language"][0]))
+                if self.refuse:
+                    # Raw bytes, as a server sends them. httpx decodes non-UTF-8 as Latin-1.
+                    after = (self.retry_after or "").encode("latin-1")
+                    headers = [(b"Retry-After", after)] if after else []
+                    return httpx.Response(self.refuse, headers=headers)
+                name = f"Translating from TR to {form['language'][0].upper()} using Lingarr"
+                # Bazarr drops a request identical to a queued one.
+                if not any(job["job_name"] == name for job in self.jobs):
+                    self.jobs.append({"job_name": name, "status": "pending"})
                 if self.lose_reply:
                     raise httpx.ReadTimeout(f"private request for {VIDEO}")
                 return httpx.Response(204)
+            case "GET", "/api/system/jobs":
+                finished = {
+                    "job_name": "Translated from TR to EN using Lingarr",
+                    "status": "failed",
+                }
+                return httpx.Response(200, json={"data": [*self.jobs, finished]})
+            case "GET", "/api/providers":
+                status = {"name": "whisperai", "status": self.whisper_status, "retry": "-"}
+                return httpx.Response(200, json={"data": [status]})
             case _:
                 self.fail(f"unexpected {request.method} {request.url}")
 
@@ -152,8 +250,15 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             )
         return cast("dict[str, str]", json.loads(response.content))["language_code"]
 
-    async def scan(self, mode: str, now: int = 1000, grace: int = 0) -> None:
-        instance = replace(INSTANCE, sources=self.sources)
+    async def scan(
+        self, mode: str, now: float = 1000, grace: int = 0, kinds: tuple[Kind, ...] | None = None
+    ) -> None:
+        instance = replace(
+            INSTANCE,
+            sources=self.sources,
+            targets=self.targets,
+            max_translations=self.max_translations,
+        )
         config = Settings((instance,), mode=mode, grace_seconds=grace, limits=self.limits)
         # Reopen state each time to exercise persistence across worker restarts.
         with (
@@ -161,10 +266,21 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             patch.dict(os.environ, SCRIBE_LANGUAGES=self.languages, SCRIBE_CAPTIONS="false"),
             patch.object(settings, "load_settings", return_value=config),
             patch("time.time", return_value=now),
+            # Retries wait the full backoff.
+            patch("random.random", return_value=1.0),
         ):
             queue.initialize(db)
-            scanner = worker.Worker(config, instance, self.api, db)
-            await service.scan(scanner, "episode")
+            lifecycle.initialize(db)
+            if kinds is None:
+                # As the service does between passes.
+                worker.THROTTLED.clear()
+            # Every pass scans episodes, then movies, each with its own worker. Only episodes
+            # are planned here, so a dry run of movies would only add an empty summary.
+            for kind in kinds or (("episode",) if mode == "dry-run" else ("episode", "movie")):
+                # As the service forgets a kind's offer when its scan starts.
+                _ = worker.OFFERS.pop((instance.name, kind), None)
+                scanner = worker.Worker(config, instance, self.api, db, True, self.lingarr)
+                await service.scan(scanner, kind)
 
     async def test_dry_run_plans_both_paths_without_reserving_work(self) -> None:
         with self.assertLogs("bazarr_scribe_adapter", "DEBUG") as logs:
@@ -207,7 +323,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         await self.scan("translate")
         self.assertEqual(self.translations.count((SOURCE, "da")), 2)
 
-    async def test_uncertain_acknowledgement_stays_pending_until_explicit_retry(self) -> None:
+    async def test_unsent_request_is_forgotten_and_a_lost_reply_is_tracked(self) -> None:
         self.indexed = ("tr",)
         with patch.object(Bazarr, "translate", side_effect=httpx.ConnectTimeout("offline")):
             await self.scan("translate")
@@ -216,11 +332,12 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             await self.scan("translate")
         self.assertNotIn(VIDEO, "".join(logs.output))
         self.lose_reply = False
-        await self.scan("translate")
+        # Bazarr still lists the job, so the request is not repeated.
+        await self.scan("translate", 1500)
         self.assertEqual(len(self.translations), 1)
         with closing(jobs.connect()) as db:
-            queue.forget(db, INSTANCE.name, "episode", 7, "da")
-        await self.scan("translate")
+            lifecycle.forget(db, INSTANCE.name, "episode", 7, "da")
+        await self.scan("translate", 1500)
         self.assertEqual(len(self.translations), 2)
 
     async def test_automatic_grace_and_callback_then_wait_for_index(self) -> None:
@@ -533,3 +650,547 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                 sequence = detections.begin(db, fingerprint, "/library/old.mkv", paid, 1, 900)
             assert sequence is not None
             detections.finish(db, fingerprint, sequence, "done", Detection("tur", 0.97))
+
+    def tracked(self) -> dict[str, tuple[str, int]]:
+        with closing(jobs.connect()) as db:
+            rows = lifecycle.Lifecycle(db, INSTANCE.name).rows()
+        return {row.language: (row.state, row.attempts) for row in rows}
+
+    def breaker(self) -> str:
+        with closing(jobs.connect()) as db:
+            return lifecycle.Lifecycle(db, INSTANCE.name).breaker().state
+
+    async def test_backend_outage_pauses_translation_then_one_probe_resumes_it(self) -> None:
+        self.indexed = ("tr",)
+        self.missing = ("da", "en", "ur")
+        self.targets = ()
+        await self.scan("translate", 1000)
+        self.assertEqual(len(self.translations), 3)
+        for target in ("da", "en", "ur"):
+            self.run_job(target, "Failed", "All configured batch translation services failed.")
+        with self.assertLogs(lifecycle.logger, "INFO") as logs:
+            await self.scan("translate", 1200)
+        self.assertIn("translations paused · next probe in 5m", "".join(logs.output))
+        self.assertEqual(self.breaker(), "open")
+        # Failures count against an item until they open the breaker for a backend outage.
+        self.assertEqual(
+            self.tracked(), {"da": ("retry", 1), "en": ("retry", 1), "ur": ("retry", 1)}
+        )
+        await self.scan("translate", 1499)
+        self.assertEqual(len(self.translations), 3)
+        # Half-open: exactly one probe, which fails again and doubles the wait.
+        await self.scan("translate", 1500)
+        self.assertEqual(self.translations[3:], [(SOURCE, "da")])
+        await self.scan("translate", 1700)
+        self.assertEqual(len(self.translations), 4)
+        self.run_job("da", "Failed", "All configured batch translation services failed.")
+        await self.scan("translate", 1900)
+        self.assertEqual(self.breaker(), "open")
+        # A failed probe costs no attempt. The next probe prefers another target.
+        self.assertEqual(self.tracked()["da"], ("retry", 1))
+        await self.scan("translate", 2499)
+        self.assertEqual(len(self.translations), 4)
+        await self.scan("translate", 2500)
+        self.assertEqual(self.translations[4:], [(SOURCE, "en")])
+        self.run_job("en", "Completed")
+        with self.assertLogs(lifecycle.logger, "INFO") as logs:
+            await self.scan("translate", 2700)
+        self.assertIn("translation backend recovered", "".join(logs.output))
+        self.assertEqual(self.breaker(), "closed")
+        # Recovery releases the targets the outage held back.
+        self.assertEqual(self.translations[5:], [(SOURCE, "da"), (SOURCE, "ur")])
+
+    async def test_probes_take_turns_so_two_failing_targets_cannot_hold_the_breaker(self) -> None:
+        self.indexed = ("tr",)
+        self.missing = ("da", "en", "ur")
+        self.targets = ()
+        await self.scan("translate", 1000)
+        error = "All configured batch translation services failed."
+        for target in ("da", "en", "ur"):
+            self.run_job(target, "Failed", error)
+        await self.scan("translate", 1200)
+        # Danish and English fail whatever the backend's state. Urdu would succeed.
+        for at, target in ((1500, "da"), (2500, "en")):
+            await self.scan("translate", at)
+            self.assertEqual(self.translations[-1], (SOURCE, target))
+            self.run_job(target, "Failed", error)
+            await self.scan("translate", at + 200)
+        await self.scan("translate", 5000)
+        self.assertEqual(self.translations[-1], (SOURCE, "ur"))
+        self.run_job("ur", "Completed")
+        await self.scan("translate", 5200)
+        self.assertEqual(self.breaker(), "closed")
+
+    async def test_a_finished_translation_is_forgotten_in_the_pass_that_settles_it(self) -> None:
+        self.indexed = ("tr",)
+        self.missing = ("da",)
+        await self.scan("translate", 1000)
+        # Bazarr indexes it, so the item leaves Wanted.
+        self.run_job("da", "Completed")
+        await self.scan("translate", 1200)
+        self.assertEqual(self.tracked(), {})
+
+    async def test_unreachable_lingarr_counts_lost_jobs_as_backend_failures(self) -> None:
+        self.indexed = ("tr",)
+        self.missing = ("da", "en", "ur")
+        self.targets = ()
+        await self.scan("translate", 1000)
+        # Lingarr restarts. Bazarr's jobs fail against it and leave its queue.
+        self.lingarr_up = False
+        self.jobs.clear()
+        with self.assertLogs(worker.logger, "WARNING") as logs:
+            await self.scan("translate", 1200)
+        self.assertIn("cannot read Lingarr · ConnectError", "".join(logs.output))
+        self.assertEqual(self.breaker(), "open")
+        # The failures that opened the breaker each cost an attempt.
+        self.assertEqual(sorted(self.tracked().values()), [("retry", 1)] * 3)
+
+    async def test_jobs_lost_in_a_bazarr_restart_are_requested_again(self) -> None:
+        self.indexed = ("tr",)
+        self.missing = ("da", "en")
+        await self.scan("translate", 1000)
+        self.assertEqual(len(self.translations), 2)
+        # Still queued in Bazarr: nothing is repeated.
+        await self.scan("translate", 1200)
+        self.assertEqual(self.tracked(), {"da": ("queued", 0), "en": ("queued", 0)})
+        # Bazarr restarts and its in-memory queue is gone.
+        self.jobs.clear()
+        await self.scan("translate", 1400)
+        self.assertEqual(self.tracked(), {"da": ("retry", 1), "en": ("retry", 1)})
+        await self.scan("translate", 1699)
+        self.assertEqual(len(self.translations), 2)
+        await self.scan("translate", 1700)
+        self.assertEqual(len(self.translations), 4)
+        self.assertEqual(self.tracked(), {"da": ("queued", 1), "en": ("queued", 1)})
+
+    async def test_lingarr_progress_and_outcomes_drive_each_target(self) -> None:
+        self.indexed = ("tr",)
+        self.missing = ("da", "en", "ur")
+        self.targets = ()
+        await self.scan("translate", 1000)
+        self.jobs.clear()
+        self.requests = [
+            {"id": 1, "status": "InProgress", "mediaType": "Episode", "targetLanguage": "da",
+             "subtitleToTranslate": SOURCE},
+            # Bazarr gave up waiting, but Lingarr finished. A resend reuses its result.
+            {"id": 2, "status": "Completed", "mediaType": "Episode", "targetLanguage": "en",
+             "subtitleToTranslate": SOURCE},
+            {"id": 3, "status": "Failed", "mediaType": "Episode", "targetLanguage": "ur",
+             "subtitleToTranslate": SOURCE,
+             "errorMessage": "All configured batch translation services were skipped, "
+             + "no service supports tr->ur."},
+        ]  # fmt: skip
+        with self.assertLogs(lifecycle.logger, "INFO") as logs:
+            await self.scan("translate", 1200)
+        # Lingarr may say so while a service's language list cannot be read, and asking
+        # again translates nothing, so it retries like any failure that may pass.
+        self.assertIn(
+            "ur translation retry in 5m · no Lingarr service supports", "".join(logs.output)
+        )
+        self.assertEqual(
+            self.tracked(),
+            {"da": ("running", 0), "en": ("translated", 0), "ur": ("retry", 1)},
+        )
+        await self.scan("translate", 1800)
+        self.assertEqual(self.tracked()["en"], ("retry", 1))
+        self.assertEqual(self.translations[3:], [(SOURCE, "ur")])
+        await self.scan("translate", 2100)
+        self.assertEqual(self.translations[4:], [(SOURCE, "en")])
+
+    async def test_concurrency_cap_counts_requests_lingarr_is_already_running(self) -> None:
+        self.indexed = ("tr",)
+        self.missing = ("da", "en")
+        self.max_translations = 2
+        self.requests = [
+            {"id": 9, "status": "InProgress", "mediaType": "Movie", "targetLanguage": "de",
+             "subtitleToTranslate": "/movies/other.en.srt"},
+        ]  # fmt: skip
+        await self.scan("translate", 1000)
+        self.assertEqual(len(self.translations), 1)
+        await self.scan("translate", 1001)
+        self.assertEqual(len(self.translations), 1)
+        self.requests.clear()
+        await self.scan("translate", 1002)
+        self.assertEqual(len(self.translations), 2)
+
+    async def test_transcription_waits_while_bazarr_throttles_whisperai(self) -> None:
+        self.whisper_status = "ConnectionError"
+        with self.assertLogs(worker.logger, "INFO") as logs:
+            await self.scan("automatic")
+        self.assertIn("Bazarr throttles whisperai (ConnectionError, retry -)", "".join(logs.output))
+        self.assertEqual((self.searches, self.claims), (0, []))
+        # The item stays due. The next pass after the throttle searches at once.
+        self.whisper_status = "Good"
+        await self.scan("automatic", 1001)
+        self.assertEqual(self.claims, [202])
+
+    async def test_status_reports_the_pipeline_without_paths(self) -> None:
+        self.indexed = ("tr",)
+        self.missing = ("da", "en")
+        await self.scan("translate", 1000)
+        self.jobs.clear()
+        await self.scan("translate", 1200)
+        with closing(jobs.connect()) as db:
+            report = cli.pipeline_status(db, ["main", "idle"])
+        self.assertEqual(
+            report["idle"],
+            {
+                "breaker": {"state": "closed", "failures": 0, "reason": None, "next_probe": None},
+                "translations": {},
+                "tracked": [],
+            },
+        )
+        self.assertEqual(
+            report["main"],
+            {
+                "breaker": {
+                    "state": "closed",
+                    "failures": 2,
+                    "reason": "lost before reaching Lingarr",
+                    "next_probe": None,
+                },
+                "translations": {"retry": 2},
+                "tracked": [
+                    {
+                        "kind": "episode",
+                        "id": 7,
+                        "pair": f"tr→{target}",
+                        "state": "retry",
+                        "attempts": 1,
+                        "since": "1970-01-01T00:20:00+00:00",
+                        "next_retry": "1970-01-01T00:25:00+00:00",
+                        "reason": "lost before reaching Lingarr",
+                    }
+                    for target in ("da", "en")
+                ],
+            },
+        )
+        self.assertNotIn("library", json.dumps(report))
+
+    async def test_lingarr_is_read_where_bazarr_sends_translations(self) -> None:
+        seen: list[httpx.Request] = []
+
+        def bazarr(request: httpx.Request) -> httpx.Response:
+            self.assertEqual(request.url.path, "/api/system/settings")
+            translator = {
+                "translator_type": "lingarr",
+                "lingarr_url": "http://lingarr:9876",
+                "lingarr_token": "secret",
+            }
+            return httpx.Response(200, json={"translator": translator})
+
+        def lingarr(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            return httpx.Response(200, json=[])
+
+        for address, host in ((None, "lingarr:9876"), ("http://10.0.0.5:9876", "10.0.0.5:9876")):
+            instance = replace(INSTANCE, lingarr_url=address)
+            async with (
+                httpx.AsyncClient(
+                    base_url="http://bazarr/api/", transport=httpx.MockTransport(bazarr)
+                ) as client,
+                AsyncExitStack() as stack,
+            ):
+                scanner = worker.Worker(Settings((instance,)), instance, Bazarr(client), self.db())
+                mocked = partial(httpx.AsyncClient, transport=httpx.MockTransport(lingarr))
+                with patch.object(httpx, "AsyncClient", mocked):
+                    await service._connect_lingarr(scanner, stack)  # pyright: ignore[reportPrivateUsage]
+                assert scanner.lingarr is not None
+                self.assertEqual(await scanner.lingarr.active(), 0)
+                self.assertTrue(scanner.uses_lingarr)
+            self.assertEqual(seen[-1].url.netloc.decode(), host)
+            self.assertEqual(seen[-1].headers["X-Api-Key"], "secret")
+
+    def db(self) -> sqlite3.Connection:
+        return self.enterContext(closing(jobs.connect()))
+
+    async def test_finished_translation_frees_its_slot_in_the_same_pass(self) -> None:
+        self.indexed = ("tr",)
+        self.missing = ("da", "en")
+        self.max_translations = 1
+        await self.scan("translate", 1000)
+        self.run_job("da", "Completed")
+        await self.scan("translate", 1900)
+        self.assertEqual([target for _, target in self.translations], ["da", "en"])
+
+    async def passes(
+        self, start: float, end: float, outcome: Callable[[str], tuple[str, str | None]]
+    ) -> list[tuple[float, str]]:
+        """Pass every 15 minutes. Bazarr runs each queued job right after a pass.
+
+        Returns each translation requested, with when.
+        """
+        sent: list[tuple[float, str]] = []
+        at = start
+        while at < end:
+            before = len(self.translations)
+            await self.scan("translate", at)
+            sent += [(at, target) for _, target in self.translations[before:]]
+            for job in list(self.jobs):
+                target = cast("str", job["job_name"]).split()[-3].lower()
+                self.run_job(target, *outcome(target))
+            at += 900
+        return sent
+
+    async def test_a_long_outage_stops_no_target_and_recovery_resumes_them_all(self) -> None:
+        self.indexed = ("tr",)
+        self.missing = ("da", "en", "ur")
+        self.targets = ()
+        down = ("Failed", "All configured batch translation services failed.")
+        _ = await self.passes(1000, 1001, lambda _: down)
+        # The night-long outage, and then some: two days of failures.
+        day = 86_400
+        sent = await self.passes(1900, 1900 + 2 * day, lambda _: down)
+        self.assertEqual(self.breaker(), "open")
+        # The failures that opened the breaker cost one attempt each, and nothing after them.
+        self.assertEqual(self.tracked(), dict.fromkeys(("da", "en", "ur"), ("retry", 1)))
+        # One probe at a time, an hour apart after the first four, taking turns.
+        times = [at for at, _ in sent]
+        self.assertEqual(len(times), len(set(times)))
+        self.assertTrue(all(b - a >= 3600 for a, b in itertools.pairwise(times[4:])))
+        self.assertGreaterEqual(len(sent), 30)
+        turns = Counter(target for _, target in sent)
+        self.assertEqual(set(turns), {"da", "en", "ur"})
+        self.assertLessEqual(max(turns.values()) - min(turns.values()), 1)
+        # The backend comes back. The next probe sees it, and the rest follow at once.
+        end = 1900 + 2 * day
+        sent = await self.passes(end, end + 4 * 3600, lambda _: ("Completed", None))
+        self.assertEqual(self.breaker(), "closed")
+        self.assertEqual((self.missing, self.tracked()), ((), {}))
+        self.assertEqual(len(sent), 3)
+        self.assertEqual(sent[1][0], sent[2][0])
+
+    async def test_a_sole_target_one_attempt_from_its_limit_survives_a_long_outage(self) -> None:
+        self.indexed = ("tr",)
+        self.missing = ("da",)
+        with closing(jobs.connect()) as db:
+            lifecycle.initialize(db)
+            for _ in range(lifecycle.BREAKER_THRESHOLD):
+                lifecycle.Lifecycle(db, INSTANCE.name).failure(0, "down")
+        down = ("Failed", "All configured batch translation services failed.")
+        _ = await self.passes(1000, 1001, lambda _: down)
+        with closing(jobs.connect()) as db, db:
+            _ = db.execute("UPDATE translations SET attempts=?", (lifecycle.MAX_ATTEMPTS - 1,))
+        sent = await self.passes(1900, 1900 + 86_400, lambda _: down)
+        self.assertGreaterEqual(len(sent), 15)
+        self.assertEqual(
+            (self.breaker(), self.tracked()),
+            ("open", {"da": ("retry", lifecycle.MAX_ATTEMPTS - 1)}),
+        )
+        end = 1900 + 86_400
+        sent = await self.passes(end, end + 2 * 3600, lambda _: ("Completed", None))
+        self.assertEqual(len(sent), 1)
+        self.assertEqual((self.breaker(), self.missing, self.tracked()), ("closed", (), {}))
+
+    async def test_a_poisoned_target_retries_daily_without_holding_the_breaker(self) -> None:
+        self.indexed = ("tr",)
+        self.missing = ("da", "en", "ur")
+        self.targets = ()
+        poisoned = Item(Ref("episode", 7, 3), VIDEO, ("tr",), ("da",), (Subtitle("tr", SOURCE, 1),))
+        with closing(jobs.connect()) as db:
+            lifecycle.initialize(db)
+            rows = lifecycle.Lifecycle(db, INSTANCE.name)
+            # Danish always fails as if the backend were down. Its last failure opened the
+            # breaker, one attempt short of its limit.
+            _ = rows.send(
+                poisoned, poisoned.subtitles[0], "da", 0, lifecycle.Observation(None, [], 0)
+            )
+            rows.refused(poisoned.ref, "da", 0, lifecycle.SERVICES_FAILED)
+            with db:
+                _ = db.execute(
+                    "UPDATE translations SET attempts=?, ready_at=0",
+                    (lifecycle.MAX_ATTEMPTS - 1,),
+                )
+            for _ in range(lifecycle.BREAKER_THRESHOLD):
+                rows.failure(0, "down")
+
+        def outcome(target: str) -> tuple[str, str | None]:
+            if target == "da":
+                return "Failed", "All configured batch translation services failed."
+            return "Completed", None
+
+        sent = await self.passes(1000, 1000 + 86_400, outcome)
+        # A healthy target takes the probe, and the rest go once it succeeds.
+        self.assertEqual(sent, [(1000, "en"), (1900, "da"), (1900, "ur")])
+        # Danish failed beside a translation, so that failure was its own, and its last. It
+        # now retries once a day, and holds nothing back.
+        with closing(jobs.connect()) as db:
+            row = lifecycle.Lifecycle(db, INSTANCE.name).get(poisoned.ref, "da")
+        assert row is not None
+        self.assertEqual((row.state, row.attempts), ("retry", lifecycle.MAX_ATTEMPTS))
+        self.assertEqual(row.ready_at, 2800 + lifecycle.EXHAUSTED_SECONDS)
+        self.assertEqual((self.breaker(), self.missing), ("closed", ("da",)))
+
+    async def test_a_probe_without_a_verdict_backs_off_like_a_failed_one(self) -> None:
+        self.indexed = ("tr",)
+        self.missing = ("da", "en", "ur")
+        self.targets = ()
+        with closing(jobs.connect()) as db:
+            lifecycle.initialize(db)
+            for _ in range(lifecycle.BREAKER_THRESHOLD):
+                lifecycle.Lifecycle(db, INSTANCE.name).failure(0, "down")
+        # Bazarr asks for time. Nothing was queued, and no target pays for it. Like a failed
+        # probe, it doubles the wait for the next, here to 10 minutes, from any scan.
+        self.refuse = 429
+        for at in (1000, 1100, 1599):
+            await self.scan("translate", at)
+        self.assertEqual((len(self.translations), self.tracked()), (1, {"da": ("retry", 0)}))
+        # Bazarr refuses the request itself. A target not tried yet takes that probe, so one
+        # Bazarr keeps throttling cannot hold the others back. It pays, and the wait doubles.
+        self.refuse = 400
+        await self.scan("translate", 1600)
+        await self.scan("translate", 2799)
+        self.assertEqual(self.translations[1:], [(SOURCE, "en")])
+        self.assertEqual(self.tracked(), {"da": ("retry", 0), "en": ("retry", 1)})
+        self.refuse = None
+        await self.scan("translate", 2800)
+        self.assertEqual(len(self.translations), 3)
+
+    async def test_a_redirect_leaves_the_request_unconfirmed(self) -> None:
+        self.indexed = ("tr",)
+        self.missing = ("da",)
+        # A proxy redirected the request. Bazarr may have queued it, and the target pays
+        # nothing until its queue says otherwise.
+        self.refuse = 307
+        await self.scan("translate", 1000)
+        self.assertEqual(self.tracked(), {"da": ("queued", 0)})
+
+    async def test_bazarr_throttling_holds_every_scan_until_the_next_pass(self) -> None:
+        self.indexed = ("tr",)
+        self.missing = ("da", "en")
+        self.targets = ()
+        with closing(jobs.connect()) as db:
+            lifecycle.initialize(db)
+            rows = lifecycle.Lifecycle(db, INSTANCE.name)
+            item = Item(Ref("episode", 7, 3), VIDEO, ("tr",), ("da",), (Subtitle("tr", SOURCE, 1),))
+            # Danish is on its daily retry, past its attempts.
+            _ = rows.send(item, item.subtitles[0], "da", 0, lifecycle.Observation(None, [], 0))
+            with db:
+                _ = db.execute(
+                    "UPDATE translations SET state='retry', attempts=?, ready_at=0",
+                    (lifecycle.MAX_ATTEMPTS,),
+                )
+        self.refuse = 429
+        await self.scan("translate", 1000, kinds=("episode",))
+        # Nothing was tried, so it is due again at no cost.
+        self.assertEqual(
+            (len(self.translations), self.tracked()),
+            (1, {"da": ("retry", lifecycle.MAX_ATTEMPTS)}),
+        )
+        # Another scan of the instance in the same pass sends nothing, even once Bazarr
+        # would take it.
+        self.refuse = None
+        await self.scan("translate", 1100, kinds=("episode",))
+        self.assertEqual(len(self.translations), 1)
+        await self.scan("translate", 1900)
+        self.assertEqual(len(self.translations), 3)
+
+    async def test_bazarr_retry_after_is_honoured_capped_or_ignored_when_malformed(self) -> None:
+        self.indexed = ("tr",)
+        self.missing = ("da",)
+        self.targets = ()
+        self.refuse = 429
+        cases = {
+            "120": 1120,
+            "99999999999999999999": 1000 + lifecycle.EXHAUSTED_SECONDS,
+            "\u00b2": 1000 + Settings.interval_seconds,
+            "Wed, 21 Oct 2015 07:28:00 GMT": 1000 + Settings.interval_seconds,
+        }
+        for after, due_at in cases.items():
+            with self.subTest(after=after):
+                with closing(jobs.connect()) as db:
+                    lifecycle.initialize(db)
+                    _ = db.execute("DELETE FROM translations")
+                    db.commit()
+                self.retry_after = after
+                worker.THROTTLED.clear()
+                await self.scan("translate", 1000, kinds=("episode",))
+                with closing(jobs.connect()) as db:
+                    rows = lifecycle.Lifecycle(db, INSTANCE.name).rows()
+                self.assertEqual(
+                    [(row.language, row.state, row.ready_at) for row in rows],
+                    [("da", "retry", due_at)],
+                )
+
+    async def test_a_probe_yields_to_a_better_one_the_other_kind_offered(self) -> None:
+        self.indexed = ("tr",)
+        self.missing = ("da",)
+        with closing(jobs.connect()) as db:
+            lifecycle.initialize(db)
+            for _ in range(lifecycle.BREAKER_THRESHOLD):
+                lifecycle.Lifecycle(db, INSTANCE.name).failure(0, "down")
+        down = ("Failed", "All configured batch translation services failed.")
+        _ = await self.passes(1000, 1001, lambda _: down)
+        await self.scan("translate", 1200)
+        # The movies' last scan offered a target that has not failed with the backend, or
+        # one that failed with it before Danish did. Their next scan probes it.
+        for offer in (-math.inf, 0.0):
+            worker.OFFERS[INSTANCE.name, "movie"] = offer
+            await self.scan("translate", 1800, kinds=("episode",))
+            self.assertEqual(len(self.translations), 1)
+        # A later failure does not hold it.
+        worker.OFFERS[INSTANCE.name, "movie"] = 1500.0
+        await self.scan("translate", 1800, kinds=("episode",))
+        self.assertEqual(len(self.translations), 2)
+
+    async def test_a_running_request_is_followed_even_without_a_free_slot(self) -> None:
+        self.indexed = ("tr",)
+        self.missing = ("da", "en")
+        self.max_translations = 1
+        # Someone already asked for English through Bazarr. It fills the only slot.
+        self.requests = [
+            {"id": 4, "status": "InProgress", "mediaType": "Episode", "targetLanguage": "en",
+             "subtitleToTranslate": SOURCE},
+        ]  # fmt: skip
+        await self.scan("translate")
+        self.assertEqual((self.translations, self.tracked()), ([], {"en": ("running", 0)}))
+
+    async def test_a_retry_no_scan_can_send_does_not_block_the_probe(self) -> None:
+        self.indexed = ("tr",)
+        movie = Item(Ref("movie", 9), "/movies/m.mkv", ("tr",), ("da",), (Subtitle("tr", None, 2),))
+        # Bazarr still lists the movie, but without the metadata a translation needs.
+        self.movies = [{"radarrId": 9}]
+        with closing(jobs.connect()) as db:
+            lifecycle.initialize(db)
+            rows = lifecycle.Lifecycle(db, INSTANCE.name)
+            # It left a due retry behind that no scan can send.
+            _ = rows.send(movie, movie.subtitles[0], "da", 0, lifecycle.Observation(None, [], 0))
+            rows.refused(movie.ref, "da", 0, "test")
+            for _ in range(lifecycle.BREAKER_THRESHOLD):
+                rows.failure(0, "down")
+        await self.scan("translate", 1000)
+        self.run_job("da", "Failed", "All configured batch translation services failed.")
+        await self.scan("translate", 1200)
+        # The movie's scan cannot send it, so it offers nothing, and the episode probes.
+        await self.scan("translate", 1800)
+        self.assertEqual(len(self.translations), 2)
+        # A probe that ended without a verdict also holds the next one for its wait.
+        self.run_job("da", "Failed", "All configured batch translation services failed.")
+        await self.scan("translate", 2000)
+        with closing(jobs.connect()) as db:
+            # A probe of that movie was admitted but never reached Lingarr.
+            self.assertTrue(lifecycle.Lifecycle(db, INSTANCE.name).admit(5000))
+        await self.scan("translate", 5000 + 2399)
+        self.assertEqual(len(self.translations), 2)
+        await self.scan("translate", 5000 + 2400)
+        self.assertEqual(len(self.translations), 3)
+
+    async def test_settled_translations_of_media_removed_from_bazarr_are_forgotten(self) -> None:
+        self.indexed = ("tr",)
+        self.missing = ()
+        gone = Item(Ref("movie", 9), "/movies/m.mkv", ("tr",), ("da",), (Subtitle("tr", None, 2),))
+        running = Item(
+            Ref("movie", 8), "/movies/n.mkv", ("tr",), ("da",), (Subtitle("tr", None, 3),)
+        )
+        with closing(jobs.connect()) as db:
+            lifecycle.initialize(db)
+            rows = lifecycle.Lifecycle(db, INSTANCE.name)
+            seen = lifecycle.Observation(None, [], 0)
+            _ = rows.send(gone, gone.subtitles[0], "da", 0, seen)
+            rows.refused(gone.ref, "da", 0, "test")
+            # A request still in flight settles first, even for removed media.
+            _ = rows.send(running, running.subtitles[0], "da", 999, seen)
+        await self.scan("translate")
+        with closing(jobs.connect()) as db:
+            left = lifecycle.Lifecycle(db, INSTANCE.name).rows()
+        self.assertEqual([(row.ref.id, row.state) for row in left], [(8, "queued")])

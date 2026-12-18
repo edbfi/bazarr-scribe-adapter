@@ -1,11 +1,14 @@
 """Bazarr media identities and validation for untyped API responses."""
 
+import hashlib
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, TypeGuard
+from typing import TYPE_CHECKING, Literal, TypeGuard, cast
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
+
+    import httpx
 
 type Kind = Literal["episode", "movie"]
 type Row = Mapping[str, object]
@@ -40,6 +43,21 @@ class Item:
     subtitles: tuple[Subtitle, ...]
     # Bazarr reported no audio language at all, so its WhisperAI provider checks it.
     untagged: bool = False
+
+
+def digest(path: str) -> str:
+    # Paths stay out of the state database. Rows keep only this digest.
+    return hashlib.sha256(path.encode()).hexdigest()
+
+
+def decode(response: httpx.Response) -> object:
+    """A JSON body. A decoding error would carry the body, which may hold credentials."""
+    try:
+        return cast("object", response.json())
+    except ValueError:
+        pass
+    # Raised outside the handler, so no exception context keeps the body either.
+    raise ValueError("invalid JSON response")
 
 
 def is_row(value: object) -> TypeGuard[Row]:

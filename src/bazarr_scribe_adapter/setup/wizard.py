@@ -213,6 +213,9 @@ class Session:
                 ui.note(
                     "This alternate route cannot be verified here. Confirm it reaches the same Lingarr before applying."
                 )
+            # The adapter reads Lingarr at the address setup reached when Bazarr's differs.
+            override = None if target_url == translator.url else translator.url
+            item = replace(item, lingarr_url=override)
         else:
             label += " · existing translator"
         ui.say("Reading provider settings and language profiles…")

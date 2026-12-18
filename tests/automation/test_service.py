@@ -46,3 +46,28 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Default languages enabled", "".join(logs.output))
         self.assertNotIn("private", "".join(logs.output))
         self.assertEqual(order, ["episode", "movie", "movie", "episode"])
+
+    async def test_queues_take_turns_only_while_no_queue_waits_for_a_grant(self) -> None:
+        order: list[Kind] = []
+
+        async def scan(worker: Worker, kind: Kind) -> None:
+            order.append(kind)
+            # During the first pass a transcription holds the job slot.
+            worker.held = len(order) <= 2
+
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            key = state / "key"
+            _ = key.write_text("test")
+            config = settings.Settings((settings.Instance("home", "http://bazarr", key),))
+            with (
+                patch.dict(os.environ, SCRIBE_LANGUAGES="tr"),
+                patch.object(service, "STATE_DIR", state),
+                patch.object(settings, "STATE_DIR", state),
+                patch.object(service, "scan", scan),
+                patch.object(asyncio, "sleep", side_effect=[None, None, asyncio.CancelledError]),
+                self.assertRaises(asyncio.CancelledError),
+            ):
+                await service.run(config)
+        # The busy pass keeps the grant order. The idle one rotates translation turns.
+        self.assertEqual(order, ["episode", "movie", "episode", "movie", "movie", "episode"])

@@ -6,26 +6,34 @@ import logging
 import os
 import sqlite3
 import time
-from contextlib import closing
+from contextlib import AsyncExitStack, closing
 from typing import TYPE_CHECKING
 
 import httpx
 
+from bazarr_scribe_adapter.automation import lifecycle, queue
 from bazarr_scribe_adapter.automation.client import Bazarr
-from bazarr_scribe_adapter.automation.models import Ref
-from bazarr_scribe_adapter.automation.queue import initialize
-from bazarr_scribe_adapter.automation.worker import UNSENT, Worker, failure_summary, plan_summary
+from bazarr_scribe_adapter.automation.lingarr import Lingarr
+from bazarr_scribe_adapter.automation.worker import (
+    OFFERS,
+    THROTTLED,
+    UNSENT,
+    Worker,
+    failure_summary,
+    plan_summary,
+)
 from bazarr_scribe_adapter.settings import STATE_DIR
 from bazarr_scribe_adapter.storage.jobs import connect
 
 if TYPE_CHECKING:
-    from bazarr_scribe_adapter.automation.models import Kind
+    from bazarr_scribe_adapter.automation.models import Item, Kind, Ref
     from bazarr_scribe_adapter.settings import Instance, Settings
 
 logger = logging.getLogger(__name__)
 PAGE = 50
 # Limit new remote jobs per pass, even on a large initial backlog.
 BATCH = 8
+KINDS: tuple[Kind, ...] = ("episode", "movie")
 
 
 async def run(config: Settings) -> None:
@@ -70,42 +78,94 @@ async def _lead(config: Settings) -> None:
                 + "and default translation sources"
             )
         with closing(connect()) as db:
-            initialize(db)
+            queue.initialize(db)
+            lifecycle.initialize(db)
             _ = db.execute("PRAGMA busy_timeout=100")
-            kinds: tuple[Kind, ...] = ("episode", "movie")
             schedule: list[tuple[Instance, Kind]] = [
-                (instance, kind) for instance in config.instances for kind in kinds
+                (instance, kind) for instance in config.instances for kind in KINDS
             ]
             first = 0
             while True:
                 # The next available grant goes to the queue after the last
                 # recipient, even if several intervening passes found it busy.
+                granted = held = False
                 for index in range(first, first + len(schedule)):
                     instance, kind = schedule[index % len(schedule)]
-                    if await _scan(config, instance, kind, db):
+                    took, waited = await _scan(config, instance, kind, db)
+                    held |= waited
+                    if took:
                         first = (index + 1) % len(schedule)
+                        granted = True
+                if not granted and not held:
+                    # No queue waited for a grant. Translation slots go to whichever queue
+                    # scans first, so take turns.
+                    first = (first + 1) % len(schedule)
+                # A Bazarr that throttled translations this pass may take them again.
+                THROTTLED.clear()
                 await asyncio.sleep(config.interval_seconds)
 
 
-async def _scan(config: Settings, instance: Instance, kind: Kind, db: sqlite3.Connection) -> bool:
+async def _scan(
+    config: Settings, instance: Instance, kind: Kind, db: sqlite3.Connection
+) -> tuple[bool, bool]:
+    """Whether the queue took a grant, and whether it found the job slot busy."""
+    # Only a scan that gets as far as probing offers one, so a failing scan holds no other.
+    _ = OFFERS.pop((instance.name, kind), None)
     worker = None
     try:
         key = (await asyncio.to_thread(instance.key_file.read_text, encoding="utf-8")).strip()
         if not key or not key.isascii() or not key.isprintable():
             raise ValueError("invalid Bazarr key")
-        async with httpx.AsyncClient(
-            base_url=instance.url + "/api/",
-            headers={"X-API-KEY": key},
-            timeout=httpx.Timeout(90, connect=5),
-            trust_env=False,
-        ) as client:
+        async with AsyncExitStack() as stack:
+            client = await stack.enter_async_context(
+                httpx.AsyncClient(
+                    base_url=instance.url + "/api/",
+                    headers={"X-API-KEY": key},
+                    timeout=httpx.Timeout(90, connect=5),
+                    trust_env=False,
+                )
+            )
             worker = Worker(config, instance, Bazarr(client), db)
+            if config.mode != "dry-run":
+                await _connect_lingarr(worker, stack)
             await scan(worker, kind)
     except Exception as exc:
         # Isolate a broken instance without losing this pass's grant rotation.
         logger.warning("%s · %s scan deferred · %s", instance.name, kind, failure_summary(exc))
     # A late reconciliation error cannot undo a grant already committed.
-    return worker is not None and worker.granted
+    return (worker is not None and worker.granted, worker is not None and worker.held)
+
+
+async def _connect_lingarr(worker: Worker, stack: AsyncExitStack) -> None:
+    """Read Lingarr with the address and key Bazarr itself uses."""
+    try:
+        translator = await worker.api.translator()
+    except UNSENT:
+        raise
+    except (httpx.HTTPError, ValueError) as exc:
+        # Assume Lingarr, which the worker supports, but treat it as unreadable.
+        worker.uses_lingarr = True
+        logger.warning(
+            "%s · cannot read Bazarr's translator settings · %s",
+            worker.instance.name,
+            failure_summary(exc),
+        )
+        return
+    worker.uses_lingarr = translator is not None
+    if translator is None:
+        # Without Lingarr no outcome could ever close a breaker it opened.
+        worker.lifecycle.success()
+        return
+    url = worker.instance.lingarr_url or str(translator.url)
+    client = await stack.enter_async_context(
+        httpx.AsyncClient(
+            base_url=url + "/api/",
+            headers={"X-Api-Key": translator.token} if translator.token else {},
+            timeout=httpx.Timeout(30, connect=5),
+            trust_env=False,
+        )
+    )
+    worker.lingarr = Lingarr(client)
 
 
 async def scan(worker: Worker, kind: Kind) -> None:
@@ -117,13 +177,32 @@ async def scan(worker: Worker, kind: Kind) -> None:
             break
 
     wanted = list(dict.fromkeys(wanted))
-    pending = worker.queue.schedule(kind, wanted) if worker.config.mode != "dry-run" else set[Ref]()
+    if worker.config.mode != "dry-run":
+        worker.queue.schedule(kind, wanted)
+        await worker.observe()
+        # Settle every tracked translation, even those that left Wanted, before planning
+        # new ones, so finished work frees its slot and a failing backend pauses this pass.
+        settled: list[Item] = []
+        gone: set[Ref] = set()
+        for tracked_kind in KINDS:
+            tracked = sorted(worker.lifecycle.outstanding(tracked_kind), key=lambda ref: ref.id)
+            for offset in range(0, len(tracked), PAGE):
+                items, missing = await worker.api.lookup(tracked[offset : offset + PAGE])
+                settled += items
+                gone |= missing
+        for item in settled:
+            worker.reconcile(item)
+        worker.lifecycle.settle(worker.seen, time.time())
+        # Rows Lingarr had a request for settle only now. Forget what is done this pass.
+        for item in settled:
+            worker.reconcile(item)
+        worker.lifecycle.prune(gone)
+        worker.plan()
     count = attempts = 0
     for offset in range(0, len(wanted), PAGE):
         if attempts >= BATCH:
             break
         refs = wanted[offset : offset + PAGE]
-        pending.difference_update(refs)
         for item in await worker.api.items(refs):
             try:
                 attempts += await worker.process(item, BATCH - attempts)
@@ -138,16 +217,12 @@ async def scan(worker: Worker, kind: Kind) -> None:
                     "%s · action deferred · %s", worker.label(item.ref), failure_summary(exc)
                 )
             count += 1
-    outstanding = list(pending)
-    for offset in range(0, len(outstanding), PAGE):
-        for item in await worker.api.items(outstanding[offset : offset + PAGE]):
-            _ = await worker.process(item, 0)
     if worker.config.mode != "dry-run":
-        for mid, language in worker.queue.overdue(kind, time.time()):
+        try:
+            await worker.probe_fallback(kind)
+        except UNSENT as exc:
             logger.warning(
-                "%s · %s translation or extraction pending · check Bazarr jobs",
-                worker.label(Ref(kind, mid)),
-                language,
+                "%s · cannot reach Bazarr · %s", worker.instance.name, failure_summary(exc)
             )
     if worker.config.mode == "dry-run":
         # One line per pass. Per-item plans are logged at DEBUG.

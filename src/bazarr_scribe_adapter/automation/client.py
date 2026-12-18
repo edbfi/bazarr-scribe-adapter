@@ -1,19 +1,34 @@
 """Bazarr's Wanted, provider selection and subtitle translation HTTP contracts."""
 
 import logging
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+import re
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+import httpx
 
 from bazarr_scribe_adapter.automation import models
+from bazarr_scribe_adapter.automation.lifecycle import ANY_PAIR
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    import httpx
-
     from bazarr_scribe_adapter.automation.models import Item, Kind, Ref, Row, Subtitle
 
 logger = logging.getLogger(__name__)
+# Bazarr names translation jobs after their language pair only, in upper case.
+_TRANSLATION_JOB = re.compile(r"(?:Translating|Extracting and translating) from (\S+) to (\S+)")
+# While it runs, an embedded translation is renamed after its extraction instead.
+_EXTRACTION_JOB = re.compile(r"Extracting embedded subtitles for |Extracted ")
+
+
+@dataclass(frozen=True)
+class Translator:
+    """Where Bazarr sends translations, from its translator settings."""
+
+    url: httpx.URL
+    token: str = field(repr=False)
 
 
 def _accepted(response: httpx.Response) -> None:
@@ -28,10 +43,10 @@ class Bazarr:
 
     client: httpx.AsyncClient
 
-    async def _get(self, path: str, params: Mapping[str, int | list[int]]) -> Row:
+    async def _get(self, path: str, params: Mapping[str, int | list[int]] | None = None) -> Row:
         response = await self.client.get(path, params=params)
         _ = response.raise_for_status()
-        payload = cast("object", response.json())
+        payload = models.decode(response)
         if not models.is_row(payload):
             raise ValueError("invalid Bazarr response")
         return payload
@@ -43,8 +58,12 @@ class Bazarr:
         ], models.integer(payload.get("total"), 0)
 
     async def items(self, refs: list[Ref]) -> list[Item]:
+        return (await self.lookup(refs))[0]
+
+    async def lookup(self, refs: list[Ref]) -> tuple[list[Item], set[Ref]]:
+        """Usable items, and the refs Bazarr no longer knows."""
         if not refs:
-            return []
+            return [], set()
         first = refs[0]
         if any(ref.kind != first.kind for ref in refs):
             raise ValueError("mixed Bazarr media types")
@@ -65,7 +84,7 @@ class Bazarr:
                 # defer this item, never trigger a paid fallback for it.
                 logger.warning("%s %d · incomplete Bazarr metadata, skipping", ref.kind, ref.id)
         # Bazarr sorts movies by title and does not guarantee episode order.
-        return [items[ref] for ref in refs if ref in items]
+        return [items[ref] for ref in refs if ref in items], expected
 
     async def candidates(self, item: Item, language: str) -> models.Search:
         ref = item.ref
@@ -111,3 +130,76 @@ class Bazarr:
             data["path"] = source.path
         response = await self.client.patch("subtitles", params={"action": "translate"}, data=data)
         _accepted(response)
+
+    async def translation_jobs(
+        self,
+    ) -> tuple[Counter[tuple[str, str]], Counter[str], Counter[tuple[str, str]]]:
+        """Pending and running translation jobs by language pair, by status and by source.
+
+        A running Lingarr job reports its source path, the one Lingarr records, as its
+        progress message. Only its digest is kept, with the job's target language.
+        """
+        counts = Counter[tuple[str, str]]()
+        statuses = Counter[str]()
+        sources = Counter[tuple[str, str]]()
+        for row in models.rows((await self._get("system/jobs")).get("data")):
+            name = row.get("job_name")
+            status = row.get("status")
+            if not isinstance(name, str) or not isinstance(status, str):
+                raise ValueError("invalid Bazarr job")
+            if status not in ("pending", "running"):
+                continue
+            if match := _TRANSLATION_JOB.match(name):
+                counts[match[1].lower(), match[2].lower()] += 1
+                message = row.get("progress_message")
+                if status == "running" and isinstance(message, str) and message:
+                    sources[models.digest(message), match[2].lower()] += 1
+            elif status == "running" and _EXTRACTION_JOB.match(name):
+                counts[ANY_PAIR] += 1
+            else:
+                continue
+            statuses[status] += 1
+        return counts, statuses, sources
+
+    async def provider_status(self, name: str) -> tuple[str, str] | None:
+        """An enabled provider's throttle reason ("Good" when usable) and retry text."""
+        for row in models.rows((await self._get("providers")).get("data")):
+            if row.get("name") == name:
+                status = row.get("status")
+                retry = row.get("retry")
+                if not isinstance(status, str) or not status or not isinstance(retry, str):
+                    raise ValueError("invalid Bazarr provider status")
+                return status, retry
+        return None
+
+    async def translator(self) -> Translator | None:
+        """Lingarr's address and key as Bazarr uses them, or None for another translator."""
+        # The settings response includes every stored credential. Read only these fields.
+        section = (await self._get("system/settings")).get("translator")
+        if not models.is_row(section):
+            raise ValueError("invalid Bazarr translator settings")
+        if section.get("translator_type") != "lingarr":
+            return None
+        url = section.get("lingarr_url")
+        token = section.get("lingarr_token")
+        if not isinstance(url, str) or not isinstance(token, str):
+            raise ValueError("invalid Bazarr Lingarr settings")
+        try:
+            address = httpx.URL(url.strip().rstrip("/"))
+        except httpx.InvalidURL:
+            address = None
+        if address is None:
+            # Raised outside the handler, so no exception context keeps the URL text.
+            raise ValueError("invalid Bazarr Lingarr URL")
+        token = token.strip()
+        if (
+            address.scheme not in ("http", "https")
+            or not address.host
+            or address.userinfo
+            or address.query
+            or address.fragment
+            or not token.isascii()
+            or not token.isprintable()
+        ):
+            raise ValueError("invalid Bazarr Lingarr settings")
+        return Translator(address, token)

@@ -12,6 +12,7 @@ from bazarr_scribe_adapter.scribe import pool
 from bazarr_scribe_adapter.settings import (
     DEFAULT_LANGUAGES,
     KEY_PATH,
+    MAX_TRANSLATIONS,
     Settings,
     parse_languages,
     parse_settings,
@@ -50,6 +51,12 @@ def render(config: Settings) -> str:
                 "key_file": str(item.key_file),
                 **({"targets": item.targets} if item.targets else {}),
                 **({"sources": item.sources} if item.sources else {}),
+                **(
+                    {"max_translations": item.max_translations}
+                    if item.max_translations != MAX_TRANSLATIONS
+                    else {}
+                ),
+                **({"lingarr_url": item.lingarr_url} if item.lingarr_url else {}),
             }
             for item in config.instances
         ]
@@ -178,6 +185,15 @@ def _changes(old: Settings, new: Settings) -> list[Change]:
             _sources(previous) if previous else "",
             _sources(item),
             "Translate only from subtitles in these audio languages.",
+        )
+        add(
+            f"{label} Lingarr URL",
+            (previous.lingarr_url or "") if previous else "",
+            item.lingarr_url or "",
+            "Read Lingarr here instead of at the address Bazarr uses."
+            if item.lingarr_url
+            else "Read Lingarr at the address Bazarr uses.",
+            True,
         )
     return changes
 
