@@ -152,26 +152,23 @@ def retime(words: Sequence[Word], length: float) -> dict[int, tuple[float, float
 
     Each run is spread evenly across the silence between the words around it, or the
     slice edges, at no more than ``MAX_RETIMED_WORD_SECONDS`` per word and centred on its
-    stamps. A run qualifies only if it is stacked within one cluster window, every word is
-    confident and the silence fits it at ``MIN_RETIMED_WORD_SECONDS`` per word. Original
-    stamps that already form a cluster fault are a loop. The caller must still pass the
-    result through ``faults``: retiming never relaxes the character-rate, cluster or
-    long-word rules.
+    stamps. A run qualifies only if it is stacked within one cluster window, every word
+    reports a confident logprob and the silence fits it at ``MIN_RETIMED_WORD_SECONDS`` per
+    word. A slice may stack fewer words in total than one cluster fault, and must have
+    normally timed speech too. The caller must still pass the result through ``faults``:
+    retiming never relaxes the character-rate, cluster or long-word rules.
     """
-    # The same window as the cluster rule in ``faults``, applied to the original stamps.
-    oldest = 0
-    for index, word in enumerate(words):
-        while word.start - words[oldest].start > CLUSTER_WINDOW_SECONDS:
-            oldest += 1
-        if index - oldest + 1 >= MAX_CLUSTER_WORDS:
-            return None
+    runs = stacked(words)
+    total = sum(last - first + 1 for first, last in runs)
+    if total >= MAX_CLUSTER_WORDS or total == len(words):
+        return None
     reach = list(itertools.accumulate((word.end for word in words), max))
     times: dict[int, tuple[float, float]] = {}
-    for first, last in stacked(words):
+    for first, last in runs:
         run = words[first : last + 1]
         count = len(run)
         if run[-1].start - run[0].start > CLUSTER_WINDOW_SECONDS or any(
-            w.logprob is not None and w.logprob < LOW_LOGPROB for w in run
+            w.logprob is None or w.logprob < LOW_LOGPROB for w in run
         ):
             return None
         low = reach[first - 1] if first else 0.0

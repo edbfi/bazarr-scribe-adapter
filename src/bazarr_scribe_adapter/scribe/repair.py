@@ -88,9 +88,11 @@ def accept(
 def retimed(transcript: object, first: int, end: int, profile: Profile) -> dict[str, object] | None:
     """Return the slice response with its stacked runs retimed, or None if it has none.
 
-    Punctuation around a run takes the start of the run word before it, or of the first
-    one, so token starts stay in order and no cue starts at the slice end. The word after
-    a run keeps the start the parser gave it, even if that start was clamped to the run.
+    Punctuation inside a run takes the start of the run word before it. Punctuation
+    before or after a run stays where it was unless the run now covers that instant, so
+    it keeps to its neighbouring word, token starts stay in order and no cue starts at
+    the slice end. The word after a run keeps the start the parser gave it, even if that
+    start was clamped to the run.
     """
     length = (end - first) / pcm.SAMPLE_RATE
     try:
@@ -107,19 +109,25 @@ def retimed(transcript: object, first: int, end: int, profile: Profile) -> dict[
     def stamp(index: int, start: float, end: float) -> None:
         moved[index] = {**cast("Mapping[str, object]", tokens[index]), "start": start, "end": end}
 
-    dialogue = [index for index, word in parsed if not word.audio_event]
+    dialogue = [(index, word) for index, word in parsed if not word.audio_event]
     for run_first, run_last in stacked(words):
         low = pairs[run_first - 1][0] if run_first else -1
         high = pairs[run_last + 1][0] if run_last + 1 < len(pairs) else len(tokens)
         anchor = times[run_first][0]
         position = run_first
-        for index in dialogue:
+        for index, word in dialogue:
             if not low < index < high:
                 continue
             if position <= run_last and index == pairs[position][0]:
                 anchor, finish = times[position]
                 stamp(index, anchor, finish)
                 position += 1
+            elif position == run_first:
+                start = min(word.start, anchor)
+                stamp(index, start, start)
+            elif position > run_last and high < len(tokens):
+                start = max(word.start, anchor)
+                stamp(index, start, start)
             else:
                 stamp(index, anchor, anchor)
         if high < len(tokens):
@@ -430,7 +438,7 @@ def rebuild(
     """Offline: splice saved slices, taking the first valid response per slice in ladder order.
 
     A slice with a saved response for every rung and none valid falls back to retiming,
-    as a live repair does.
+    as a live repair does, but only where valid slices cannot cover a window.
 
     ``saved`` is in request order. Each planned window must be spanned by valid slices from
     any mix of plans, so a window widened by a newer detector can use its own repair. Slices
@@ -448,6 +456,7 @@ def rebuild(
     for first, end, path in requests:
         groups.setdefault((first, end), []).append(path)
     pieces: list[Piece] = []
+    fallbacks: list[Piece] = []
     for (first, end), paths in groups.items():
         speech = had_speech(words, first, end, duration)
         failed: list[object] = []
@@ -464,8 +473,12 @@ def rebuild(
             # A slice whose whole ladder failed may keep stacked words, as a live repair does.
             piece = _fallback(failed, first, end, profile, speech)
             if piece is not None:
-                pieces.append(piece)
+                fallbacks.append(piece)
     chosen, missing = _cover(pieces, windows, duration)
+    # Retimed slices are a last resort: use them only where valid slices cannot cover.
+    if missing and fallbacks:
+        pieces.extend(fallbacks)
+        chosen, missing = _cover(pieces, windows, duration)
     if missing:
         raise TimingFault("Saved repairs do not cover every timing fault")
     for piece in pieces:

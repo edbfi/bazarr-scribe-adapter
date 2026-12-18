@@ -53,7 +53,10 @@ STACKED = {
     "language_code": "tur",
     "words": [
         {"type": "word", "text": "Hayır", "start": 0.2, "end": 0.5},
-        *({"type": "word", "text": "hayır,", "start": 1.5, "end": 1.5} for _ in range(8)),
+        *(
+            {"type": "word", "text": "hayır,", "start": 1.5, "end": 1.5, "logprob": -0.1}
+            for _ in range(8)
+        ),
         {"type": "word", "text": "dedim.", "start": 2.0, "end": 2.4},
     ],
 }

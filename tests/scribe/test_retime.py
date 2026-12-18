@@ -38,7 +38,7 @@ def spoken(text: str, start: float, end: float, logprob: float | None = None) ->
     return Word(text, start, end, True, False, logprob)
 
 
-def stack(text: str, at: float, count: int, logprob: float | None = None) -> list[Word]:
+def stack(text: str, at: float, count: int, logprob: float | None = -0.1) -> list[Word]:
     return [spoken(text, at, at, logprob) for _ in range(count)]
 
 
@@ -137,33 +137,41 @@ class RetimeRuleTests(unittest.TestCase):
                     words.append(spoken("iki", 1.0 + gap, 1.5 + gap))
                     self.assertIs(retime(words, LENGTH) is not None, expected)
 
-    def test_a_run_as_large_as_a_cluster_fault_is_a_loop(self) -> None:
-        for count, expected in ((MAX_CLUSTER_WORDS - 1, True), (MAX_CLUSTER_WORDS, False)):
-            with self.subTest(count=count):
-                words = [spoken("bir", 0.0, 0.5), *stack("dur", 5.0, count)]
-                words.append(spoken("iki", 13.0, 13.5))
-                self.assertIs(retime(words, LENGTH) is not None, expected)
-
     def test_a_run_must_be_stacked_within_one_cluster_window(self) -> None:
         for spacing, expected in ((CLUSTER_WINDOW_SECONDS / 7, True), (0.1, False), (4.0, False)):
             with self.subTest(spacing=spacing):
                 words = [spoken("bir", 0.0, 0.5)]
-                words.extend(spoken("dur", 1.0 + i * spacing, 1.0 + i * spacing) for i in range(8))
+                words.extend(stack("dur", 1.0 + i * spacing, 1)[0] for i in range(8))
                 words.append(spoken("iki", 40.0, 40.5))
                 self.assertIs(retime(words, 60.0) is not None, expected)
 
-    def test_a_cluster_in_the_original_stamps_is_a_loop(self) -> None:
-        # Two stacks of twelve around one timed word: 25 words inside half a second.
-        words = [*stack("dur", 3.0, 12), spoken("bir", 3.0, 3.2), *stack("dur", 3.2, 12)]
-        self.assertTrue(faults(words))
-        self.assertIsNone(retime([spoken("a", 0.0, 0.2), *words, spoken("b", 9.0, 9.5)], LENGTH))
-        # The window edge rounds exactly as the cluster rule's does.
-        words = [*stack("dur", 0.18, 12), *stack("dur", 0.68, 12)]
-        self.assertTrue(faults(words))
-        self.assertIsNone(retime([*words, spoken("b", 9.0, 9.5)], LENGTH))
+    def test_a_slice_stacks_fewer_words_than_one_cluster_fault(self) -> None:
+        timed = spoken("bir", 0.0, 0.5)
+        tail = spoken("son", 40.0, 40.5)
+        shapes = {
+            "one stack": ([timed, *stack("dur", 5.0, MAX_CLUSTER_WORDS - 1), tail], True),
+            "one cluster": ([timed, *stack("dur", 5.0, MAX_CLUSTER_WORDS), tail], False),
+            # Two stacks around one timed word, half a second apart.
+            "split": (
+                [
+                    timed,
+                    *stack("dur", 5.0, 12),
+                    spoken("iki", 5.0, 5.2),
+                    *stack("dur", 5.5, 12),
+                    tail,
+                ],
+                False,
+            ),
+            # A stack with no normally timed speech beside it.
+            "alone": (stack("yok,", 6.0, MAX_CLUSTER_WORDS - 1), False),
+        }
+        for name, (words, expected) in shapes.items():
+            with self.subTest(name):
+                self.assertIs(retime(words, 60.0) is not None, expected)
 
     def test_every_word_in_the_run_must_be_confident(self) -> None:
-        for logprob, expected in ((None, True), (LOW_LOGPROB, True), (LOW_LOGPROB - 0.01, False)):
+        # A run without a logprob cannot show it is confident.
+        for logprob, expected in ((None, False), (LOW_LOGPROB, True), (LOW_LOGPROB - 0.01, False)):
             with self.subTest(logprob=logprob):
                 words = [
                     spoken("bir", 0.0, 0.5),
@@ -225,6 +233,26 @@ class RetimedSliceTests(unittest.TestCase):
         self.assertEqual((event.start, event.end), (6.0, 9.0))
         validate_srt(render_srt(fixed, LENGTH, captions), LENGTH)
 
+    def test_punctuation_beside_a_neighbour_stays_with_it(self) -> None:
+        transcript = {
+            "language_code": "tur",
+            "words": [
+                word("Haydi", 0.0, 0.4),
+                word(".", 0.4, 0.4),
+                *({**word("dur", 6.0, 6.0), "logprob": -0.1} for _ in range(8)),
+                SPACE,
+                word("(", 10.0, 10.0),
+                word("artık", 10.0, 10.5),
+                word(")", 10.5, 10.5),
+            ],
+        }
+        fixed = retimed(transcript, 0, round(LENGTH * RATE), PROFILE)
+        assert fixed is not None
+        srt = render_srt(fixed, LENGTH, PROFILE)
+        validate_srt(srt, LENGTH)
+        self.assertIn("00:00:00,000 --> 00:00:00,500\nHaydi.\n", srt)
+        self.assertIn("00:00:10,000 --> 00:00:10,500\n(artık)\n", srt)
+
     def test_a_run_at_the_end_of_the_media_renders(self) -> None:
         ellipsis = {"type": "word", "text": "…", "start": 3.0, "end": 3.0}
         words = [spoken("bir", 0.5, 1.0), *stack("dur", 3.0, 8)]
@@ -244,24 +272,15 @@ class RetimedSliceTests(unittest.TestCase):
         self.assertTrue(accept(fixed, 0, 3 * RATE, PROFILE))
 
     def test_retiming_never_relaxes_the_other_rules(self) -> None:
-        end = round(LENGTH * RATE)
-        cases = {
-            # Long words spread at the fastest allowed rate still exceed 60 characters a second.
-            "character rate": [
-                spoken("a", 0.0, 0.5),
-                *stack("abcdefghij", 1.0, 8),
-                spoken("b", 1.5, 1.9),
-            ],
-        }
-        for name, words in cases.items():
-            with self.subTest(name):
-                transcript = response(tokens(words))
-                fixed = retimed(transcript, 0, end, PROFILE)
-                self.assertFalse(fixed is not None and accept(fixed, 0, end, PROFILE))
+        # Long words spread at the fastest allowed rate still exceed 60 characters a second.
+        rate = [spoken("a", 0.0, 0.5), *stack("abcdefghij", 1.0, 8), spoken("b", 1.5, 1.9)]
         # A word stretched past 20 s stays a fault after the run is spread.
-        long = response(tokens([*stack("dur", 0.5, 8), spoken("yok,", 2.0, 25.0)]))
-        fixed = retimed(long, 0, 30 * RATE, PROFILE)
-        self.assertFalse(fixed is not None and accept(fixed, 0, 30 * RATE, PROFILE))
+        long = [*stack("dur", 0.5, 8), spoken("yok,", 2.0, 25.0)]
+        for name, words in (("character rate", rate), ("long word", long)):
+            with self.subTest(name):
+                fixed = retimed(response(tokens(words)), 0, 30 * RATE, PROFILE)
+                assert fixed is not None
+                self.assertFalse(accept(fixed, 0, 30 * RATE, PROFILE))
 
     def test_production_loop_shapes_are_still_rejected(self) -> None:
         loops = {
@@ -272,6 +291,38 @@ class RetimedSliceTests(unittest.TestCase):
             ),
             # Hundreds of short exclamations stacked across a long stretch.
             "exclamation": ([w for t in range(90) for w in stack("Bravo!", float(t), 10)], 120.0),
+            # A stack of nearly a cluster in otherwise empty audio.
+            "lone stack": (stack("yok,", 6.0, MAX_CLUSTER_WORDS - 1), 14.0),
+            # Short stacks behind every timed repeat.
+            "periodic stacks": (
+                [
+                    w
+                    for t in range(18)
+                    for w in [
+                        spoken("Bravo!", t * 3.2, t * 3.2 + 0.3),
+                        *stack("Bravo!", t * 3.2 + 1.0, 8),
+                    ]
+                ],
+                60.0,
+            ),
+            # The same question stacked twice, half a second apart, around one timed word.
+            "split question": (
+                [
+                    spoken("Ne?", 0.0, 0.3),
+                    *(
+                        w
+                        for _ in range(10)
+                        for w in stack("Ali", 5.0, 1) + stack("nerede?", 5.0, 1)
+                    ),
+                    spoken("Ali", 5.3, 5.4),
+                    *(
+                        w
+                        for _ in range(10)
+                        for w in stack("nerede?", 5.51, 1) + stack("Ali", 5.51, 1)
+                    ),
+                ],
+                20.0,
+            ),
             # A question stacked twenty times inside one second.
             "question": (
                 [w for _ in range(20) for w in stack("Ali", 3.0, 1) + stack("nerede?", 3.0, 1)],
@@ -322,6 +373,11 @@ class RebuildRetimeTests(unittest.TestCase):
         result = rebuild(original, [*saved, (first, end, stacked)], 60.0, PROFILE)
         self.assertEqual(word_texts(result), [*(w.text for w in chant()), "b"])
         validate_srt(render_srt(result, 60.0, PROFILE), 60.0)
+        # An older valid slice wins over a newer retimed one that covers the same window.
+        older = write(directory, "older.json", response([word("Selam", 1.0, 1.5)]))
+        newer = [(round(0.1 * RATE), end, stacked)] * len(LADDER)
+        result = rebuild(original, [(first, end, older), *newer], 60.0, PROFILE)
+        self.assertEqual(word_texts(result), ["Selam", "b"])
         # A strictly valid rung wins over a retimed one, wherever it sits in the ladder.
         good = write(directory, "good.json", response([word("Selam", 1.0, 1.5)]))
         result = rebuild(original, [*saved, (first, end, good)], 60.0, PROFILE)
