@@ -9,7 +9,12 @@ from typing import TYPE_CHECKING
 
 import httpx
 
-from bazarr_scribe_adapter.automation.lifecycle import Lifecycle, Observation, due
+from bazarr_scribe_adapter.automation.lifecycle import (
+    EXHAUSTED_SECONDS,
+    Lifecycle,
+    Observation,
+    due,
+)
 from bazarr_scribe_adapter.automation.queue import Queue
 from bazarr_scribe_adapter.profiles import (
     configured_languages,
@@ -351,7 +356,12 @@ class Worker:
                 logger.warning("%s · %s translation deferred · HTTP 429", label, target)
                 # Honour Bazarr's Retry-After, or let other targets go first next pass.
                 after: str = exc.response.headers.get("Retry-After") or ""
-                wait = int(after) if after.isdigit() else self.config.interval_seconds
+                # Only plain seconds count, capped at the daily retry. Anything else waits a pass.
+                wait = (
+                    min(int(after), EXHAUSTED_SECONDS)
+                    if after.isascii() and after.isdigit()
+                    else self.config.interval_seconds
+                )
                 self.lifecycle.throttled(ref, target, now, now + wait)
             else:
                 # Bazarr checks the request before it queues anything.

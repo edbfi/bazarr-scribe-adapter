@@ -58,6 +58,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.lose_reply: bool = False
         # A status Bazarr answers translation requests with before queuing anything.
         self.refuse: int | None = None
+        self.retry_after: str | None = None
         self.duration: float = 2
         self.languages: str = "tr:tur"
         self.sources: Sources = ()
@@ -213,7 +214,10 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                 form = parse_qs(request.content.decode())
                 self.translations.append((form["path"][0], form["language"][0]))
                 if self.refuse:
-                    return httpx.Response(self.refuse)
+                    # Raw bytes, as a server sends them. httpx decodes non-UTF-8 as Latin-1.
+                    after = (self.retry_after or "").encode("latin-1")
+                    headers = [(b"Retry-After", after)] if after else []
+                    return httpx.Response(self.refuse, headers=headers)
                 name = f"Translating from TR to {form['language'][0].upper()} using Lingarr"
                 # Bazarr drops a request identical to a queued one.
                 if not any(job["job_name"] == name for job in self.jobs):
@@ -1080,6 +1084,33 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.translations), 1)
         await self.scan("translate", 1900)
         self.assertEqual(len(self.translations), 3)
+
+    async def test_bazarr_retry_after_is_honoured_capped_or_ignored_when_malformed(self) -> None:
+        self.indexed = ("tr",)
+        self.missing = ("da",)
+        self.targets = ()
+        self.refuse = 429
+        cases = {
+            "120": 1120,
+            "99999999999999999999": 1000 + lifecycle.EXHAUSTED_SECONDS,
+            "\u00b2": 1000 + Settings.interval_seconds,
+            "Wed, 21 Oct 2015 07:28:00 GMT": 1000 + Settings.interval_seconds,
+        }
+        for after, due_at in cases.items():
+            with self.subTest(after=after):
+                with closing(jobs.connect()) as db:
+                    lifecycle.initialize(db)
+                    _ = db.execute("DELETE FROM translations")
+                    db.commit()
+                self.retry_after = after
+                worker.THROTTLED.clear()
+                await self.scan("translate", 1000, kinds=("episode",))
+                with closing(jobs.connect()) as db:
+                    rows = lifecycle.Lifecycle(db, INSTANCE.name).rows()
+                self.assertEqual(
+                    [(row.language, row.state, row.ready_at) for row in rows],
+                    [("da", "retry", due_at)],
+                )
 
     async def test_a_probe_yields_to_a_better_one_the_other_kind_offered(self) -> None:
         self.indexed = ("tr",)
