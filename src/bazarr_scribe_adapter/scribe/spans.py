@@ -35,10 +35,12 @@ LONG_GAP_SECONDS = 2.0
 PAUSE_SEARCH_SECONDS = 2.0
 PAUSE_MARGIN_SECONDS = 0.05
 MERGE_GAP_SECONDS = 10.0
-# Repair caps. Exceeding either blocks the job for review.
+# Repair caps. Exceeding either blocks the job for review. Each slice may be sent once per
+# ladder rung, so a window of a third of the media keeps worst-case billing within one
+# fresh transcript. The allowance never drops below one permitted window.
 MAX_WINDOW_SECONDS = 600.0
+REPAIR_ATTEMPTS = 3  # len(repair.LADDER), which imports this module
 REPAIR_FRACTION = 0.10
-MIN_REPAIR_ALLOWANCE_SECONDS = 120.0
 
 
 class TimingFault(ScribeError):
@@ -221,12 +223,17 @@ def plan(words: Sequence[Word], duration: float) -> list[Window]:
             windows[-1] = Window(previous.left, max(previous.right, window.right))
         else:
             windows.append(window)
-    if any(window.longest > MAX_WINDOW_SECONDS for window in windows):
-        raise TimingFault("A timing repair window exceeds the ten-minute limit")
+    if any(window.longest > window_limit(duration) for window in windows):
+        raise TimingFault("A timing repair window exceeds the window limit")
     if sum(window.longest for window in windows) > repair_allowance(duration):
         raise TimingFault("Timing repairs exceed the audio allowance")
     return windows
 
 
+def window_limit(duration: float) -> float:
+    return min(MAX_WINDOW_SECONDS, duration / REPAIR_ATTEMPTS)
+
+
 def repair_allowance(duration: float) -> float:
-    return max(duration * REPAIR_FRACTION, MIN_REPAIR_ALLOWANCE_SECONDS)
+    """Repair audio one plan may cover: one permitted window, or a fraction of long media."""
+    return max(duration * REPAIR_FRACTION, window_limit(duration))

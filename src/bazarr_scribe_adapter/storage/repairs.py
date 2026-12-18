@@ -222,7 +222,9 @@ class Ledger:
             ).fetchone(),
         )[0]
         # Planning keeps the windows within the allowance. Each may climb the whole ladder.
-        if billed + samples > repair_allowance(self.duration) * len(LADDER) * pcm.SAMPLE_RATE:
+        # Round to whole samples so a slice that ends exactly on the cap is not refused.
+        cap = round(repair_allowance(self.duration) * len(LADDER) * pcm.SAMPLE_RATE)
+        if billed + samples > cap:
             raise TimingFault("Timing repairs exceed the audio allowance")
         config = settings.load_settings()
         limits = config.limits if self.metered and config.mode == "automatic" else None
