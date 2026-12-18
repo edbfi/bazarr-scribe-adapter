@@ -1,8 +1,8 @@
 import unittest
 from typing import final
 
+from bazarr_scribe_adapter.scribe.repair import LADDER
 from bazarr_scribe_adapter.scribe.spans import (
-    MAX_WINDOW_SECONDS,
     PAUSE_MARGIN_SECONDS,
     TimingFault,
     Window,
@@ -10,6 +10,7 @@ from bazarr_scribe_adapter.scribe.spans import (
     plan,
     repair_allowance,
     spoken,
+    window_limit,
 )
 from bazarr_scribe_adapter.scribe.transcript import Word
 
@@ -197,7 +198,7 @@ class CapTests(unittest.TestCase):
         for index in range(80):
             words.extend(burst(10.0 + index * 8.0))
         words.append(word("sonra", 643.0, 644.0))
-        with self.assertRaisesRegex(TimingFault, "ten-minute"):
+        with self.assertRaisesRegex(TimingFault, "window limit"):
             _ = plan(words, 10_000.0)
 
     def test_window_just_under_ten_minutes_passes(self) -> None:
@@ -216,25 +217,30 @@ class CapTests(unittest.TestCase):
             _ = plan(words, 8000.0)
 
     def test_total_just_under_allowance_passes(self) -> None:
-        words = [w for base in (10, 1000) for w in island(base, 395)]
+        words = [w for base in (10, 1000) for w in island(base, 396)]
         windows = plan(words, 8000.0)
         self.assertEqual(len(windows), 2)
         self.assertLess(total(windows), repair_allowance(8000.0))
         self.assertGreater(total(windows), 0.99 * repair_allowance(8000.0))
 
-    def test_allowance_never_drops_below_one_maximal_window(self) -> None:
-        for duration in (60.0, 600.0, 2880.0, 6000.0):
-            self.assertEqual(repair_allowance(duration), MAX_WINDOW_SECONDS)
-        self.assertEqual(repair_allowance(8000.0), 800.0)
+    def test_repairs_never_bill_more_than_a_fresh_transcript(self) -> None:
+        for duration in (30.0, 1200.0, 2880.0, 8000.0):
+            self.assertGreaterEqual(repair_allowance(duration), window_limit(duration))
+            self.assertLessEqual(repair_allowance(duration) * len(LADDER), duration)
 
     def test_any_permitted_window_fits_a_short_episode(self) -> None:
         # Ten percent of a 48-minute episode is 288 s. A window the planner allows must fit.
         (window,) = plan(island(10, 590), 2880.0)
         self.assertGreater(window.longest, 0.10 * 2880.0)
-        self.assertLessEqual(window.longest, MAX_WINDOW_SECONDS)
-        windows = plan([w for base in (10, 1000) for w in island(base, 145)], 2880.0)
+        windows = plan([w for base in (10, 1000) for w in island(base, 146)], 2880.0)
         self.assertEqual(len(windows), 2)
         self.assertGreater(total(windows), 0.10 * 2880.0)
+
+    def test_window_over_a_third_of_short_media_raises(self) -> None:
+        with self.assertRaisesRegex(TimingFault, "window limit"):
+            _ = plan(island(10, 420), 1200.0)
+        (window,) = plan(island(10, 390), 1200.0)
+        self.assertLess(window.longest, 400.0)
 
     def test_short_episode_total_over_one_window_raises(self) -> None:
         words = [w for base in (10, 1000) for w in island(base, 300)]
@@ -270,15 +276,16 @@ class WindowEdgeTests(unittest.TestCase):
 
     def test_window_reaches_the_media_edges(self) -> None:
         words = [*burst(0.0), word("sonra", 1.5, 2.5)]
-        (window,) = plan(words, 3.0)
+        (window,) = plan(words, 10.0)
         self.assertEqual(window.left, (0.0, 0.0))
-        words = [word("önce", 0.0, 1.0), *burst(2.0)]
-        (window,) = plan(words, 5.0)
-        self.assertEqual(window.right, (5.0, 5.0))
+        words = [*clean_run(0, 20), *burst(40.0)]
+        (window,) = plan(words, 41.0)
+        self.assertEqual(window.right, (41.0, 41.0))
 
     def test_pause_starts_after_an_earlier_longer_word_ends(self) -> None:
         # "kısa" ends at 9 s, but "uzun" is still being spoken until 10.4 s.
         words = [word("uzun", 7.0, 10.4), word("kısa", 8.0, 9.0), *burst(10.5)]
+        words.append(word("sonra", 12.0, 12.5))
         (window,) = plan(words, 60.0)
         self.assertLessEqual(window.left[1], 7.0)
 
