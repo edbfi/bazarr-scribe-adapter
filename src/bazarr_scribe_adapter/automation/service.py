@@ -15,7 +15,7 @@ from bazarr_scribe_adapter.automation import lifecycle, queue
 from bazarr_scribe_adapter.automation.client import Bazarr
 from bazarr_scribe_adapter.automation.lingarr import Lingarr
 from bazarr_scribe_adapter.automation.worker import (
-    SCANS,
+    OFFERS,
     THROTTLED,
     UNSENT,
     Worker,
@@ -109,6 +109,8 @@ async def _scan(
     config: Settings, instance: Instance, kind: Kind, db: sqlite3.Connection
 ) -> tuple[bool, bool]:
     """Whether the queue took a grant, and whether it found the job slot busy."""
+    # Only a scan that gets as far as probing offers one, so a failing scan holds no other.
+    _ = OFFERS.pop((instance.name, kind), None)
     worker = None
     try:
         key = (await asyncio.to_thread(instance.key_file.read_text, encoding="utf-8")).strip()
@@ -130,9 +132,6 @@ async def _scan(
     except Exception as exc:
         # Isolate a broken instance without losing this pass's grant rotation.
         logger.warning("%s · %s scan deferred · %s", instance.name, kind, failure_summary(exc))
-    # A finished scan, even a failed one, had its chance at a probe held for it, including
-    # a hold it started itself.
-    SCANS[instance.name, kind] = time.time()
     # A late reconciliation error cannot undo a grant already committed.
     return (worker is not None and worker.granted, worker is not None and worker.held)
 
@@ -220,7 +219,7 @@ async def scan(worker: Worker, kind: Kind) -> None:
             count += 1
     if worker.config.mode != "dry-run":
         try:
-            await worker.probe_fallback()
+            await worker.probe_fallback(kind)
         except UNSENT as exc:
             logger.warning(
                 "%s · cannot reach Bazarr · %s", worker.instance.name, failure_summary(exc)

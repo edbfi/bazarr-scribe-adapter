@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 import httpx
 
-from bazarr_scribe_adapter.automation.lifecycle import Lifecycle, Observation, due
+from bazarr_scribe_adapter.automation.lifecycle import BACKEND, Lifecycle, Observation, due
 from bazarr_scribe_adapter.automation.queue import Queue
 from bazarr_scribe_adapter.profiles import (
     configured_languages,
@@ -26,13 +26,14 @@ if TYPE_CHECKING:
 
     from bazarr_scribe_adapter.automation.client import Bazarr
     from bazarr_scribe_adapter.automation.lingarr import Lingarr
-    from bazarr_scribe_adapter.automation.models import Item, Ref, Subtitle
+    from bazarr_scribe_adapter.automation.models import Item, Kind, Ref, Subtitle
     from bazarr_scribe_adapter.settings import Instance, Settings
 
 logger = logging.getLogger(__name__)
-# When each instance's scan of each media kind last ended, for the life of the service.
-# A probe held for the other kind waits until that kind has scanned.
-SCANS: dict[tuple[str, str], float] = {}
+# The best probe each media kind's last scan of an instance could send, while the breaker
+# was not closed: -inf for a target that has not failed with the backend, otherwise when
+# the oldest backend failure happened. A scan that fails leaves none.
+OFFERS: dict[tuple[str, str], float] = {}
 # Instances whose Bazarr answered a translation request with 429 in this scheduler pass.
 # None of their scans sends another before the next pass.
 THROTTLED: set[str] = set()
@@ -126,6 +127,8 @@ class Worker:
     # The target whose backend failure is oldest, probed only if no other target probed
     # this pass, with when that failure happened.
     fallback: tuple[Item, Subtitle, str, float] | None = field(init=False, default=None)
+    # The best probe this scan could send, ranked as in OFFERS.
+    offer: float | None = field(init=False, default=None)
     # Whether Bazarr offers whisperai now. Checked once per pass.
     whisper: bool | None = field(init=False, default=None)
 
@@ -274,6 +277,8 @@ class Worker:
                 continue
             if queued >= remaining or self.capacity <= 0:
                 continue
+            rank = row.changed_at if row is not None and row.reason in BACKEND else -math.inf
+            self.offer = rank if self.offer is None else min(self.offer, rank)
             admitted = self.lifecycle.admit(now, row)
             if admitted is None:
                 # It failed with the backend before. Probe another target first.
@@ -287,25 +292,24 @@ class Worker:
             await self._dispatch(item, source, target, now)
         return queued
 
-    async def probe_fallback(self) -> None:
+    async def probe_fallback(self, kind: Kind) -> None:
         """Probe with the oldest backend failure's target when no other target could."""
+        name = self.instance.name
+        if self.offer is not None:
+            OFFERS[name, kind] = self.offer
         if self.fallback is None or self.capacity <= 0:
             return
         now = time.time()
         item, source, target, failed_at = self.fallback
         if not due(self.lifecycle.get(item.ref, target), now):
             return
-        breaker = self.lifecycle.breaker()
-        # The other media kind's scan probes its older target, or, on alternate probes, any
-        # target it has that has not failed with the backend, which this scan cannot see.
-        # This one waits until that kind has scanned. Then it probes, so a target that no
-        # scan can send, such as one with incomplete metadata, never blocks it.
-        kind = item.ref.kind
-        other = "movie" if kind == "episode" else "episode"
-        turn = ("movie", "episode")[breaker.opens % 2]
-        if (kind != turn or self.lifecycle.others_first(now, kind, failed_at)) and SCANS.get(
-            (self.instance.name, other), -math.inf
-        ) < self.lifecycle.deferred(now):
+        # The other media kind's last scan offered a target that has not failed with the
+        # backend, or an older failure. Its next scan probes that one.
+        if any(
+            offer < failed_at
+            for (instance, other), offer in OFFERS.items()
+            if instance == name and other != kind
+        ):
             return
         if self.lifecycle.admit(now):
             await self._dispatch(item, source, target, now)

@@ -135,7 +135,8 @@ class LifecycleTests(unittest.TestCase):
         self.send(EPISODE, 20_000)
         self.assertEqual(self.rows.reconcile(filled, Observation(Counter(), [], 0, 0)), ["da"])
         self.assertEqual(self.rows.breaker().state, "probing")
-        # That probe ended without a verdict, so the next one goes at once.
+        # That probe ended without a verdict, so the next one goes once its wait is over.
+        self.assertFalse(self.rows.admit(20_599))
         self.assertTrue(self.rows.admit(30_000))
         self.send(EPISODE, 30_000)
         completed = Observation(
@@ -295,14 +296,23 @@ class LifecycleTests(unittest.TestCase):
             {r.ready_at for r in self.rows.rows()}, {1000 + lifecycle.EXHAUSTED_SECONDS}
         )
 
-    def test_a_lingarr_restart_never_stops_a_target(self) -> None:
-        self.send(EPISODE, 100)
-        _ = self.db.execute("UPDATE translations SET attempts=?", (lifecycle.MAX_ATTEMPTS,))
+    def test_failures_that_may_not_be_the_subtitles_never_stop_it(self) -> None:
         interrupted = replace(running(1, EPISODE), status="Interrupted")
-        self.rows.settle(Observation(Counter(), [interrupted], 0, 1000), 1000)
-        row = self.rows.get(EPISODE.ref, "da")
-        assert row is not None
-        self.assertEqual((row.state, row.ready_at), ("retry", 1000 + lifecycle.EXHAUSTED_SECONDS))
+        unindexed = replace(running(1, EPISODE), status="Completed")
+        # Lingarr restarted, and Bazarr never indexed a translation Lingarr finished.
+        for state, request in (("queued", interrupted), ("translated", unindexed)):
+            with self.subTest(state=state):
+                self.send(EPISODE, 100)
+                _ = self.db.execute(
+                    "UPDATE translations SET state=?, attempts=?, changed_at=100",
+                    (state, lifecycle.MAX_ATTEMPTS),
+                )
+                self.rows.settle(Observation(Counter(), [request], 0, 1000), 1000)
+                row = self.rows.get(EPISODE.ref, "da")
+                assert row is not None
+                self.assertEqual(
+                    (row.state, row.ready_at), ("retry", 1000 + lifecycle.EXHAUSTED_SECONDS)
+                )
 
     def test_subtitles_that_always_fail_retry_once_a_day_after_their_attempts(self) -> None:
         error = "All configured batch translation services failed."
@@ -349,14 +359,3 @@ class LifecycleTests(unittest.TestCase):
         row = self.rows.get(EPISODE.ref, "da")
         assert row is not None
         self.assertEqual(row.reason, lifecycle.LOST)
-
-    def test_due_targets_of_the_other_media_type_take_the_probe_first(self) -> None:
-        self.send(MOVIE, 0)
-        self.rows.refused(MOVIE.ref, "da", 0, "test")
-        self.assertFalse(self.rows.others_first(100, "episode", 0))
-        self.assertTrue(self.rows.others_first(10_000, "episode", 0))
-        self.assertFalse(self.rows.others_first(10_000, "movie", 0))
-        # Among backend failures, only an older one goes first.
-        self.rows.refused(MOVIE.ref, "da", 50, lifecycle.SERVICES_FAILED)
-        self.assertTrue(self.rows.others_first(10_000, "episode", 100))
-        self.assertFalse(self.rows.others_first(10_000, "episode", 50))
