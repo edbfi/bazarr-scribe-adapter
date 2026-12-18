@@ -311,11 +311,13 @@ class RepairTests(GatewayCase):
         # Idempotent, and the cached subtitle stays in service. A grant only replays it.
         self.assertTrue(recovery.recheck(VIDEO, TURKISH).marked)
         self.assertEqual(self.asr(AUDIO).text, delivered)
-        with closing(jobs.connect()) as conn, conn:
-            _ = conn.execute("BEGIN IMMEDIATE")
-            key = TURKISH.permit_key(VIDEO)
-            self.assertTrue(budget.authorize(conn, key, time.time()))
-        self.assertEqual(self.asr(AUDIO).text, delivered)
+        config = Settings(mode="automatic", limits=budget.Limits(60, 600, 600))
+        with patch.object(settings, "load_settings", return_value=config):
+            with closing(jobs.connect()) as conn, conn:
+                _ = conn.execute("BEGIN IMMEDIATE")
+                key = TURKISH.permit_key(VIDEO)
+                self.assertTrue(budget.authorize(conn, key, time.time()))
+            self.assertEqual(self.asr(AUDIO).text, delivered)
         self.assertEqual((len(self.provider.calls), self.slices), (1, []))
         # Only a permit re-armed for the path pays for the retry, and only of that audio.
         jobs.arm(VIDEO, 30)

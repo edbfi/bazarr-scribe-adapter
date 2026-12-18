@@ -51,7 +51,7 @@ def _rejected(conn: sqlite3.Connection, video_file: str, profile: Profile) -> tu
     rows = cast(
         "list[tuple[object, object]]",
         conn.execute(
-            "SELECT fingerprint, duration FROM jobs WHERE revision = ? AND path_hash = ? AND status IN ('failed', 'claimed') LIMIT 2",
+            "SELECT fingerprint, duration FROM jobs WHERE revision = ? AND path_hash = ? AND status IN ('failed', 'claimed') AND srt IS NULL LIMIT 2",
             (profile.revision, profile.permit_key(video_file)),
         ).fetchall(),
     )
