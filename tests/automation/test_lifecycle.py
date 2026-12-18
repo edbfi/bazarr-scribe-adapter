@@ -53,8 +53,10 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(self.states(), {"episode": "retry", "movie": "queued"})
 
     def test_requests_sent_after_the_observation_are_not_judged_by_it(self) -> None:
-        self.send(EPISODE, 950)
-        self.rows.settle("episode", Observation(Counter(), [], 0, 1000), 5000)
+        # An earlier attempt was cancelled just before this one was sent.
+        cancelled = Request(5, "Cancelled", "Episode", "da", running(5, EPISODE).source_file, None)
+        self.send(EPISODE, 1050)
+        self.rows.settle("episode", Observation(Counter(), [cancelled], 0, 1000), 5000)
         self.assertEqual(self.states(), {"episode": "queued"})
 
     def test_running_extraction_covers_an_embedded_translation(self) -> None:
@@ -76,8 +78,8 @@ class LifecycleTests(unittest.TestCase):
             self.rows.failure(0, "down")
         self.assertTrue(self.rows.admit(10_000))
         self.send(EPISODE, 10_000)
-        # The probe is still queued when its deadline passes. No second probe.
-        self.assertFalse(self.rows.admit(10_000 + lifecycle.PROBE_SECONDS))
+        # The probe is still queued long after. No second probe.
+        self.assertFalse(self.rows.admit(100_000))
         filled = Item(
             EPISODE.ref,
             EPISODE.path,
@@ -88,6 +90,8 @@ class LifecycleTests(unittest.TestCase):
         # Another provider filled the target.
         self.assertEqual(self.rows.reconcile(filled, Observation(Counter(), [], 0, 0)), ["da"])
         self.assertEqual(self.rows.breaker().state, "probing")
+        # That probe ended without a verdict, so the next one goes at once.
+        self.assertTrue(self.rows.admit(20_000))
         self.send(EPISODE, 20_000)
         completed = Request(1, "Completed", "Episode", "da", running(1, EPISODE).source_file, None)
         _ = self.rows.reconcile(filled, Observation(Counter(), [completed], 0, 0))

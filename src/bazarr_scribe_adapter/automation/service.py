@@ -14,13 +14,12 @@ import httpx
 from bazarr_scribe_adapter.automation import lifecycle, queue
 from bazarr_scribe_adapter.automation.client import Bazarr
 from bazarr_scribe_adapter.automation.lingarr import Lingarr
-from bazarr_scribe_adapter.automation.models import Ref
 from bazarr_scribe_adapter.automation.worker import UNSENT, Worker, failure_summary, plan_summary
 from bazarr_scribe_adapter.settings import STATE_DIR
 from bazarr_scribe_adapter.storage.jobs import connect
 
 if TYPE_CHECKING:
-    from bazarr_scribe_adapter.automation.models import Kind
+    from bazarr_scribe_adapter.automation.models import Kind, Ref
     from bazarr_scribe_adapter.settings import Instance, Settings
 
 logger = logging.getLogger(__name__)
@@ -137,6 +136,8 @@ async def _connect_lingarr(worker: Worker, stack: AsyncExitStack) -> None:
         return
     worker.uses_lingarr = translator is not None
     if translator is None:
+        # Without Lingarr no outcome could ever close a breaker it opened.
+        worker.lifecycle.success()
         return
     url = worker.instance.lingarr_url or str(translator.url)
     client = await stack.enter_async_context(
@@ -159,18 +160,22 @@ async def scan(worker: Worker, kind: Kind) -> None:
             break
 
     wanted = list(dict.fromkeys(wanted))
-    pending = set[Ref]()
     if worker.config.mode != "dry-run":
         worker.queue.schedule(kind, wanted)
-        # Tracked translations are reconciled even after they leave Wanted.
-        pending = worker.lifecycle.outstanding(kind)
         await worker.observe()
+        # Settle tracked translations, even those that left Wanted, before planning new
+        # ones, so finished work frees its slot and a failing backend pauses this pass.
+        tracked = sorted(worker.lifecycle.outstanding(kind), key=lambda ref: ref.id)
+        for offset in range(0, len(tracked), PAGE):
+            for item in await worker.api.items(tracked[offset : offset + PAGE]):
+                worker.reconcile(item)
+        worker.lifecycle.settle(kind, worker.seen, time.time())
+        worker.plan()
     count = attempts = 0
     for offset in range(0, len(wanted), PAGE):
         if attempts >= BATCH:
             break
         refs = wanted[offset : offset + PAGE]
-        pending.difference_update(refs)
         for item in await worker.api.items(refs):
             try:
                 attempts += await worker.process(item, BATCH - attempts)
@@ -185,10 +190,6 @@ async def scan(worker: Worker, kind: Kind) -> None:
                     "%s · action deferred · %s", worker.label(item.ref), failure_summary(exc)
                 )
             count += 1
-    outstanding = sorted(pending, key=lambda ref: ref.id)
-    for offset in range(0, len(outstanding), PAGE):
-        for item in await worker.api.items(outstanding[offset : offset + PAGE]):
-            _ = await worker.process(item, 0)
     if worker.config.mode == "dry-run":
         # One line per pass. Per-item plans are logged at DEBUG.
         logger.info(
@@ -199,8 +200,6 @@ async def scan(worker: Worker, kind: Kind) -> None:
             plan_summary(worker.planned),
         )
         return
-    # Only after the index is reconciled, so a finished job is not mistaken for a lost one.
-    worker.lifecycle.settle(kind, worker.seen, time.time())
     logger.debug(
         "%s · %ss · inspected %d · attempted %d", worker.instance.name, kind, count, attempts
     )

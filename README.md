@@ -93,8 +93,9 @@ through Bazarr again, and Bazarr ignores a request that matches one it has queue
 Retries wait 5 minutes, then double up to 6 hours, with jitter. After 8 failures of its
 own, a target stops and is reported. Three backend failures in a row pause translation
 for the whole instance. After 5 minutes, then up to an hour between probes, the worker
-sends one request. When a translation succeeds, translation resumes. Outages do not use
-up a target's retries.
+sends one request. When a translation succeeds, translation resumes. A backend outage
+uses up at most a few retries, while a Bazarr or Lingarr restart costs each target in
+flight one.
 
 At most `max_translations` translations are queued or running at once per instance.
 The count includes requests Lingarr is running for anyone else. Bazarr runs only a few

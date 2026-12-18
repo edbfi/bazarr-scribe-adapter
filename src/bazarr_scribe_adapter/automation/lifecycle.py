@@ -7,6 +7,7 @@ any of the three services leaves nothing stuck.
 """
 
 import logging
+from collections import Counter
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal, cast
 
@@ -15,7 +16,6 @@ from bazarr_scribe_adapter.automation.models import Ref, digest
 
 if TYPE_CHECKING:
     import sqlite3
-    from collections import Counter
     from collections.abc import Sequence
 
     from bazarr_scribe_adapter.automation.lingarr import Request
@@ -40,8 +40,6 @@ SETTLE_SECONDS = 120
 INDEX_SECONDS = 600
 # Consecutive backend failures that pause translation for the whole instance.
 BREAKER_THRESHOLD = 3
-# A probe translation that has not finished by then lets the next probe through.
-PROBE_SECONDS = 2400
 
 
 def initialize(db: sqlite3.Connection) -> None:
@@ -190,12 +188,15 @@ class Lifecycle:
         )
         return None if row is None else _translation(row)
 
-    def rows(self, kind: Kind | None = None) -> list[Translation]:
+    def rows(self, kind: Kind | None = None, media_id: int | None = None) -> list[Translation]:
         query = f"SELECT {_COLUMNS} FROM translations WHERE instance=?"
-        params: tuple[str, ...] = (self.instance,)
+        params: tuple[str | int, ...] = (self.instance,)
         if kind is not None:
             query += " AND kind=?"
-            params = (self.instance, kind)
+            params = (*params, kind)
+        if media_id is not None:
+            query += " AND media_id=?"
+            params = (*params, media_id)
         query += " ORDER BY kind, media_id, language"
         return [
             _translation(row)
@@ -211,7 +212,9 @@ class Lifecycle:
             and request.status in ("Pending", "InProgress")
             for row in ours
         )
-        return len(ours) + max((seen.active or 0) - running, 0)
+        lingarr = len(ours) + max((seen.active or 0) - running, 0)
+        # Bazarr's queue holds translations that have not reached Lingarr, ours or not.
+        return max(lingarr, (seen.jobs or Counter()).total())
 
     def extracting(self, ref: Ref) -> bool:
         """Whether Bazarr may still be extracting an embedded source for this item."""
@@ -316,28 +319,33 @@ class Lifecycle:
                     if s.path and not s.forced
                 ),
             )
-            for language in sorted({s.language for s in item.subtitles if not s.forced}):
-                row = self.get(item.ref, language)
+            subtitles = {s.language for s in item.subtitles if not s.forced}
+            for row in self.rows(item.ref.kind, item.ref.id):
                 # Another provider can fill the target before Bazarr finishes extracting
                 # the source. Only its external file releases the extraction guard.
-                if (
-                    language in item.missing
-                    or row is None
-                    or (row.source_file is None and row.state in IN_FLIGHT)
+                if row.language in item.missing or (
+                    row.state in IN_FLIGHT and row.source_file is None
                 ):
                     continue
-                _ = self.db.execute(
-                    """DELETE FROM translations
-                    WHERE instance=? AND kind=? AND media_id=? AND language=?""",
-                    (*key, language),
-                )
-                indexed.append(language)
+                if row.language not in subtitles:
+                    # Bazarr no longer wants this target. Let a request in flight finish.
+                    if row.state not in IN_FLIGHT:
+                        self._delete(row)
+                    continue
+                self._delete(row)
+                indexed.append(row.language)
                 # A row already `translated` was credited when Lingarr completed it.
                 request = self._match(row, seen) if row.state in IN_FLIGHT else None
                 delivered |= request is not None and request.status == "Completed"
         if delivered:
             self.success()
         return indexed
+
+    def _delete(self, row: Translation) -> None:
+        _ = self.db.execute(
+            "DELETE FROM translations WHERE instance=? AND kind=? AND media_id=? AND language=?",
+            (self.instance, row.ref.kind, row.ref.id, row.language),
+        )
 
     def outstanding(self, kind: Kind) -> set[Ref]:
         return {row.ref for row in self.rows(kind)}
@@ -361,7 +369,10 @@ class Lifecycle:
                 continue
             request = self._match(row, seen)
             if request is not None and request.status in ("Pending", "InProgress"):
-                jobs[row.pair] -= 1
+                # Bazarr names a running embedded translation after its extraction.
+                pair = row.pair if jobs[row.pair] > 0 else ANY_PAIR
+                if jobs[pair] > 0:
+                    jobs[pair] -= 1
             mine = row.ref.kind == kind
             if request is not None:
                 if mine:
@@ -430,10 +441,12 @@ class Lifecycle:
                 case "permanent":
                     self._fail(row, now, "no Lingarr service supports this language pair")
                 case "backend":
+                    probe = self.breaker().state == "probing"
                     self.failure(now, SERVICES_FAILED)
                     # While other requests succeed, the generic error is this subtitle's.
+                    # A failed probe also backs off, so the next probe tries another target.
                     isolated = self.breaker().state == "closed"
-                    self._retry(row, now, SERVICES_FAILED, count=isolated)
+                    self._retry(row, now, SERVICES_FAILED, count=isolated or probe)
                 case "item":
                     self._retry(row, now, "failed in Lingarr", count=True)
 
@@ -530,13 +543,13 @@ class Lifecycle:
         breaker = self.breaker()
         if breaker.state == "closed":
             return True
-        if now < breaker.ready_at:
+        if breaker.state == "open" and now < breaker.ready_at:
             return False
         if breaker.state == "probing" and any(row.state in IN_FLIGHT for row in self.rows()):
             # The probe is still queued or running. Its outcome decides.
             return False
-        # The cooldown, or a probe whose outcome was lost, has expired. One real request is the
-        # only probe that covers every backend, and it fails fast while one is down.
-        self._save(replace(breaker, state="probing", ready_at=now + PROBE_SECONDS))
+        # The cooldown has expired, or the probe ended without a verdict. One real request
+        # is the only probe that covers every backend, and it fails fast while one is down.
+        self._save(replace(breaker, state="probing"))
         logger.info("%s · probing the translation backend with one request", self.instance)
         return True

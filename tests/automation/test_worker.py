@@ -829,3 +829,12 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
 
     def db(self) -> sqlite3.Connection:
         return self.enterContext(closing(jobs.connect()))
+
+    async def test_finished_translation_frees_its_slot_in_the_same_pass(self) -> None:
+        self.indexed = ("tr",)
+        self.missing = ("da", "en")
+        self.max_translations = 1
+        await self.scan("translate", 1000)
+        self.run_job("da", "Completed")
+        await self.scan("translate", 1900)
+        self.assertEqual([target for _, target in self.translations], ["da", "en"])

@@ -175,6 +175,8 @@ class Bazarr:
             address.scheme not in ("http", "https")
             or not address.host
             or address.userinfo
+            or address.query
+            or address.fragment
             or not token.isascii()
             or not token.isprintable()
         ):

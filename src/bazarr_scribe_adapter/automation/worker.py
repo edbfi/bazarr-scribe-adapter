@@ -163,12 +163,14 @@ class Worker:
             except (httpx.HTTPError, ValueError) as exc:
                 logger.warning("%s · cannot read Lingarr · %s", name, failure_summary(exc))
         self.seen = Observation(jobs, requests, active, at)
+
+    def plan(self) -> None:
+        """Set this pass's translation capacity once finished work is reconciled."""
+        seen = self.seen
         # Without Lingarr's view, a new request could not be told apart from older ones
         # and other work could not be counted. Translation waits for Lingarr.
-        unseen = requests is None or active is None
-        self.capacity = (
-            0 if unseen else self.instance.max_translations - self.lifecycle.busy(self.seen)
-        )
+        unseen = seen.requests is None or seen.active is None
+        self.capacity = 0 if unseen else self.instance.max_translations - self.lifecycle.busy(seen)
 
     async def whisper_ready(self) -> bool:
         """Wait out a whisperai throttle in Bazarr instead of searching into it."""
@@ -197,13 +199,15 @@ class Worker:
             self.whisper = status is not None and status[0] == "Good"
         return self.whisper
 
+    def reconcile(self, item: Item) -> None:
+        for language in self.queue.reconcile(item):
+            logger.info("%s · indexed %s", self.label(item.ref), language)
+        for language in self.lifecycle.reconcile(item, self.seen):
+            logger.info("%s · indexed %s translation", self.label(item.ref), language)
+
     async def process(self, item: Item, remaining: int) -> int:
-        # Reconcile queued jobs even if the item has left Wanted.
         if self.config.mode != "dry-run":
-            for language in self.queue.reconcile(item):
-                logger.info("%s · indexed %s", self.label(item.ref), language)
-            for language in self.lifecycle.reconcile(item, self.seen):
-                logger.info("%s · indexed %s translation", self.label(item.ref), language)
+            self.reconcile(item)
         item = self.resolved(item)
         if self.config.mode != "dry-run" and (item.audio or not item.untagged):
             # No check is needed. A waiting one would only skew the queue order.
@@ -259,6 +263,15 @@ class Worker:
                 self.lifecycle.restore(ref, target, previous)
                 raise
             except httpx.HTTPStatusError as exc:
+                if exc.response.is_server_error:
+                    # A proxy may answer after Bazarr queued it. Its queue tells next pass.
+                    logger.warning(
+                        "%s · %s translation unconfirmed · %s · checking Bazarr's queue next pass",
+                        label,
+                        target,
+                        failure_summary(exc),
+                    )
+                    continue
                 # Bazarr checks the request before it queues anything.
                 self.lifecycle.refused(
                     ref, target, now, f"Bazarr refused it with {exc.response.status_code}"
