@@ -5,6 +5,7 @@ Soft signals never fail a transcript, but they widen a repair window that alread
 them. Audio events have their own timeline and are excluded from these checks.
 """
 
+import difflib
 import itertools
 from collections import deque
 from dataclasses import dataclass
@@ -13,7 +14,7 @@ from typing import TYPE_CHECKING
 from bazarr_scribe_adapter.scribe.errors import ScribeError
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Sequence, Set
 
     from bazarr_scribe_adapter.scribe.transcript import Word
 
@@ -26,13 +27,15 @@ ZERO_LENGTH_SECONDS = 0.01
 MAX_ZERO_LENGTH_RUN = 8
 # Clean words stay under 5 s. Even a held sung note stays well below this.
 MAX_WORD_SECONDS = 20.0
-# Retiming. When every repair attempt stacks a short, confident run of words on one
-# instant, the words are spread across the silence around them at an ordinary speaking
-# rate instead of failing the slice.
+# Retiming. When every repair attempt stacks short, confident runs of words on single
+# instants and both models agree on the words, they are spread across the silence around
+# them at an ordinary speaking rate instead of failing the slice.
 MIN_RETIMED_WORD_SECONDS = 0.125
 MAX_RETIMED_WORD_SECONDS = 0.5
 # Stacks are retimed only beside at least one confident word this long.
 MIN_CREDIBLE_WORD_SECONDS = 0.1
+# Share of the slice's words, back-to-back repeats collapsed, that two models must agree on.
+MIN_AGREEMENT = 0.8
 # Stamps are decimal seconds. Retiming cutoffs allow this much float rounding.
 ROUNDING_SECONDS = 1e-9
 # Soft signals: songs can hold a note and quiet speech can score poorly.
@@ -151,19 +154,36 @@ def stacked(words: Sequence[Word]) -> list[tuple[int, int]]:
     return runs
 
 
+def _instants(words: Sequence[Word], first: int, last: int) -> list[tuple[int, int]]:
+    """Split a zero-length run wherever Scribe moves to a new instant after a silence."""
+    groups = [(first, first)]
+    for index in range(first + 1, last + 1):
+        if words[index].start - words[index - 1].start > CLUSTER_WINDOW_SECONDS + ROUNDING_SECONDS:
+            groups.append((index, index))
+        else:
+            groups[-1] = (groups[-1][0], index)
+    return groups
+
+
 def retime(words: Sequence[Word], length: float) -> dict[int, tuple[float, float]] | None:
     """Return new timing for every faulting zero-length run, or None if one is not credible.
 
-    Each run is spread evenly across the silence between the words around it, or the
-    slice edges, at no more than ``MAX_RETIMED_WORD_SECONDS`` per word and centred on its
-    stamps. A run qualifies only if it is stacked within one cluster window, every word
-    reports a confident logprob and the silence fits it at ``MIN_RETIMED_WORD_SECONDS`` per
-    word. A slice may hold fewer zero-length words than one cluster fault, must have a
-    credible word of at least ``MIN_CREDIBLE_WORD_SECONDS`` and must not already break the
-    cluster rule. The caller must still pass the result through ``faults``: retiming
-    never relaxes the character-rate, cluster or long-word rules.
+    A run is split into stacks wherever its stamps move to a new instant after more than
+    one cluster window. Each stack is spread evenly across its share of the silence
+    between the words around the run, or the slice edges, at no more than
+    ``MAX_RETIMED_WORD_SECONDS`` per word and centred on its stamps. Neighbouring stacks
+    share the silence between them at the midpoint of their stamps. A stack qualifies
+    only if it fits in one cluster window, every word reports a confident logprob and its
+    silence fits it at ``MIN_RETIMED_WORD_SECONDS`` per word. A slice may move fewer words
+    than one cluster fault, must have a credible word of at least
+    ``MIN_CREDIBLE_WORD_SECONDS`` and must not already break the cluster rule. Isolated
+    zero-length words are routine Scribe output and stay where they are. Timing alone
+    cannot tell a chant from a loop, so callers must also check ``agree``. The result
+    must still pass ``faults``: retiming never relaxes the character-rate, cluster or
+    long-word rules.
     """
-    if sum(map(_zero_length, words)) >= MAX_CLUSTER_WORDS or not any(
+    runs = stacked(words)
+    if sum(last - first + 1 for first, last in runs) >= MAX_CLUSTER_WORDS or not any(
         not suspicious(w) and w.end - w.start + ROUNDING_SECONDS >= MIN_CREDIBLE_WORD_SECONDS
         for w in words
     ):
@@ -176,24 +196,56 @@ def retime(words: Sequence[Word], length: float) -> dict[int, tuple[float, float
         return None
     reach = list(itertools.accumulate((word.end for word in words), max))
     times: dict[int, tuple[float, float]] = {}
-    for first, last in stacked(words):
-        run = words[first : last + 1]
-        count = len(run)
-        if run[-1].start - run[0].start > CLUSTER_WINDOW_SECONDS + ROUNDING_SECONDS or any(
-            w.logprob is None or w.logprob < LOW_LOGPROB for w in run
-        ):
+    for first, last in runs:
+        if any(w.logprob is None or w.logprob < LOW_LOGPROB for w in words[first : last + 1]):
             return None
-        low = reach[first - 1] if first else 0.0
-        high = words[last + 1].start if last + 1 < len(words) else length
-        span = min(high - low, count * MAX_RETIMED_WORD_SECONDS)
-        if span + ROUNDING_SECONDS < count * MIN_RETIMED_WORD_SECONDS:
-            return None
-        centre = (run[0].start + run[-1].start) / 2
-        begin = max(low, min(high - span, centre - span / 2))
-        step = span / count
-        for offset in range(count):
-            times[first + offset] = (begin + offset * step, begin + (offset + 1) * step)
+        floor = reach[first - 1] if first else 0.0
+        ceiling = words[last + 1].start if last + 1 < len(words) else length
+        stacks = _instants(words, first, last)
+        middles = (
+            min(max((words[end].start + words[start].start) / 2, floor), ceiling)
+            for (_, end), (start, _) in itertools.pairwise(stacks)
+        )
+        edges = [floor, *middles, ceiling]
+        for (start, end), (low, high) in zip(stacks, itertools.pairwise(edges), strict=True):
+            run = words[start : end + 1]
+            count = len(run)
+            if run[-1].start - run[0].start > CLUSTER_WINDOW_SECONDS + ROUNDING_SECONDS:
+                return None
+            span = min(high - low, count * MAX_RETIMED_WORD_SECONDS)
+            if span + ROUNDING_SECONDS < count * MIN_RETIMED_WORD_SECONDS:
+                return None
+            centre = (run[0].start + run[-1].start) / 2
+            begin = max(low, min(high - span, centre - span / 2))
+            step = span / count
+            for offset in range(count):
+                times[start + offset] = (begin + offset * step, begin + (offset + 1) * step)
     return times
+
+
+def _normalised(words: Sequence[Word]) -> list[str]:
+    """Spoken words as bare lowercase text, each back-to-back repeat collapsed to one."""
+    texts = ("".join(c for c in w.text.casefold() if c.isalnum()) for w in words)
+    return [text for text, _ in itertools.groupby(texts)]
+
+
+def agree(words: Sequence[Word], other: Sequence[Word], moved: Set[int]) -> bool:
+    """Whether two transcripts of one slice hear the same words, however often one repeats.
+
+    ``words`` and ``other`` are the spoken words of two independent transcripts and
+    ``moved`` the indices into ``words`` that retiming moves. The sequences must match by
+    at least ``MIN_AGREEMENT`` once back-to-back repeats are collapsed. Agreeing on the
+    moved words alone proves nothing, so the transcripts must also share another word.
+    """
+    mine, theirs = _normalised(words), _normalised(other)
+    matcher = difflib.SequenceMatcher(None, mine, theirs, autojunk=False)
+    shared = {
+        text
+        for block in matcher.get_matching_blocks()
+        for text in mine[block.a : block.a + block.size]
+    }
+    repeated = set(_normalised([words[index] for index in moved]))
+    return matcher.ratio() >= MIN_AGREEMENT and bool(shared - repeated)
 
 
 def _seeds(indices: set[int]) -> list[tuple[int, int]]:

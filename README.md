@@ -114,17 +114,21 @@ back otherwise valid but empty is rejected only if the original transcript had a
 timed, confident word in it. Clean episodes cost nothing extra.
 
 Scribe can also stack rapid repeats, such as a chanted word, on one instant. If all three
-attempts fail, the adapter takes the first response whose stacked runs it can respace.
-Each run is spread evenly across the silence between the words around it, at 0.125 to
-0.5 seconds per word. A run qualifies only if it is stacked within half a second, every
-word reports a confident score and the silence fits it at that pace. The slice must hold
-fewer than 24 zero-length words, contain a confident word at least 0.1 seconds long and
-not already put 24 words in half a second. The respaced slice must still pass every
-other check, so loops that break the character-rate, cluster or long-word limits still
-fail. A short confident loop of under 24 stacked words beside real speech can still be
-kept, because timing alone cannot tell it from a chant. An offline re-render does the
-same, but only for slices with all three responses saved and only where no valid slice
-covers the fault.
+attempts fail, the adapter may respace the stacked words, but only when the `scribe_v3`
+and `scribe_v2` attempts hear the same words: their word sequences must match by at least
+80% once back-to-back repeats are collapsed, and they must share a word besides the
+repeated one. Two independent models rarely invent the same speech. The adapter then
+takes the first agreeing response it can respace. Each stack is spread evenly across the
+silence around it, at 0.125 to 0.5 seconds per word. A run of stacks separated by silence
+splits the silence between them. A stack qualifies only if it sits within half a second,
+every word reports a confident score and the silence fits it at that pace. The slice may
+move fewer than 24 words in all, must contain a confident word at least 0.1 seconds long
+and must not already put 24 words in half a second. Isolated zero-length words are routine
+Scribe output and stay where they are. The respaced slice must still pass every other
+check, so loops that break the character-rate, cluster or long-word limits still fail. A
+short loop that both models hear can still be kept. An offline re-render does the same,
+but only for slices with all three responses saved, taking the third as the `scribe_v2`
+attempt, and only where no valid slice covers the fault.
 
 Each repair window is limited to the smaller of 10 minutes and a third of the episode.
 Together the windows may cover 10% of the episode, or one full window if that is more.

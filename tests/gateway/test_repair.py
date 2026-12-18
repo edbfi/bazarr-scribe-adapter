@@ -157,6 +157,15 @@ class RepairTests(GatewayCase):
         self.assertIn("00:00:08,000 --> 00:00:12,000\nburaya. Hayır hayır, hayır,", response.text)
         self.assertEqual(response.text.count("hayır,"), 8)
 
+    def test_stacked_words_need_the_other_model_to_agree(self) -> None:
+        jobs.arm(VIDEO, 30)
+        # scribe_v2 hears something else entirely, so neither v3 rung may be respaced.
+        other = {**STACKED, "words": [*STACKED["words"][:1], *LOOP["words"]]}
+        self.answers = [httpx.Response(200, json=STACKED) for _ in range(2)]
+        self.answers.append(httpx.Response(200, json=other))
+        self.assertEqual(self.asr(AUDIO).status_code, 502)
+        self.assertEqual(len(self.ladder()), 3)
+
     def test_a_valid_later_rung_wins_over_stacked_words(self) -> None:
         jobs.arm(VIDEO, 30)
         self.answers = [httpx.Response(200, json=STACKED) for _ in range(2)]

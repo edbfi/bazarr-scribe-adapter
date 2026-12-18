@@ -16,7 +16,9 @@ from bazarr_scribe_adapter.scribe.spans import (
     MAX_CLUSTER_WORDS,
     MAX_RETIMED_WORD_SECONDS,
     MAX_ZERO_LENGTH_RUN,
+    MIN_AGREEMENT,
     MIN_RETIMED_WORD_SECONDS,
+    agree,
     faults,
     retime,
 )
@@ -51,6 +53,84 @@ def chant() -> list[Word]:
         spoken("dur,", 7.94, 8.2, -0.01),
         spoken("artık.", 8.3, 8.8, -0.03),
     ]
+
+
+def chant_v3() -> list[Word]:
+    """The production slice as scribe_v3 returned it, with synthetic text (13.5 s).
+
+    Five isolated zero-length repeats, a stack of 12 and a stack of 7: 24 zero-length
+    words in all, but only the stack of 12 is a fault.
+    """
+    return [
+        spoken("dur,", 0.0, 0.0, -0.08),
+        spoken("dur,", 0.44, 1.08, -0.0),
+        spoken("dur,", 1.08, 1.08, -0.0),
+        spoken("dur,", 1.10, 1.12, -0.0),
+        spoken("dur,", 1.12, 1.12, -0.0),
+        spoken("dur,", 1.14, 1.36, -0.01),
+        spoken("dur,", 1.48, 1.48, -0.01),
+        *CALL_V3,
+        spoken("dur,", 5.44, 5.56, -0.0),
+        spoken("dur,", 5.58, 5.68, -0.0),
+        spoken("dur,", 5.68, 5.68, -0.0),
+        spoken("dur,", 5.68, 5.72, -0.0),
+        *stack("dur,", 7.30, 12, -0.01),
+        spoken("dur,", 7.94, 8.14, -0.0),
+        spoken("dur,", 10.50, 10.52, -0.0),
+        spoken("dur,", 10.52, 10.56, -0.0),
+        *stack("dur,", 11.58, 7, -0.09),
+        *ANSWER,
+    ]
+
+
+def chant_v2() -> list[Word]:
+    """The same slice from scribe_v2: one zero-length run joins stacks 3 s apart."""
+    return [
+        *stack("dur,", 0.0, 5, -0.0),
+        spoken("dur,", 0.02, 0.02, -0.0),
+        spoken("dur,", 0.88, 0.90, -0.0),
+        spoken("dur,", 0.90, 1.10, -0.0),
+        spoken("dur,", 1.48, 1.48, -0.0),
+        *CALL_V2,
+        spoken("dur,", 5.44, 5.54, -0.0),
+        spoken("dur,", 5.58, 5.68, -0.0),
+        spoken("dur,", 5.68, 5.68, -0.0),
+        spoken("dur,", 5.68, 5.70, -0.0),
+        spoken("dur,", 5.76, 5.76, -0.0),
+        spoken("dur,", 5.76, 5.82, -0.0),
+        *stack("dur,", 7.30, 6, -0.0),
+        spoken("dur,", 7.94, 8.50, -0.0),
+        *stack("dur,", 8.50, 6, -0.0),
+        *stack("dur,", 11.58, 5, -0.0),
+        spoken("dur,", 11.58, 11.58, -0.02),
+        spoken("dur,", 11.58, 11.58, -0.10),
+        *ANSWER,
+    ]
+
+
+CALL_V3 = [
+    spoken("Kapıyı", 1.52, 2.06, -0.0),
+    spoken("kapat.", 2.12, 2.54, -0.0),
+    spoken("Ne", 3.92, 4.02, -0.87),
+    spoken("oldu?", 4.08, 4.20, -0.01),
+    spoken("Ne", 4.40, 4.52, -0.0),
+    spoken("oldu?", 4.54, 4.70, -0.0),
+]
+CALL_V2 = [
+    spoken("Kapıyı", 1.52, 2.02, -0.0),
+    spoken("kapat.", 2.12, 2.56, -0.0),
+    spoken("Ne", 3.92, 4.02, -0.0),
+    spoken("oldu?", 4.06, 4.24, -0.09),
+    spoken("Ne", 4.40, 4.52, -0.0),
+    spoken("oldu?", 4.54, 4.70, -0.0),
+]
+ANSWER = [
+    spoken("Haydi", 11.62, 11.86, -0.0),
+    spoken("çıkın", 11.90, 12.14, -0.0),
+    spoken("hemen", 12.20, 12.54, -0.0),
+    spoken("buradan.", 12.58, 13.08, -0.0),
+]
+CHANT_LENGTH = 13.5
 
 
 def response(*parts: Sequence[Mapping[str, object]]) -> dict[str, object]:
@@ -141,23 +221,46 @@ class RetimeRuleTests(unittest.TestCase):
         self.assertIsNotNone(retime(words, LENGTH))
 
     def test_a_run_must_be_stacked_within_one_cluster_window(self) -> None:
-        for spacing, expected in ((CLUSTER_WINDOW_SECONDS / 7, True), (0.1, False), (4.0, False)):
+        # A run smeared over more than half a second is no stack. Words seconds apart are
+        # separate instants, and each keeps its own stamp.
+        for spacing, expected in ((CLUSTER_WINDOW_SECONDS / 7, True), (0.1, False), (4.0, True)):
             with self.subTest(spacing=spacing):
                 words = [spoken("bir", 0.0, 0.5)]
                 words.extend(stack("dur", 1.0 + i * spacing, 1)[0] for i in range(8))
                 words.append(spoken("iki", 40.0, 40.5))
                 self.assertIs(retime(words, 60.0) is not None, expected)
+        # Two stacks separated by silence in one run share it at the midpoint of their stamps.
+        words = [spoken("bir", 7.94, 8.5), *stack("dur", 8.5, 6), *stack("dur", 11.58, 7)]
+        times = retime([*words, spoken("Haydi", 11.62, 11.86)], LENGTH)
+        assert times is not None
+        middle = (8.5 + 11.58) / 2
+        self.assertAlmostEqual(times[1][0], 8.5)
+        self.assertAlmostEqual(times[6][1], middle)
+        self.assertAlmostEqual(times[7][0], middle)
+        self.assertAlmostEqual(times[13][1], 11.62)
         # Stamps exactly half a second apart are stacked despite float rounding.
         words = [spoken("bir", 0.0, 0.5), *stack("dur", 0.6, 4), *stack("dur", 1.1, 4)]
         self.assertIsNotNone(retime([*words, spoken("iki", 40.0, 40.5)], 60.0))
 
-    def test_a_slice_stacks_fewer_words_than_one_cluster_fault(self) -> None:
+    def test_a_slice_moves_fewer_words_than_one_cluster_fault(self) -> None:
         timed = spoken("bir", 0.0, 0.5)
         tail = spoken("son", 40.0, 40.5)
         shapes = {
             "one stack": ([timed, *stack("dur", 5.0, MAX_CLUSTER_WORDS - 1), tail], True),
             "one cluster": ([timed, *stack("dur", 5.0, MAX_CLUSTER_WORDS), tail], False),
-            # Short stacks that the detector allows still count toward the budget.
+            "many stacks": (
+                [timed]
+                + [
+                    w
+                    for t in (4, 8, 12)
+                    for w in [*stack("dur", t, 8), spoken("ve", t + 2, t + 2.3)]
+                ]
+                + [tail],
+                False,
+            ),
+            # Short stacks the detector allows stay put and do not count. The production
+            # chant has exactly this shape, so only the other model's agreement can tell
+            # it from a loop.
             "short stacks": (
                 [timed, *stack("Ah!", 2.0, 8)]
                 + [
@@ -166,7 +269,7 @@ class RetimeRuleTests(unittest.TestCase):
                     for w in [spoken("Ah!", t, t + 0.2), *stack("Ah!", t + 1, 7)]
                 ]
                 + [tail],
-                False,
+                True,
             ),
             # A stack beside a timed word is already a cluster fault before spreading.
             "beside a cluster": (
@@ -197,6 +300,40 @@ class RetimeRuleTests(unittest.TestCase):
         # One doubtful run fails the whole slice, even if another run qualifies.
         words = [*stack("dur", 1.0, 8), spoken("bir", 2.0, 2.5), *stack("yok", 4.0, 8, -2.3)]
         self.assertIsNone(retime([*words, spoken("iki", 9.0, 9.5)], LENGTH))
+
+    def test_both_production_rungs_are_respaced(self) -> None:
+        for name, words in (("v3", chant_v3()), ("v2", chant_v2())):
+            with self.subTest(name):
+                self.assertTrue(faults(words))
+                times = retime(words, CHANT_LENGTH)
+                assert times is not None
+                moved = [
+                    spoken(w.text, *times[index]) if index in times else w
+                    for index, w in enumerate(words)
+                ]
+                self.assertEqual(faults(moved), set())
+                self.assertEqual(
+                    sorted(w.start for w in moved), [w.start for w in moved], "monotonic"
+                )
+
+    def test_models_agree_on_words_however_often_one_repeats(self) -> None:
+        v3, v2 = chant_v3(), chant_v2()
+        times = retime(v3, CHANT_LENGTH)
+        assert times is not None
+        self.assertTrue(agree(v3, v2, times.keys()))
+        # Different speech around the same chant is no agreement.
+        other = [*v2[:9], spoken("Sus", 2.0, 2.3), spoken("artık.", 2.4, 2.9), *v2[15:]]
+        self.assertFalse(agree(v3, other, times.keys()))
+        # Agreeing on the repeated word alone proves nothing.
+        loop = [spoken("dur,", 0.0, 0.4), *stack("dur,", 2.0, 8), spoken("dur,", 4.0, 4.3)]
+        self.assertFalse(agree(loop, loop, set(range(1, 9))))
+        # One changed word in five keeps the agreement threshold, two do not.
+        self.assertEqual(MIN_AGREEMENT, 0.8)
+        words = [spoken(t, i, i + 0.3) for i, t in enumerate(["bir", "iki", "üç", "dört", "beş"])]
+        one = [*words[:4], spoken("altı", 4.0, 4.3)]
+        two = [*words[:3], spoken("yedi", 3.0, 3.3), spoken("altı", 4.0, 4.3)]
+        self.assertTrue(agree(words, one, set()))
+        self.assertFalse(agree(words, two, set()))
 
 
 @final
@@ -490,3 +627,41 @@ class RebuildRetimeTests(unittest.TestCase):
         self.assertEqual(
             word_texts(result, 200.0), ["Haydi", *["dur"] * 8, "git", "b", "c", "bir", "d"]
         )
+
+    def test_the_production_chant_is_kept_when_both_models_agree(self) -> None:
+        original = {
+            "language_code": "tur",
+            "words": [
+                word("a", 0.5, 0.9),
+                *(word("hayır", 7.3, 7.3) for _ in range(9)),
+                word("b", 8.0, 8.4),
+                word("c", 20.0, 20.4),
+            ],
+        }
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        v3 = write(directory, "v3.json", response(tokens(chant_v3())))
+        v2 = write(directory, "v2.json", response(tokens(chant_v2())))
+        span = (0, round(CHANT_LENGTH * RATE))
+        texts = [w.text for w in chant_v3()]
+        result = rebuild(original, [(*span, v3), (*span, v3), (*span, v2)], 60.0, PROFILE)
+        self.assertEqual(word_texts(result), [*texts, "c"])
+        validate_srt(render_srt(result, 60.0, PROFILE), 60.0)
+        # With both v3 rungs beyond saving, the v2 rung is respaced instead.
+        doubtful = [
+            spoken(w.text, w.start, w.end, -2.0 if w.start == w.end else w.logprob)
+            for w in chant_v3()
+        ]
+        bad = write(directory, "bad.json", response(tokens(doubtful)))
+        result = rebuild(original, [(*span, bad), (*span, bad), (*span, v2)], 60.0, PROFILE)
+        self.assertEqual(word_texts(result), [*(w.text for w in chant_v2()), "c"])
+        validate_srt(render_srt(result, 60.0, PROFILE), 60.0)
+        # Without the other model's agreement nothing is respaced. Saved responses carry no
+        # model, so the third of a slice's three responses is the scribe_v2 rung.
+        heard = [*chant_v2()[:9], spoken("Sus", 2.0, 2.3), spoken("artık.", 2.4, 2.9)]
+        other = write(directory, "other.json", response(tokens([*heard, *chant_v2()[15:]])))
+        for saved in ((v3, v3, other), (other, other, v2), (v3, v3)):
+            with (
+                self.subTest(saved=[path.stem for path in saved]),
+                self.assertRaisesRegex(ScribeError, "do not cover"),
+            ):
+                _ = rebuild(original, [(*span, path) for path in saved], 60.0, PROFILE)

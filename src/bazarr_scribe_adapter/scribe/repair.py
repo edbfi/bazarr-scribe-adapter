@@ -18,6 +18,7 @@ from bazarr_scribe_adapter.scribe.rendering import OPENING_PUNCTUATION
 from bazarr_scribe_adapter.scribe.spans import (
     TimingFault,
     Window,
+    agree,
     faults,
     plan,
     retime,
@@ -347,13 +348,36 @@ def _repair_slice(
     return piece
 
 
+def _spoken(response: object, length: float, profile: Profile) -> list[Word] | None:
+    try:
+        return spoken(parse_tokens(response, length, profile))
+    except ScribeError:
+        return None
+
+
 def _fallback(
     responses: Sequence[object], first: int, end: int, profile: Profile, speech: bool
 ) -> Piece | None:
-    """After every ladder rung failed, take the first response that passes once retimed."""
-    if len(responses) < len(LADDER):
+    """After every ladder rung failed, take the first response that passes once retimed.
+
+    ``responses`` are in ladder order, one per rung. Timing alone cannot tell a chant from
+    a loop, so a response is retimed only if a rung from the other model agrees with its
+    words: two independent models rarely invent the same speech.
+    """
+    if len(responses) != len(LADDER):
         return None
-    for response in responses:
+    length = (end - first) / pcm.SAMPLE_RATE
+    heard = [_spoken(response, length, profile) for response in responses]
+    for response, words, params in zip(responses, heard, LADDER, strict=True):
+        if not words or not (times := retime(words, length)):
+            continue
+        if not any(
+            other is not None
+            and rung.model_id != params.model_id
+            and agree(words, other, times.keys())
+            for other, rung in zip(heard, LADDER, strict=True)
+        ):
+            continue
         transcript = retimed(response, first, end, profile)
         if transcript is not None and accept(transcript, first, end, profile, speech=speech):
             return Piece(first, end, transcript)
