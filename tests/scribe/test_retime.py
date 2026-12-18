@@ -11,6 +11,7 @@ from bazarr_scribe_adapter.scribe.errors import ScribeError
 from bazarr_scribe_adapter.scribe.rendering import render_srt
 from bazarr_scribe_adapter.scribe.repair import LADDER, accept, rebuild, retimed
 from bazarr_scribe_adapter.scribe.spans import (
+    CLUSTER_WINDOW_SECONDS,
     LOW_LOGPROB,
     MAX_CLUSTER_WORDS,
     MAX_RETIMED_WORD_SECONDS,
@@ -97,11 +98,11 @@ class RetimeRuleTests(unittest.TestCase):
     def test_nothing_to_retime_without_a_faulting_run(self) -> None:
         clean = [spoken("bir", 1.0, 1.3), *stack("iki", 2.0, MAX_ZERO_LENGTH_RUN - 1)]
         self.assertEqual(retime([*clean, spoken("üç", 3.0, 3.3)], LENGTH), {})
-        # A fast loop with real durations has no stacked run. The rate rule still fails it.
+        # A fast loop with real durations has nothing to retime. The rate rule still fails it.
         loop = [
             spoken(t, i * 0.025, i * 0.025 + 0.02) for i in range(20) for t in ("Ali", "nerede?")
         ]
-        self.assertEqual(retime(loop, LENGTH), {})
+        self.assertFalse(retime(loop, LENGTH))
         self.assertTrue(faults(loop))
 
     def test_a_long_silence_bounds_the_run_around_its_stamp(self) -> None:
@@ -142,6 +143,20 @@ class RetimeRuleTests(unittest.TestCase):
                 words = [spoken("bir", 0.0, 0.5), *stack("dur", 5.0, count)]
                 words.append(spoken("iki", 13.0, 13.5))
                 self.assertIs(retime(words, LENGTH) is not None, expected)
+
+    def test_a_run_must_be_stacked_within_one_cluster_window(self) -> None:
+        for spacing, expected in ((CLUSTER_WINDOW_SECONDS / 7, True), (0.1, False), (4.0, False)):
+            with self.subTest(spacing=spacing):
+                words = [spoken("bir", 0.0, 0.5)]
+                words.extend(spoken("dur", 1.0 + i * spacing, 1.0 + i * spacing) for i in range(8))
+                words.append(spoken("iki", 40.0, 40.5))
+                self.assertIs(retime(words, 60.0) is not None, expected)
+
+    def test_a_cluster_in_the_original_stamps_is_a_loop(self) -> None:
+        # Two stacks of twelve around one timed word: 25 words inside half a second.
+        words = [*stack("dur", 3.0, 12), spoken("bir", 3.0, 3.2), *stack("dur", 3.2, 12)]
+        self.assertTrue(faults(words))
+        self.assertIsNone(retime([spoken("a", 0.0, 0.2), *words, spoken("b", 9.0, 9.5)], LENGTH))
 
     def test_every_word_in_the_run_must_be_confident(self) -> None:
         for logprob, expected in ((None, True), (LOW_LOGPROB, True), (LOW_LOGPROB - 0.01, False)):
@@ -196,7 +211,8 @@ class RetimedSliceTests(unittest.TestCase):
         self.assertEqual(sorted(starts), starts)
         marks = [w for w in dialogue if w.text in "…-"]
         self.assertAlmostEqual(marks[0].start, 5.72)
-        self.assertAlmostEqual(marks[-1].start, 7.94)
+        # Trailing punctuation takes the start of the run word before it.
+        self.assertAlmostEqual(marks[-1].start, 7.94 - 2.22 / 12)
         # Sound captions keep their own timeline.
         captions = Profile("tr", "tur", captions=True)
         fixed = retimed(transcript, 0, round(LENGTH * RATE), captions)
@@ -204,6 +220,24 @@ class RetimedSliceTests(unittest.TestCase):
         event = next(w for w in parse_tokens(fixed, LENGTH, captions) if w.audio_event)
         self.assertEqual((event.start, event.end), (6.0, 9.0))
         validate_srt(render_srt(fixed, LENGTH, captions), LENGTH)
+
+    def test_a_run_at_the_end_of_the_media_renders(self) -> None:
+        ellipsis = {"type": "word", "text": "…", "start": 3.0, "end": 3.0}
+        words = [spoken("bir", 0.5, 1.0), *stack("dur", 3.0, 8)]
+        transcript = response(tokens(words), [SPACE, ellipsis])
+        fixed = retimed(transcript, 0, 3 * RATE, PROFILE)
+        assert fixed is not None
+        self.assertTrue(accept(fixed, 0, 3 * RATE, PROFILE))
+        validate_srt(render_srt(fixed, 3.0, PROFILE), 3.0)
+
+    def test_the_word_after_a_run_keeps_its_clamped_start(self) -> None:
+        # The parser clamps "iki" from 1.9 s up to the stack at 2.0 s.
+        words = [spoken("bir", 0.5, 0.9), *stack("dur", 2.0, 8), spoken("iki", 1.9, 2.4)]
+        fixed = retimed(response(tokens(words)), 0, 3 * RATE, PROFILE)
+        assert fixed is not None
+        after = parsed(fixed, 3.0)[-1]
+        self.assertEqual((after.start, after.end), (2.0, 2.4))
+        self.assertTrue(accept(fixed, 0, 3 * RATE, PROFILE))
 
     def test_retiming_never_relaxes_the_other_rules(self) -> None:
         end = round(LENGTH * RATE)

@@ -116,8 +116,9 @@ timed, confident word in it. Clean episodes cost nothing extra.
 Scribe can also stack rapid repeats, such as a chanted word, on one instant. If all three
 attempts fail, the adapter takes the first response whose stacked runs it can respace.
 Each run is spread evenly across the silence between the words around it, at 0.125 to
-0.5 seconds per word. A run qualifies only if it has fewer than 24 words, every word is
-confident and the silence fits it at that pace. The respaced slice must still pass every
+0.5 seconds per word. A run qualifies only if it is stacked within half a second, every
+word is confident and the silence fits it at that pace. Stamps that put 24 words in half
+a second are a loop and are never respaced. The respaced slice must still pass every
 other check, so loops that break the character-rate, cluster or long-word limits still
 fail. An offline re-render does the same, but only for slices with all three responses
 saved.

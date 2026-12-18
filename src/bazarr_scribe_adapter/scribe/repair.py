@@ -88,8 +88,9 @@ def accept(
 def retimed(transcript: object, first: int, end: int, profile: Profile) -> dict[str, object] | None:
     """Return the slice response with its stacked runs retimed, or None if it has none.
 
-    Punctuation tokens between a run and the spoken words around it move with the run,
-    so token starts stay in order.
+    Punctuation around a run takes the start of the run word before it, or of the first
+    one, so token starts stay in order and no cue starts at the slice end. The word after
+    a run keeps the start the parser gave it, even if that start was clamped to the run.
     """
     length = (end - first) / pcm.SAMPLE_RATE
     try:
@@ -102,25 +103,28 @@ def retimed(transcript: object, first: int, end: int, profile: Profile) -> dict[
     if not times or not _is_mapping(transcript) or not _is_list(tokens := transcript.get("words")):
         return None
     moved = list(tokens)
+
+    def stamp(index: int, start: float, end: float) -> None:
+        moved[index] = {**cast("Mapping[str, object]", tokens[index]), "start": start, "end": end}
+
     dialogue = [index for index, word in parsed if not word.audio_event]
     for run_first, run_last in stacked(words):
         low = pairs[run_first - 1][0] if run_first else -1
         high = pairs[run_last + 1][0] if run_last + 1 < len(pairs) else len(tokens)
-        clock = times[run_first][0]
+        anchor = times[run_first][0]
         position = run_first
         for index in dialogue:
             if not low < index < high:
                 continue
             if position <= run_last and index == pairs[position][0]:
-                start, clock = times[position]
+                anchor, finish = times[position]
+                stamp(index, anchor, finish)
                 position += 1
             else:
-                start = clock
-            moved[index] = {
-                **cast("Mapping[str, object]", tokens[index]),
-                "start": start,
-                "end": clock,
-            }
+                stamp(index, anchor, anchor)
+        if high < len(tokens):
+            after = pairs[run_last + 1][1]
+            stamp(high, after.start, after.end)
     return {**transcript, "words": moved}
 
 
@@ -440,28 +444,27 @@ def rebuild(
     latest = {(first, end): index for index, (first, end, _) in enumerate(requests)}
     # The sort is stable, so responses for the same slice keep their ladder order.
     requests.sort(key=lambda request: -latest[request[0], request[1]])
-    responses: dict[tuple[int, int], list[object]] = {}
+    groups: dict[tuple[int, int], list[Path]] = {}
     for first, end, path in requests:
-        try:
-            response = load_response(path)
-        except ScribeError:
-            response = None
-        responses.setdefault((first, end), []).append(response)
+        groups.setdefault((first, end), []).append(path)
     pieces: list[Piece] = []
-    for (first, end), answers in responses.items():
+    for (first, end), paths in groups.items():
         speech = had_speech(words, first, end, duration)
-        piece = next(
-            (
-                Piece(first, end, cast("Mapping[str, object]", response))
-                for response in answers
-                if accept(response, first, end, profile, speech=speech)
-            ),
-            None,
-        )
-        # A slice whose whole ladder failed may keep stacked words, as a live repair does.
-        piece = piece or _fallback(answers, first, end, profile, speech)
-        if piece is not None:
-            pieces.append(piece)
+        failed: list[object] = []
+        for path in paths:
+            try:
+                response = load_response(path)
+            except ScribeError:
+                response = None
+            if accept(response, first, end, profile, speech=speech):
+                pieces.append(Piece(first, end, cast("Mapping[str, object]", response)))
+                break
+            failed.append(response)
+        else:
+            # A slice whose whole ladder failed may keep stacked words, as a live repair does.
+            piece = _fallback(failed, first, end, profile, speech)
+            if piece is not None:
+                pieces.append(piece)
     chosen, missing = _cover(pieces, windows, duration)
     if missing:
         raise TimingFault("Saved repairs do not cover every timing fault")

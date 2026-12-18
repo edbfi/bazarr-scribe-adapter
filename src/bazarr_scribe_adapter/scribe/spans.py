@@ -5,6 +5,7 @@ Soft signals never fail a transcript, but they widen a repair window that alread
 them. Audio events have their own timeline and are excluded from these checks.
 """
 
+import bisect
 import itertools
 from collections import deque
 from dataclasses import dataclass
@@ -28,7 +29,7 @@ MAX_ZERO_LENGTH_RUN = 8
 MAX_WORD_SECONDS = 20.0
 # Retiming. When every repair attempt stacks a short, confident run of words on one
 # instant, the words are spread across the silence around them at an ordinary speaking
-# rate instead of failing the slice. Runs as large as a cluster fault are loops.
+# rate instead of failing the slice.
 MIN_RETIMED_WORD_SECONDS = 0.125
 MAX_RETIMED_WORD_SECONDS = 0.5
 # Soft signals: songs can hold a note and quiet speech can score poorly.
@@ -152,17 +153,24 @@ def retime(words: Sequence[Word], length: float) -> dict[int, tuple[float, float
 
     Each run is spread evenly across the silence between the words around it, or the
     slice edges, at no more than ``MAX_RETIMED_WORD_SECONDS`` per word and centred on its
-    stamps. A run qualifies only if it is shorter than a cluster fault, every word is
-    confident and the silence fits it at ``MIN_RETIMED_WORD_SECONDS`` per word. The
-    caller must still pass the result through ``faults``: retiming never relaxes the
-    character-rate, cluster or long-word rules.
+    stamps. A run qualifies only if it is stacked within one cluster window, every word is
+    confident and the silence fits it at ``MIN_RETIMED_WORD_SECONDS`` per word. Original
+    stamps that already form a cluster fault are a loop. The caller must still pass the
+    result through ``faults``: retiming never relaxes the character-rate, cluster or
+    long-word rules.
     """
+    starts = [word.start for word in words]
+    if any(
+        bisect.bisect_right(starts, start + CLUSTER_WINDOW_SECONDS) - index >= MAX_CLUSTER_WORDS
+        for index, start in enumerate(starts)
+    ):
+        return None
     reach = list(itertools.accumulate((word.end for word in words), max))
     times: dict[int, tuple[float, float]] = {}
     for first, last in stacked(words):
         run = words[first : last + 1]
         count = len(run)
-        if count >= MAX_CLUSTER_WORDS or any(
+        if run[-1].start - run[0].start > CLUSTER_WINDOW_SECONDS or any(
             w.logprob is not None and w.logprob < LOW_LOGPROB for w in run
         ):
             return None
