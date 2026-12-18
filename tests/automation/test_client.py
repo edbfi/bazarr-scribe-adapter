@@ -193,6 +193,7 @@ class BazarrTests(unittest.IsolatedAsyncioTestCase):
             "lingarr_url": "http://lingarr:9876/ ",
             "lingarr_token": "secret",
         }
+        garbled = False
 
         def reply(request: httpx.Request) -> httpx.Response:
             self.assertEqual(request.method, "GET")
@@ -226,6 +227,8 @@ class BazarrTests(unittest.IsolatedAsyncioTestCase):
                         },
                     )
                 case "/api/system/settings":
+                    if garbled:
+                        return httpx.Response(200, content=b'{"lingarr_token": "secret\xff"}')
                     return httpx.Response(200, json={"general": {}, "translator": settings})
                 case _:
                     self.fail(f"unexpected {request.url}")
@@ -253,6 +256,12 @@ class BazarrTests(unittest.IsolatedAsyncioTestCase):
                 settings |= {"translator_type": "lingarr", "lingarr_url": url}
                 with self.subTest(url=url), self.assertRaises(ValueError):
                     _ = await api.translator()
+            # A body that does not decode stays out of the error.
+            garbled = True
+            with self.assertRaises(ValueError) as caught:
+                _ = await api.translator()
+            self.assertNotIn("secret", repr(caught.exception.args))
+            self.assertIsNone(caught.exception.__cause__)
 
 
 class LingarrTests(unittest.IsolatedAsyncioTestCase):

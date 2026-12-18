@@ -46,7 +46,11 @@ class Bazarr:
     async def _get(self, path: str, params: Mapping[str, int | list[int]] | None = None) -> Row:
         response = await self.client.get(path, params=params)
         _ = response.raise_for_status()
-        payload = cast("object", response.json())
+        try:
+            payload = cast("object", response.json())
+        except ValueError:
+            # Decoding errors carry the body, and the settings body holds every credential.
+            raise ValueError("invalid Bazarr response") from None
         if not models.is_row(payload):
             raise ValueError("invalid Bazarr response")
         return payload
@@ -58,8 +62,12 @@ class Bazarr:
         ], models.integer(payload.get("total"), 0)
 
     async def items(self, refs: list[Ref]) -> list[Item]:
+        return (await self.lookup(refs))[0]
+
+    async def lookup(self, refs: list[Ref]) -> tuple[list[Item], set[Ref]]:
+        """Usable items, and the refs Bazarr no longer knows."""
         if not refs:
-            return []
+            return [], set()
         first = refs[0]
         if any(ref.kind != first.kind for ref in refs):
             raise ValueError("mixed Bazarr media types")
@@ -80,7 +88,7 @@ class Bazarr:
                 # defer this item, never trigger a paid fallback for it.
                 logger.warning("%s %d · incomplete Bazarr metadata, skipping", ref.kind, ref.id)
         # Bazarr sorts movies by title and does not guarantee episode order.
-        return [items[ref] for ref in refs if ref in items]
+        return [items[ref] for ref in refs if ref in items], expected
 
     async def candidates(self, item: Item, language: str) -> models.Search:
         ref = item.ref

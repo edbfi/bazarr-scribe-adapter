@@ -81,19 +81,25 @@ async def _lead(config: Settings) -> None:
             while True:
                 # The next available grant goes to the queue after the last
                 # recipient, even if several intervening passes found it busy.
-                granted = False
+                granted = held = False
                 for index in range(first, first + len(schedule)):
                     instance, kind = schedule[index % len(schedule)]
-                    if await _scan(config, instance, kind, db):
+                    took, waited = await _scan(config, instance, kind, db)
+                    held |= waited
+                    if took:
                         first = (index + 1) % len(schedule)
                         granted = True
-                if not granted:
-                    # Translation slots go to whichever queue scans first. Take turns.
+                if not granted and not held:
+                    # No queue waited for a grant. Translation slots go to whichever queue
+                    # scans first, so take turns.
                     first = (first + 1) % len(schedule)
                 await asyncio.sleep(config.interval_seconds)
 
 
-async def _scan(config: Settings, instance: Instance, kind: Kind, db: sqlite3.Connection) -> bool:
+async def _scan(
+    config: Settings, instance: Instance, kind: Kind, db: sqlite3.Connection
+) -> tuple[bool, bool]:
+    """Whether the queue took a grant, and whether it found the job slot busy."""
     worker = None
     try:
         key = (await asyncio.to_thread(instance.key_file.read_text, encoding="utf-8")).strip()
@@ -116,7 +122,7 @@ async def _scan(config: Settings, instance: Instance, kind: Kind, db: sqlite3.Co
         # Isolate a broken instance without losing this pass's grant rotation.
         logger.warning("%s · %s scan deferred · %s", instance.name, kind, failure_summary(exc))
     # A late reconciliation error cannot undo a grant already committed.
-    return worker is not None and worker.granted
+    return (worker is not None and worker.granted, worker is not None and worker.held)
 
 
 async def _connect_lingarr(worker: Worker, stack: AsyncExitStack) -> None:
@@ -168,8 +174,10 @@ async def scan(worker: Worker, kind: Kind) -> None:
         for tracked_kind in KINDS:
             tracked = sorted(worker.lifecycle.outstanding(tracked_kind), key=lambda ref: ref.id)
             for offset in range(0, len(tracked), PAGE):
-                for item in await worker.api.items(tracked[offset : offset + PAGE]):
+                items, gone = await worker.api.lookup(tracked[offset : offset + PAGE])
+                for item in items:
                     worker.reconcile(item)
+                worker.lifecycle.prune(gone)
         worker.lifecycle.settle(worker.seen, time.time())
         worker.plan()
     count = attempts = 0

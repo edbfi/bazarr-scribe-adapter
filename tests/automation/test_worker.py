@@ -68,6 +68,8 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.whisper_status: str = "Good"
         self.targets: tuple[str, ...] = INSTANCE.targets
         self.max_translations: int = 3
+        # Bazarr's movies. None of them by default, as if every one had been removed.
+        self.movies: list[dict[str, object]] = []
 
     @override
     async def asyncSetUp(self) -> None:
@@ -150,8 +152,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                 }
                 return httpx.Response(200, json={"data": [item]})
             case "GET", "/api/movies":
-                # Every movie has been removed from Bazarr.
-                return httpx.Response(200, json={"data": []})
+                return httpx.Response(200, json={"data": self.movies})
             case "GET", "/api/providers/episodes":
                 self.searches += 1
                 if self.change_during_search:
@@ -874,10 +875,12 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_retry_no_scan_can_send_does_not_block_the_probe(self) -> None:
         self.indexed = ("tr",)
         movie = Item(Ref("movie", 9), "/movies/m.mkv", ("tr",), ("da",), (Subtitle("tr", None, 2),))
+        # Bazarr still lists the movie, but without the metadata a translation needs.
+        self.movies = [{"radarrId": 9}]
         with closing(jobs.connect()) as db:
             lifecycle.initialize(db)
             rows = lifecycle.Lifecycle(db, INSTANCE.name)
-            # A movie since removed from Bazarr left a due retry behind.
+            # It left a due retry behind that no scan can send.
             _ = rows.send(movie, movie.subtitles[0], "da", 0, lifecycle.Observation(None, [], 0))
             rows.refused(movie.ref, "da", 0, "test")
             for _ in range(lifecycle.BREAKER_THRESHOLD):
@@ -894,7 +897,27 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.run_job("da", "Failed", "All configured batch translation services failed.")
         await self.scan("translate", 2900)
         with closing(jobs.connect()) as db:
-            # A probe of the removed movie was admitted but never reached Lingarr.
+            # A probe of that movie was admitted but never reached Lingarr.
             self.assertTrue(lifecycle.Lifecycle(db, INSTANCE.name).admit(5000, "movie:9:da"))
         await self.scan("translate", 5000 + 900)
         self.assertEqual(len(self.translations), 3)
+
+    async def test_settled_translations_of_media_removed_from_bazarr_are_forgotten(self) -> None:
+        self.indexed = ("tr",)
+        self.missing = ()
+        gone = Item(Ref("movie", 9), "/movies/m.mkv", ("tr",), ("da",), (Subtitle("tr", None, 2),))
+        running = Item(
+            Ref("movie", 8), "/movies/n.mkv", ("tr",), ("da",), (Subtitle("tr", None, 3),)
+        )
+        with closing(jobs.connect()) as db:
+            lifecycle.initialize(db)
+            rows = lifecycle.Lifecycle(db, INSTANCE.name)
+            seen = lifecycle.Observation(None, [], 0)
+            _ = rows.send(gone, gone.subtitles[0], "da", 0, seen)
+            rows.refused(gone.ref, "da", 0, "test")
+            # A request still in flight settles first, even for removed media.
+            _ = rows.send(running, running.subtitles[0], "da", 999, seen)
+        await self.scan("translate")
+        with closing(jobs.connect()) as db:
+            left = lifecycle.Lifecycle(db, INSTANCE.name).rows()
+        self.assertEqual([(row.ref.id, row.state) for row in left], [(8, "queued")])

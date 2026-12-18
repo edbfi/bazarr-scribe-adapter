@@ -28,7 +28,11 @@ def _json(response: httpx.Response) -> object:
     _ = response.raise_for_status()
     if response.status_code != 200:
         raise ValueError("unexpected Lingarr response")
-    return cast("object", response.json())
+    try:
+        return cast("object", response.json())
+    except ValueError:
+        # Decoding errors carry the body. Keep it out of anything that logs them.
+        raise ValueError("invalid Lingarr response") from None
 
 
 def _request(row: object) -> Request | None:

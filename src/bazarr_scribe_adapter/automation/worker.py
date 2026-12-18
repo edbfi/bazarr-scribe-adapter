@@ -109,6 +109,8 @@ class Worker:
     queue: Queue = field(init=False)
     lifecycle: Lifecycle = field(init=False)
     granted: bool = field(init=False, default=False)
+    # A transcription or language check waited for the busy job slot this pass.
+    held: bool = field(init=False, default=False)
     # Dry-run actions by (action, language pair), summarized once per pass.
     planned: Counter[tuple[str, str]] = field(init=False, default_factory=Counter)
     seen: Observation = field(init=False, default=Observation(None, None, None))
@@ -201,6 +203,12 @@ class Worker:
                     )
             self.whisper = status is not None and status[0] == "Good"
         return self.whisper
+
+    def busy(self, now: float) -> bool:
+        """Whether a granted transcription or language check still holds the job slot."""
+        busy = budget.active(self.db, now) or detections.active(self.db, now)
+        self.held |= busy
+        return busy
 
     def reconcile(self, item: Item) -> None:
         for language in self.queue.reconcile(item):
@@ -367,7 +375,7 @@ class Worker:
         ready = now if checked else now + self.config.grace_seconds
         _ = self.queue.remember(item, "source", language, ready)
         due = self.queue.due(ref, language, now)
-        if due is None or budget.active(self.db, now) or detections.active(self.db, now):
+        if due is None or self.busy(now):
             return 0
         limits = self.config.limits
         permit = profile_for(language, default_captions()).permit_key(item.path)
@@ -378,6 +386,7 @@ class Worker:
             return 0
         with jobs.exclusive_job() as idle:
             if not idle:
+                self.held = True
                 return 0
 
         try:
@@ -411,11 +420,7 @@ class Worker:
 
         _ = self.queue.remember(item, "source", UNKNOWN_AUDIO, now + self.config.grace_seconds)
         limits = self.config.limits
-        if (
-            self.queue.due(ref, UNKNOWN_AUDIO, now) is None
-            or budget.active(self.db, now)
-            or detections.active(self.db, now)
-        ):
+        if self.queue.due(ref, UNKNOWN_AUDIO, now) is None or self.busy(now):
             return 0
         if limits is None or not budget.fits(self.db, now, limits, FIRST_SAMPLES):
             logger.debug("%s · no automatic headroom for a language check", label)
@@ -424,6 +429,7 @@ class Worker:
             return 0
         with jobs.exclusive_job() as idle:
             if not idle:
+                self.held = True
                 return 0
         self.queue.defer(ref, UNKNOWN_AUDIO, now)
         with self.db:
@@ -486,6 +492,7 @@ class Worker:
             return 1
         with jobs.exclusive_job() as idle:
             if not idle:
+                self.held = True
                 return 1
             self.queue.defer(ref, language, time.time())
             with self.db:

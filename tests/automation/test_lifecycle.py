@@ -51,6 +51,14 @@ class LifecycleTests(unittest.TestCase):
         # Bazarr runs the older request first, so the job still queued is the newer one.
         self.assertEqual(self.states(), {"episode": "retry", "movie": "queued"})
 
+    def test_unrelated_jobs_cover_a_lost_request_only_for_a_while(self) -> None:
+        self.send(EPISODE, 0)
+        late = lifecycle.QUEUE_SECONDS
+        # A stream of other jobs for the same pair, or of extractions, never ends.
+        seen = Observation(Counter({("tr", "da"): 1, ANY_PAIR: 1}), [], 0, late)
+        self.rows.settle(seen, late)
+        self.assertEqual(self.states(), {"episode": "retry"})
+
     def test_requests_sent_after_the_observation_are_not_judged_by_it(self) -> None:
         # An earlier attempt was cancelled just before this one was sent.
         cancelled = Request(5, "Cancelled", "Episode", "da", running(5, EPISODE).source_file, None)
@@ -97,6 +105,16 @@ class LifecycleTests(unittest.TestCase):
         _ = self.rows.reconcile(filled, Observation(Counter(), [completed], 0, 0))
         self.assertEqual(self.rows.breaker().state, "closed")
 
+    def test_no_second_probe_while_one_is_in_flight(self) -> None:
+        for _ in range(lifecycle.BREAKER_THRESHOLD):
+            self.rows.failure(0, "down")
+        self.assertTrue(self.rows.admit(10_000))
+        self.send(EPISODE, 10_000)
+        # An older request fails meanwhile, and the breaker backs off again.
+        self.rows.failure(10_100, "down")
+        self.assertEqual(self.rows.breaker().state, "open")
+        self.assertFalse(self.rows.admit(100_000))
+
     def test_busy_counts_both_queues_once(self) -> None:
         # Bazarr extracts one source while Lingarr runs two requests from elsewhere.
         seen = Observation(Counter(), [], 2, 0, Counter({"running": 1}))
@@ -119,6 +137,31 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual([(r.state, r.attempts) for r in self.rows.rows()], [("retry", 0)])
         self.assertIsNone(self.rows.admit(30_000, "episode:7:da"))
         self.assertTrue(self.rows.admit(30_000, "movie:9:da"))
+        # A new attempt no longer reports the old fault.
+        self.send(EPISODE, 30_000)
+        self.assertEqual([r.reason for r in self.rows.rows()], [None])
+
+    def test_a_target_that_alone_fails_every_probe_eventually_stops(self) -> None:
+        for _ in range(lifecycle.BREAKER_THRESHOLD):
+            self.rows.failure(0, "down")
+        source = running(1, EPISODE).source_file
+        now = 0.0
+        sent = 0
+        row = None
+        while sent < 40 and (row is None or row.state != "failed"):
+            now = max(now, self.rows.breaker().ready_at, row.ready_at if row else 0) + 1
+            # The only target left probes, early batches spend tokens, then it fails.
+            self.assertIsNot(self.rows.admit(now), False)
+            self.send(EPISODE, now)
+            sent += 1
+            error = "All configured batch translation services failed."
+            failed = Request(sent, "Failed", "Episode", "da", source, error)
+            self.rows.settle(Observation(Counter(), [failed], 0, now + 1), now + 1)
+            row = self.rows.get(EPISODE.ref, "da")
+        assert row is not None
+        self.assertEqual((row.state, row.attempts), ("failed", lifecycle.MAX_ATTEMPTS))
+        # Three probes back off to hourly for free. From then on each costs an attempt.
+        self.assertEqual(sent, 3 + lifecycle.MAX_ATTEMPTS)
 
     def test_due_targets_of_the_other_media_type_take_the_probe_first(self) -> None:
         self.send(MOVIE, 0)

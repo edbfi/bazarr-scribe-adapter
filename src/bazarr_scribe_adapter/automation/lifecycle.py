@@ -16,7 +16,7 @@ from bazarr_scribe_adapter.automation.models import Ref, digest
 
 if TYPE_CHECKING:
     import sqlite3
-    from collections.abc import Sequence
+    from collections.abc import Iterable, Sequence
 
     from bazarr_scribe_adapter.automation.lingarr import Request
     from bazarr_scribe_adapter.automation.models import Item, Kind, Subtitle
@@ -38,6 +38,9 @@ SETTLE_SECONDS = 120
 # Bazarr still lists nothing after this long, Bazarr lost the result. A resend is free:
 # Lingarr answers identical content from the stored translation.
 INDEX_SECONDS = 600
+# Bazarr's jobs name only a language pair. Unrelated jobs of that pair, or extractions,
+# may stand in for a lost request only this long, so a stream of them cannot hold it.
+QUEUE_SECONDS = 6 * 3600
 # Consecutive backend failures that pause translation for the whole instance.
 BREAKER_THRESHOLD = 3
 
@@ -279,7 +282,7 @@ class Lifecycle:
                     video=excluded.video, source=excluded.source,
                     source_file=excluded.source_file, state=excluded.state,
                     sent_at=excluded.sent_at, changed_at=excluded.changed_at,
-                    ready_at=excluded.ready_at, lingarr_id=excluded.lingarr_id
+                    ready_at=excluded.ready_at, lingarr_id=excluded.lingarr_id, reason=NULL
                 """,
                 (
                     self.instance,
@@ -386,6 +389,23 @@ class Lifecycle:
             (self.instance, row.ref.kind, row.ref.id, row.language),
         )
 
+    def prune(self, gone: Iterable[Ref]) -> None:
+        """Forget settled rows for media Bazarr no longer has. Requests in flight settle first."""
+        with self.db:
+            for ref in gone:
+                deleted = self.db.execute(
+                    f"""DELETE FROM translations WHERE instance=? AND kind=? AND media_id=?
+                    AND state NOT IN ({",".join("?" * len(IN_FLIGHT))})""",
+                    (self.instance, ref.kind, ref.id, *IN_FLIGHT),
+                )
+                if deleted.rowcount:
+                    logger.info(
+                        "%s · %s %d · removed from Bazarr · translations forgotten",
+                        self.instance,
+                        ref.kind,
+                        ref.id,
+                    )
+
     def outstanding(self, kind: Kind) -> set[Ref]:
         return {row.ref for row in self.rows(kind)}
 
@@ -423,7 +443,8 @@ class Lifecycle:
                 unmatched.append(row)
         # Bazarr runs its queue in order, so the jobs still queued are the newest requests.
         for row in sorted(unmatched, key=lambda row: row.sent_at, reverse=True):
-            for pair in (row.pair, ANY_PAIR):
+            pairs = (row.pair, ANY_PAIR) if seen.at - row.sent_at < QUEUE_SECONDS else ()
+            for pair in pairs:
                 if jobs[pair] > 0:
                     jobs[pair] -= 1
                     break
@@ -486,8 +507,14 @@ class Lifecycle:
                     if probe:
                         # The next probe prefers another target. It costs no attempt.
                         self._save(replace(breaker, probe=key(row.ref, row.language)))
-                    # While other requests succeed, the generic error is this subtitle's.
-                    self._retry(row, now, SERVICES_FAILED, count=breaker.state == "closed")
+                    # While other requests succeed, the generic error is this subtitle's. Once
+                    # probes are hourly, a failed probe costs its target an attempt too, so a
+                    # subtitle that alone triggers the error cannot probe forever.
+                    count = breaker.state == "closed" or (
+                        probe
+                        and backoff.capped(breaker.opens, backoff.PROBE_BASE, backoff.PROBE_CAP)
+                    )
+                    self._retry(row, now, SERVICES_FAILED, count=count)
                 case "item":
                     self._retry(row, now, "failed in Lingarr", count=True)
 
@@ -599,8 +626,8 @@ class Lifecycle:
             return True
         if breaker.state == "open" and now < breaker.ready_at:
             return False
-        if breaker.state == "probing" and any(row.state in IN_FLIGHT for row in self.rows()):
-            # The probe is still queued or running. Its outcome decides.
+        if any(row.state in IN_FLIGHT for row in self.rows()):
+            # A probe or an earlier request is still queued or running. Its outcome decides.
             return False
         if target is not None and target == breaker.probe:
             return None
