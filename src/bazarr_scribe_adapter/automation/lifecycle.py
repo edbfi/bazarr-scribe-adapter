@@ -31,6 +31,7 @@ LOST = "lost before reaching Lingarr"
 BACKEND = (SERVICES_FAILED, UNREACHABLE, LOST)
 # A target its retries ran out on while the breaker was open. It gets one more on recovery.
 OUTAGE = "stopped during a backend outage"
+REVIVED = "one more attempt after the backend recovered"
 UNINDEXED = "translated but not indexed by Bazarr"
 ACTIVE = ("Pending", "InProgress")
 # Bazarr renames a running embedded translation while it extracts, so its pair is unknown.
@@ -227,27 +228,38 @@ class Lifecycle:
         # Lingarr times out a translation in half an hour. A request it still reports
         # active after hours is stuck there, and must not hold a slot forever.
         stalled = [row for row in flight if self.stalled(row, seen.at)]
-        stuck = sum(
-            (r := self._match(row, seen)) is not None and r.status in ACTIVE for row in stalled
-        )
+        stuck: set[int] = set()
+        unseen = 0
+        for row in stalled:
+            if row.state != "running":
+                continue
+            request = self._match(row, seen)
+            if request is None:
+                # It left Lingarr's recent page, but Lingarr may still count it as active.
+                unseen += 1
+            elif request.status in ACTIVE:
+                stuck.add(request.id)
         ours = len(flight) - len(stalled)
         # A running Bazarr job is also active in Lingarr once its content arrives there.
         # Both report the same source path, so only matching pairs are the same work.
         sent = Counter(
             (r.source_file, r.target)
             for r in seen.requests or ()
-            if r.source_file and r.status in ("Pending", "InProgress")
+            if r.source_file and r.status in ACTIVE and r.id not in stuck
         )
         jobs = Counter[tuple[str, str]]()
         for (source, target), count in seen.sources.items():
             jobs[source, _LINGARR_CODES.get(target, target)] += count
         both = (jobs & sent).total()
-        return max(ours, seen.queue.total() + (seen.active or 0) - stuck - both)
+        active = seen.active or 0
+        return max(ours, seen.queue.total() + active - min(len(stuck) + unseen, active) - both)
 
     @staticmethod
     def stalled(row: Translation, now: float) -> bool:
         """Whether a request has been in flight for longer than any real translation takes."""
-        return row.state in IN_FLIGHT and now - row.sent_at >= QUEUE_SECONDS
+        # A running one counts from when Lingarr was first seen running it.
+        start = row.changed_at if row.state == "running" else row.sent_at
+        return row.state in IN_FLIGHT and now - start >= QUEUE_SECONDS
 
     def others_first(self, now: float, kind: Kind, failed_at: float) -> bool:
         """Whether the other media kind has a due target to probe before this one.
@@ -471,6 +483,9 @@ class Lifecycle:
                 unmatched.append(row)
         # Bazarr runs its queue in order, so the jobs still queued are the newest requests.
         for row in sorted(unmatched, key=lambda row: row.sent_at, reverse=True):
+            if row.state == "running" and self.stalled(row, seen.at):
+                # Stuck in Lingarr and gone from its recent page. --status shows it.
+                continue
             covered = [pair for pair in (row.pair, ANY_PAIR) if jobs[pair] > 0]
             if covered and seen.at - row.sent_at < QUEUE_SECONDS:
                 jobs[covered[0]] -= 1
@@ -482,7 +497,12 @@ class Lifecycle:
                 # Give Bazarr a moment before calling a request lost.
                 if seen.at - row.sent_at < SETTLE_SECONDS:
                     continue
-                if any(self._same(row, r) and r.status == "Completed" for r in seen.requests or ()):
+                latest = next((r for r in seen.requests or () if self._same(row, r)), None)
+                if (
+                    latest is not None
+                    and latest.status == "Completed"
+                    and self.breaker().state == "closed"
+                ):
                     # Lingarr answered from a stored translation without recording a request,
                     # and Bazarr lost the result again. That is this target's problem.
                     self._retry(row, now, UNINDEXED, count=True)
@@ -567,6 +587,9 @@ class Lifecycle:
         count: bool = False,
         stopped: str | None = None,
     ) -> None:
+        # A target revived after an outage stops on its next failure, whatever its cause.
+        if row.attempts >= MAX_ATTEMPTS:
+            stopped = None
         row = replace(row, attempts=row.attempts + count, changed_at=now)
         if row.attempts >= MAX_ATTEMPTS:
             self._fail(row, now, stopped or f"gave up after {row.attempts} attempts · {reason}")
@@ -658,9 +681,9 @@ class Lifecycle:
                     (self.instance, *BACKEND),
                 )
                 _ = self.db.execute(
-                    "UPDATE translations SET state='retry', attempts=?, ready_at=0 "
+                    "UPDATE translations SET state='retry', attempts=?, ready_at=0, reason=? "
                     + "WHERE instance=? AND state='failed' AND reason=?",
-                    (MAX_ATTEMPTS - 1, self.instance, OUTAGE),
+                    (MAX_ATTEMPTS, REVIVED, self.instance, OUTAGE),
                 )
         if breaker != CLOSED:
             self._save(CLOSED)
@@ -670,6 +693,11 @@ class Lifecycle:
         breaker = self.breaker()
         if breaker.state == "closed":
             return 0
+        if (breaker.state == "open" and now < breaker.ready_at) or any(
+            row.state in IN_FLIGHT and not self.stalled(row, now) for row in self.rows()
+        ):
+            # No probe could go now anyway. The clock starts when one could.
+            return now
         if breaker.deferred is None:
             self._save(replace(breaker, deferred=now))
             return now
@@ -689,7 +717,7 @@ class Lifecycle:
             return False
         if any(row.state in IN_FLIGHT and not self.stalled(row, now) for row in self.rows()):
             # A probe or an earlier request is still queued or running. Its outcome decides,
-            # unless Lingarr has reported it running for hours. It still takes a slot.
+            # unless Lingarr has reported it running for hours.
             return False
         if row is not None and row.reason in BACKEND:
             return None

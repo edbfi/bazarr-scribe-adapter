@@ -114,7 +114,8 @@ the worker waits and searches on a later pass.
 The `--status` command prints each instance's breaker and tracked translations as JSON.
 A translation still in flight after 6 hours is marked `stalled`: Lingarr may be stuck on
 it, and it no longer takes a slot. Restarting Lingarr marks it interrupted, and the
-worker retries it.
+worker retries it. If it has already left Lingarr's 100 most recent requests, the worker
+can no longer see that, so clear it with `--forget-translation`.
 To retry a stopped target, clear it with `--forget-translation INSTANCE KIND MEDIA_ID LANGUAGE`.
 
 ## Untagged audio

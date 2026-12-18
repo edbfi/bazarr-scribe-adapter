@@ -149,10 +149,18 @@ class LifecycleTests(unittest.TestCase):
         jobs = Counter({"running": 1})
         seen = Observation(Counter(), [running(5, EPISODE)], 3, 0, jobs, Counter([(source, "da")]))
         self.assertEqual(self.rows.busy(seen), 3)
-        # A request still in flight hours later is stuck in Lingarr. It frees its slot.
+        # A request Lingarr still runs hours after it started is stuck there.
         self.send(EPISODE, 0)
-        late = Observation(Counter(), [running(5, EPISODE)], 1, lifecycle.QUEUE_SECONDS)
-        self.assertEqual(self.rows.busy(late), 0)
+        stuck = [running(5, EPISODE)]
+        self.rows.settle(Observation(Counter(), stuck, 1, 100), 100)
+        start = Observation(Counter(), stuck, 1, lifecycle.QUEUE_SECONDS)
+        self.assertEqual(self.rows.busy(start), 1)
+        late = 100 + lifecycle.QUEUE_SECONDS
+        self.assertEqual(self.rows.busy(Observation(Counter(), stuck, 1, late)), 0)
+        # It frees its slot even once it leaves Lingarr's recent page, and stays tracked.
+        gone = Observation(Counter(), [], 1, late)
+        self.rows.settle(gone, late)
+        self.assertEqual((self.states(), self.rows.busy(gone)), ({"episode": "running"}, 0))
         _ = self.db.execute("DELETE FROM translations")
         # Requests Bazarr no longer waits for are not the jobs it is running, even for the
         # same source when the target differs.
@@ -222,9 +230,11 @@ class LifecycleTests(unittest.TestCase):
         self.rows.success()
         row = self.rows.get(EPISODE.ref, "da")
         assert row is not None
-        self.assertEqual((row.state, row.attempts, row.ready_at), ("retry", 7, 0))
-        # It fails once more with the backend healthy, so it stops for good.
+        self.assertEqual((row.state, row.ready_at, row.reason), ("retry", 0, lifecycle.REVIVED))
+        # It fails once more, even in a new outage, so it stops for good.
         self.send(EPISODE, now + 10)
+        for _ in range(lifecycle.BREAKER_THRESHOLD):
+            self.rows.failure(now + 10, "down")
         failed = replace(running(sent + 1, EPISODE), status="Failed", error=error)
         self.rows.settle(Observation(Counter(), [failed], 0, now + 11), now + 11)
         self.rows.success()
@@ -244,6 +254,14 @@ class LifecycleTests(unittest.TestCase):
         assert row is not None
         self.assertEqual((row.state, row.attempts, row.reason), ("retry", 1, lifecycle.UNINDEXED))
         self.assertEqual(self.rows.breaker().failures, 0)
+        # Lingarr reuses only its latest result. After a failure, a lost resend is lost.
+        failed = replace(running(2, EPISODE), status="Failed", error="boom")
+        seen = Observation(Counter(), [failed, done], 0, 3000)
+        _ = self.rows.send(EPISODE, EPISODE.subtitles[0], "da", 3000, seen)
+        self.rows.settle(Observation(Counter(), [failed, done], 0, 4000), 4000)
+        row = self.rows.get(EPISODE.ref, "da")
+        assert row is not None
+        self.assertEqual(row.reason, lifecycle.LOST)
 
     def test_due_targets_of_the_other_media_type_take_the_probe_first(self) -> None:
         self.send(MOVIE, 0)
