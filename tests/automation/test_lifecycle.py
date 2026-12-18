@@ -37,8 +37,8 @@ class LifecycleTests(unittest.TestCase):
         lifecycle.initialize(self.db)
         _ = self.enterContext(patch("random.random", return_value=1.0))
 
-    def send(self, item: Item, at: float, baseline: int = 0) -> None:
-        _ = self.rows.send(item, item.subtitles[0], "da", at, baseline)
+    def send(self, item: Item, at: float) -> None:
+        _ = self.rows.send(item, item.subtitles[0], "da", at, Observation(Counter(), [], 0, at))
 
     def states(self) -> dict[str, str]:
         return {row.ref.kind: row.state for row in self.rows.rows()}
@@ -47,8 +47,7 @@ class LifecycleTests(unittest.TestCase):
         self.send(EPISODE, 100)
         self.send(MOVIE, 200)
         seen = Observation(Counter({("tr", "da"): 1}), [], 0, 1000)
-        for kind in ("episode", "movie"):
-            self.rows.settle(kind, seen, 1000)
+        self.rows.settle(seen, 1000)
         # Bazarr runs the older request first, so the job still queued is the newer one.
         self.assertEqual(self.states(), {"episode": "retry", "movie": "queued"})
 
@@ -56,21 +55,23 @@ class LifecycleTests(unittest.TestCase):
         # An earlier attempt was cancelled just before this one was sent.
         cancelled = Request(5, "Cancelled", "Episode", "da", running(5, EPISODE).source_file, None)
         self.send(EPISODE, 1050)
-        self.rows.settle("episode", Observation(Counter(), [cancelled], 0, 1000), 5000)
+        self.rows.settle(Observation(Counter(), [cancelled], 0, 1000), 5000)
         self.assertEqual(self.states(), {"episode": "queued"})
 
     def test_running_extraction_covers_an_embedded_translation(self) -> None:
         self.send(EPISODE, 100)
-        self.rows.settle("episode", Observation(Counter({ANY_PAIR: 1}), [], 0, 1000), 1000)
+        self.rows.settle(Observation(Counter({ANY_PAIR: 1}), [], 0, 1000), 1000)
         self.assertEqual(self.states(), {"episode": "queued"})
 
-    def test_an_adopted_active_request_reports_its_outcome(self) -> None:
-        # Lingarr already ran this request before the worker's baseline.
-        self.send(EPISODE, 100, baseline=10)
-        self.rows.settle("episode", Observation(Counter(), [running(5, EPISODE)], 1, 1000), 1000)
+    def test_an_identical_active_request_is_followed_instead_of_sent(self) -> None:
+        # An earlier attempt still runs in Lingarr, which would refuse a duplicate.
+        other = Request(10, "Completed", "Movie", "da", None, None)
+        seen = Observation(Counter(), [other, running(5, EPISODE)], 1, 100)
+        _, active = self.rows.send(EPISODE, EPISODE.subtitles[0], "da", 100, seen)
+        self.assertTrue(active)
         self.assertEqual(self.states(), {"episode": "running"})
         cancelled = Request(5, "Cancelled", "Episode", "da", running(5, EPISODE).source_file, None)
-        self.rows.settle("episode", Observation(Counter(), [cancelled], 0, 2000), 2000)
+        self.rows.settle(Observation(Counter(), [other, cancelled], 0, 1000), 1000)
         self.assertEqual(self.states(), {"episode": "failed"})
 
     def test_only_a_translation_by_lingarr_closes_the_breaker(self) -> None:

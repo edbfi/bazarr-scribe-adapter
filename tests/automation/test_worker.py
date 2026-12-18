@@ -647,23 +647,26 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.translations), 3)
         # Half-open: exactly one probe, which fails again and doubles the wait.
         await self.scan("translate", 1500)
-        self.assertEqual(len(self.translations), 4)
+        self.assertEqual(self.translations[3:], [(SOURCE, "da")])
         await self.scan("translate", 1700)
         self.assertEqual(len(self.translations), 4)
         self.run_job("da", "Failed", "All configured batch translation services failed.")
         await self.scan("translate", 1900)
         self.assertEqual(self.breaker(), "open")
+        # A failed probe costs no attempt. It waits past the next probe, which tries another target.
+        self.assertEqual(self.tracked()["da"], ("retry", 1))
         await self.scan("translate", 2499)
         self.assertEqual(len(self.translations), 4)
         await self.scan("translate", 2500)
-        self.assertEqual(len(self.translations), 5)
-        self.run_job("da", "Completed")
+        self.assertEqual(self.translations[4:], [(SOURCE, "en")])
+        self.run_job("en", "Completed")
         with self.assertLogs(lifecycle.logger, "INFO") as logs:
             await self.scan("translate", 2700)
         self.assertIn("translation backend recovered", "".join(logs.output))
         self.assertEqual(self.breaker(), "closed")
-        self.assertEqual([target for _, target in self.translations[5:]], ["en", "ur"])
-        self.assertNotIn("da", self.tracked())
+        self.assertEqual(self.translations[5:], [(SOURCE, "ur")])
+        await self.scan("translate", 3100)
+        self.assertEqual(self.translations[6:], [(SOURCE, "da")])
 
     async def test_unreachable_lingarr_counts_lost_jobs_as_backend_failures(self) -> None:
         self.indexed = ("tr",)

@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 PAGE = 50
 # Limit new remote jobs per pass, even on a large initial backlog.
 BATCH = 8
+KINDS: tuple[Kind, ...] = ("episode", "movie")
 
 
 async def run(config: Settings) -> None:
@@ -73,9 +74,8 @@ async def _lead(config: Settings) -> None:
             queue.initialize(db)
             lifecycle.initialize(db)
             _ = db.execute("PRAGMA busy_timeout=100")
-            kinds: tuple[Kind, ...] = ("episode", "movie")
             schedule: list[tuple[Instance, Kind]] = [
-                (instance, kind) for instance in config.instances for kind in kinds
+                (instance, kind) for instance in config.instances for kind in KINDS
             ]
             first = 0
             while True:
@@ -163,13 +163,14 @@ async def scan(worker: Worker, kind: Kind) -> None:
     if worker.config.mode != "dry-run":
         worker.queue.schedule(kind, wanted)
         await worker.observe()
-        # Settle tracked translations, even those that left Wanted, before planning new
-        # ones, so finished work frees its slot and a failing backend pauses this pass.
-        tracked = sorted(worker.lifecycle.outstanding(kind), key=lambda ref: ref.id)
-        for offset in range(0, len(tracked), PAGE):
-            for item in await worker.api.items(tracked[offset : offset + PAGE]):
-                worker.reconcile(item)
-        worker.lifecycle.settle(kind, worker.seen, time.time())
+        # Settle every tracked translation, even those that left Wanted, before planning
+        # new ones, so finished work frees its slot and a failing backend pauses this pass.
+        for tracked_kind in KINDS:
+            tracked = sorted(worker.lifecycle.outstanding(tracked_kind), key=lambda ref: ref.id)
+            for offset in range(0, len(tracked), PAGE):
+                for item in await worker.api.items(tracked[offset : offset + PAGE]):
+                    worker.reconcile(item)
+        worker.lifecycle.settle(worker.seen, time.time())
         worker.plan()
     count = attempts = 0
     for offset in range(0, len(wanted), PAGE):

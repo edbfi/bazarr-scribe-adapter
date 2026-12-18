@@ -234,7 +234,9 @@ class BazarrTests(unittest.IsolatedAsyncioTestCase):
             base_url="http://test/api/", transport=httpx.MockTransport(reply)
         ) as client:
             api = Bazarr(client)
-            self.assertEqual(dict(await api.translation_jobs()), {("tr", "da"): 2, ("tr", "en"): 1})
+            pairs, statuses = await api.translation_jobs()
+            self.assertEqual(dict(pairs), {("tr", "da"): 2, ("tr", "en"): 1})
+            self.assertEqual(dict(statuses), {"pending": 1, "running": 2})
             self.assertEqual(
                 await api.provider_status("whisperai"), ("ConnectionError", "in 4 minutes")
             )

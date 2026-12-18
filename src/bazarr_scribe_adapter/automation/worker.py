@@ -149,9 +149,10 @@ class Worker:
         name = self.instance.name
         at = time.time()
         jobs = None
+        queue = Counter[str]()
         requests, active = (None, None) if self.uses_lingarr else ((), 0)
         try:
-            jobs = await self.api.translation_jobs()
+            jobs, queue = await self.api.translation_jobs()
         except UNSENT:
             raise
         except (httpx.HTTPError, ValueError) as exc:
@@ -162,14 +163,14 @@ class Worker:
                 active = await self.lingarr.active()
             except (httpx.HTTPError, ValueError) as exc:
                 logger.warning("%s · cannot read Lingarr · %s", name, failure_summary(exc))
-        self.seen = Observation(jobs, requests, active, at)
+        self.seen = Observation(jobs, requests, active, at, queue)
 
     def plan(self) -> None:
         """Set this pass's translation capacity once finished work is reconciled."""
         seen = self.seen
-        # Without Lingarr's view, a new request could not be told apart from older ones
-        # and other work could not be counted. Translation waits for Lingarr.
-        unseen = seen.requests is None or seen.active is None
+        # Without both queues, a new request could not be told apart from older ones and
+        # other work could not be counted. Translation waits until both can be read.
+        unseen = seen.jobs is None or seen.requests is None or seen.active is None
         self.capacity = 0 if unseen else self.instance.max_translations - self.lifecycle.busy(seen)
 
     async def whisper_ready(self) -> bool:
@@ -250,8 +251,12 @@ class Worker:
                 return queued
             # A 204 acknowledges enqueue only. Persist before sending, even if the
             # connection is lost before we see the acknowledgement.
-            previous = self.lifecycle.send(item, source, target, now, self.seen.newest)
+            previous, active = self.lifecycle.send(item, source, target, now, self.seen)
             self.capacity -= 1
+            if active:
+                # An earlier request for it still runs in Lingarr. Follow that one.
+                logger.info("%s · %s translation still running in Lingarr", label, target)
+                continue
             queued += 1
             retry = f" · retry {previous.attempts + 1}" if previous else ""
             logger.info(

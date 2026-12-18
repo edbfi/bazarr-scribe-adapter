@@ -72,7 +72,7 @@ def pipeline_status(db: sqlite3.Connection, instances: Iterable[str]) -> dict[st
                 "state": breaker.state,
                 "failures": breaker.failures,
                 "reason": breaker.reason,
-                "next_probe": _time(breaker.ready_at) if breaker.state != "closed" else None,
+                "next_probe": _time(breaker.ready_at) if breaker.state == "open" else None,
             },
             "translations": dict(Counter(row.state for row in rows)),
             "tracked": [

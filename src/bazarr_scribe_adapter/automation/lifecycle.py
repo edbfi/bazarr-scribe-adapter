@@ -8,7 +8,7 @@ any of the three services leaves nothing stuck.
 
 import logging
 from collections import Counter
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, cast
 
 from bazarr_scribe_adapter.automation import backoff
@@ -132,6 +132,8 @@ class Observation:
     active: int | None
     # When the observation started. Later requests are not in it.
     at: float = 0
+    # Bazarr translation jobs of any origin by status, "pending" or "running".
+    queue: Counter[str] = field(default_factory=Counter[str])
 
     @property
     def newest(self) -> int:
@@ -204,17 +206,12 @@ class Lifecycle:
         ]
 
     def busy(self, seen: Observation) -> int:
-        """Translations queued or running for this instance, including others' in Lingarr."""
-        ours = [row for row in self.rows() if row.state in IN_FLIGHT]
-        # Lingarr's count includes ours once they run, and requests from anywhere else.
-        running = sum(
-            (request := self._match(row, seen)) is not None
-            and request.status in ("Pending", "InProgress")
-            for row in ours
-        )
-        lingarr = len(ours) + max((seen.active or 0) - running, 0)
-        # Bazarr's queue holds translations that have not reached Lingarr, ours or not.
-        return max(lingarr, (seen.jobs or Counter()).total())
+        """Translations queued or running for this instance, of any origin."""
+        ours = sum(row.state in IN_FLIGHT for row in self.rows())
+        # Waiting in Bazarr, plus running: Bazarr's running jobs are in Lingarr's active
+        # count, which also holds requests that did not come through Bazarr.
+        queue = seen.queue
+        return max(ours, queue["pending"] + max(seen.active or 0, queue["running"]))
 
     def extracting(self, ref: Ref) -> bool:
         """Whether Bazarr may still be extracting an embedded source for this item."""
@@ -228,14 +225,28 @@ class Lifecycle:
         )
 
     def send(
-        self, item: Item, source: Subtitle, target: str, now: float, baseline: int
-    ) -> Translation | None:
-        """Record a request before it is sent. Returns the previous row, if any."""
+        self, item: Item, source: Subtitle, target: str, now: float, seen: Observation
+    ) -> tuple[Translation | None, bool]:
+        """Record a request before it is sent.
+
+        Returns the previous row, if any, and whether an identical request is already
+        active in Lingarr. That one is followed instead, and nothing should be sent.
+        """
         previous = self.get(item.ref, target)
+        source_file = None if source.path is None else digest(source.path)
+        state: State = "queued"
+        # Lingarr requests up to the newest one observed belong to earlier attempts.
+        baseline = seen.newest
+        pending = Translation(
+            item.ref, target, source.language, source_file, state, 0, now, now, now, baseline, None
+        )
+        request = self._match(pending, seen)
+        if request is not None and request.status in ("Pending", "InProgress"):
+            state, baseline = "running", request.id - 1
         with self.db:
             _ = self.db.execute(
                 """
-                INSERT INTO translations VALUES (?,?,?,?,?,?,?,?,'queued',0,?,?,?,?,NULL)
+                INSERT INTO translations VALUES (?,?,?,?,?,?,?,?,?,0,?,?,?,?,NULL)
                 ON CONFLICT(instance, kind, media_id, language) DO UPDATE SET
                     video=excluded.video, source=excluded.source,
                     source_file=excluded.source_file, state=excluded.state,
@@ -250,14 +261,15 @@ class Lifecycle:
                     target,
                     digest(item.path),
                     source.language,
-                    None if source.path is None else digest(source.path),
+                    source_file,
+                    state,
                     now,
                     now,
                     now,
                     baseline,
                 ),
             )
-        return previous
+        return previous, state == "running"
 
     def restore(self, ref: Ref, language: str, previous: Translation | None) -> None:
         """Undo send() for a request that never reached Bazarr."""
@@ -355,8 +367,11 @@ class Lifecycle:
         if row is not None:
             self._retry(row, now, reason, count=True)
 
-    def settle(self, kind: Kind, seen: Observation, now: float) -> None:
-        """Advance this kind's in-flight rows from what Bazarr and Lingarr reported."""
+    def settle(self, seen: Observation, now: float) -> None:
+        """Advance in-flight rows from what Bazarr and Lingarr reported.
+
+        Bazarr's index must be reconciled first, so a finished job is not taken for a lost one.
+        """
         if seen.jobs is None:
             # Without Bazarr's queue a waiting job is indistinguishable from a lost one.
             return
@@ -373,13 +388,10 @@ class Lifecycle:
                 pair = row.pair if jobs[row.pair] > 0 else ANY_PAIR
                 if jobs[pair] > 0:
                     jobs[pair] -= 1
-            mine = row.ref.kind == kind
             if request is not None:
-                if mine:
-                    self._observed(row, request, now)
+                self._observed(row, request, now)
             elif row.state == "translated":
-                if mine:
-                    self._waiting_for_index(row, now)
+                self._waiting_for_index(row, now)
             else:
                 unmatched.append(row)
         # Bazarr runs its queue in order, so the jobs still queued are the newest requests.
@@ -390,7 +402,7 @@ class Lifecycle:
                     break
             else:
                 # Give Bazarr a moment before calling a request lost.
-                if row.ref.kind != kind or seen.at - row.sent_at < SETTLE_SECONDS:
+                if seen.at - row.sent_at < SETTLE_SECONDS:
                     continue
                 if seen.requests is None:
                     # Bazarr's job most likely failed against the same unreachable Lingarr.
@@ -443,10 +455,12 @@ class Lifecycle:
                 case "backend":
                     probe = self.breaker().state == "probing"
                     self.failure(now, SERVICES_FAILED)
+                    breaker = self.breaker()
                     # While other requests succeed, the generic error is this subtitle's.
-                    # A failed probe also backs off, so the next probe tries another target.
-                    isolated = self.breaker().state == "closed"
-                    self._retry(row, now, SERVICES_FAILED, count=isolated or probe)
+                    isolated = breaker.state == "closed"
+                    # A failed probe waits past the next one, which tries another target.
+                    wait = 2 * (breaker.ready_at - now) if probe else None
+                    self._retry(row, now, SERVICES_FAILED, count=isolated, wait=wait)
                 case "item":
                     self._retry(row, now, "failed in Lingarr", count=True)
 
@@ -454,13 +468,24 @@ class Lifecycle:
         if now - row.changed_at >= INDEX_SECONDS:
             self._retry(row, now, "translated but not indexed by Bazarr", count=True)
 
-    def _retry(self, row: Translation, now: float, reason: str, *, count: bool = False) -> None:
+    def _retry(
+        self,
+        row: Translation,
+        now: float,
+        reason: str,
+        *,
+        count: bool = False,
+        wait: float | None = None,
+    ) -> None:
         row = replace(row, attempts=row.attempts + count, changed_at=now)
         if row.attempts >= MAX_ATTEMPTS:
             self._fail(row, now, f"gave up after {row.attempts} attempts · {reason}")
             return
-        # Backend failures wait for the breaker, not for a per-item delay.
-        wait = backoff.delay(row.attempts, backoff.RETRY_BASE, backoff.RETRY_CAP) if count else 0
+        if wait is None:
+            # Backend failures wait for the breaker, not for a per-item delay.
+            wait = (
+                backoff.delay(row.attempts, backoff.RETRY_BASE, backoff.RETRY_CAP) if count else 0
+            )
         with self.db:
             self._write(replace(row, state="retry", ready_at=now + wait, reason=reason))
         logger.info(
@@ -469,7 +494,7 @@ class Lifecycle:
             row.ref.kind,
             row.ref.id,
             row.language,
-            f"in {round(wait / 60)}m" if count else "when the backend recovers",
+            f"in {round(wait / 60)}m" if wait else "when the backend recovers",
             reason,
         )
 

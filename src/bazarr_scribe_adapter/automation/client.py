@@ -127,9 +127,10 @@ class Bazarr:
         response = await self.client.patch("subtitles", params={"action": "translate"}, data=data)
         _accepted(response)
 
-    async def translation_jobs(self) -> Counter[tuple[str, str]]:
-        """Pending and running translation jobs by (source, target) language."""
+    async def translation_jobs(self) -> tuple[Counter[tuple[str, str]], Counter[str]]:
+        """Pending and running translation jobs by (source, target) language and by status."""
         counts = Counter[tuple[str, str]]()
+        statuses = Counter[str]()
         for row in models.rows((await self._get("system/jobs")).get("data")):
             name = row.get("job_name")
             status = row.get("status")
@@ -141,7 +142,10 @@ class Bazarr:
                 counts[match[1].lower(), match[2].lower()] += 1
             elif status == "running" and _EXTRACTION_JOB.match(name):
                 counts[ANY_PAIR] += 1
-        return counts
+            else:
+                continue
+            statuses[status] += 1
+        return counts, statuses
 
     async def provider_status(self, name: str) -> tuple[str, str] | None:
         """An enabled provider's throttle reason ("Good" when usable) and retry text."""
