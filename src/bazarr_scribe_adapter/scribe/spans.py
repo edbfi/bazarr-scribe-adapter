@@ -154,17 +154,22 @@ def retime(words: Sequence[Word], length: float) -> dict[int, tuple[float, float
     slice edges, at no more than ``MAX_RETIMED_WORD_SECONDS`` per word and centred on its
     stamps. A run qualifies only if it is stacked within one cluster window, every word
     reports a confident logprob and the silence fits it at ``MIN_RETIMED_WORD_SECONDS`` per
-    word. A slice may stack fewer words in total than one cluster fault, and must have
-    normally timed speech too. The caller must still pass the result through ``faults``:
-    retiming never relaxes the character-rate, cluster or long-word rules.
+    word. A slice may hold fewer zero-length words than one cluster fault, must have some
+    credible speech, and must not already break the cluster rule. The caller must still
+    pass the result through ``faults``: retiming never relaxes the character-rate,
+    cluster or long-word rules.
     """
-    runs = stacked(words)
-    total = sum(last - first + 1 for first, last in runs)
-    if total >= MAX_CLUSTER_WORDS or total == len(words):
+    if sum(map(_zero_length, words)) >= MAX_CLUSTER_WORDS or all(map(suspicious, words)):
+        return None
+    # The cluster rule of ``faults`` on the original stamps: spreading must not hide it.
+    if any(
+        later.start - earlier.start <= CLUSTER_WINDOW_SECONDS
+        for earlier, later in zip(words, words[MAX_CLUSTER_WORDS - 1 :], strict=False)
+    ):
         return None
     reach = list(itertools.accumulate((word.end for word in words), max))
     times: dict[int, tuple[float, float]] = {}
-    for first, last in runs:
+    for first, last in stacked(words):
         run = words[first : last + 1]
         count = len(run)
         if run[-1].start - run[0].start > CLUSTER_WINDOW_SECONDS or any(

@@ -151,19 +151,24 @@ class RetimeRuleTests(unittest.TestCase):
         shapes = {
             "one stack": ([timed, *stack("dur", 5.0, MAX_CLUSTER_WORDS - 1), tail], True),
             "one cluster": ([timed, *stack("dur", 5.0, MAX_CLUSTER_WORDS), tail], False),
-            # Two stacks around one timed word, half a second apart.
-            "split": (
-                [
-                    timed,
-                    *stack("dur", 5.0, 12),
-                    spoken("iki", 5.0, 5.2),
-                    *stack("dur", 5.5, 12),
-                    tail,
-                ],
+            # Short stacks that the detector allows still count toward the budget.
+            "short stacks": (
+                [timed, *stack("Ah!", 2.0, 8)]
+                + [
+                    w
+                    for t in (4, 8, 12)
+                    for w in [spoken("Ah!", t, t + 0.2), *stack("Ah!", t + 1, 7)]
+                ]
+                + [tail],
                 False,
             ),
-            # A stack with no normally timed speech beside it.
-            "alone": (stack("yok,", 6.0, MAX_CLUSTER_WORDS - 1), False),
+            # A stack beside a timed word is already a cluster fault before spreading.
+            "beside a cluster": (
+                [timed, *stack("Ah!", 6.0, 23), spoken("Ah!", 6.01, 6.2), tail],
+                False,
+            ),
+            # Speech beside the stack must be credible, not stretched or doubtful.
+            "doubtful speech": ([*stack("dur", 5.0, 8), spoken("bir", 9.0, 9.4, -2.0)], False),
         }
         for name, (words, expected) in shapes.items():
             with self.subTest(name):
@@ -222,7 +227,8 @@ class RetimedSliceTests(unittest.TestCase):
         starts = [w.start for w in dialogue]
         self.assertEqual(sorted(starts), starts)
         marks = [w for w in dialogue if w.text in "…-"]
-        self.assertAlmostEqual(marks[0].start, 5.72)
+        # Unspaced punctuation joins the word before it.
+        self.assertAlmostEqual(marks[0].start, 5.35)
         # Trailing punctuation takes the start of the run word before it.
         self.assertAlmostEqual(marks[-1].start, 7.94 - 2.22 / 12)
         # Sound captions keep their own timeline.
@@ -238,12 +244,13 @@ class RetimedSliceTests(unittest.TestCase):
             "language_code": "tur",
             "words": [
                 word("Haydi", 0.0, 0.4),
-                word(".", 0.4, 0.4),
+                # Scribe may stamp neighbouring punctuation with the stack.
+                word(".", 6.0, 6.0),
                 *({**word("dur", 6.0, 6.0), "logprob": -0.1} for _ in range(8)),
                 SPACE,
-                word("(", 10.0, 10.0),
-                word("artık", 10.0, 10.5),
-                word(")", 10.5, 10.5),
+                word("(", 6.0, 6.0),
+                word("artık", 12.0, 12.5),
+                word(")", 12.5, 12.5),
             ],
         }
         fixed = retimed(transcript, 0, round(LENGTH * RATE), PROFILE)
@@ -251,7 +258,7 @@ class RetimedSliceTests(unittest.TestCase):
         srt = render_srt(fixed, LENGTH, PROFILE)
         validate_srt(srt, LENGTH)
         self.assertIn("00:00:00,000 --> 00:00:00,500\nHaydi.\n", srt)
-        self.assertIn("00:00:10,000 --> 00:00:10,500\n(artık)\n", srt)
+        self.assertIn("00:00:12,000 --> 00:00:12,500\n(artık)\n", srt)
 
     def test_a_run_at_the_end_of_the_media_renders(self) -> None:
         ellipsis = {"type": "word", "text": "…", "start": 3.0, "end": 3.0}
@@ -275,7 +282,7 @@ class RetimedSliceTests(unittest.TestCase):
         # Long words spread at the fastest allowed rate still exceed 60 characters a second.
         rate = [spoken("a", 0.0, 0.5), *stack("abcdefghij", 1.0, 8), spoken("b", 1.5, 1.9)]
         # A word stretched past 20 s stays a fault after the run is spread.
-        long = [*stack("dur", 0.5, 8), spoken("yok,", 2.0, 25.0)]
+        long = [*stack("dur", 0.5, 8), spoken("yok,", 2.0, 25.0), spoken("bir", 26.0, 26.4)]
         for name, words in (("character rate", rate), ("long word", long)):
             with self.subTest(name):
                 fixed = retimed(response(tokens(words)), 0, 30 * RATE, PROFILE)
@@ -343,8 +350,8 @@ class RetimedSliceTests(unittest.TestCase):
         self.assertIsNone(retimed(response([word("Selam", 0.5, 1.0)]), 0, 10 * RATE, PROFILE))
 
 
-def word_texts(transcript: object) -> list[str]:
-    return [w.text for w in parsed(transcript, 60.0)]
+def word_texts(transcript: object, length: float = 60.0) -> list[str]:
+    return [w.text for w in parsed(transcript, length)]
 
 
 def write(directory: Path, name: str, body: object) -> Path:
@@ -383,3 +390,32 @@ class RebuildRetimeTests(unittest.TestCase):
         result = rebuild(original, [*saved, (first, end, good)], 60.0, PROFILE)
         self.assertIn("Selam", json.dumps(result))
         self.assertNotIn("dur,", json.dumps(result))
+
+    def test_retimed_slices_only_fill_windows_valid_slices_cannot(self) -> None:
+        loop = [word("hayır", 0, 0) for _ in range(9)]
+        original = {
+            "language_code": "tur",
+            "words": [
+                word("a", 98, 99),
+                *({**token, "start": 100, "end": 100} for token in loop),
+                word("b", 101.5, 102),
+                word("c", 128, 129),
+                *({**token, "start": 130, "end": 130} for token in loop),
+                word("d", 131.5, 132),
+            ],
+        }
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        small = [spoken("Haydi", 0.1, 0.4, -0.1), *stack("dur", 1.5, 8), spoken("git", 2.0, 2.3)]
+        stacked = write(directory, "stacked.json", response(tokens(small)))
+        head = write(directory, "head.json", response([word("bir", 0.5, 0.9)]))
+        rest = write(directory, "rest.json", response([word("iki", 0.2, 0.6)]))
+        middle = round(100.2 * RATE)
+        saved = [(99 * RATE, middle, head), (middle, round(101.4 * RATE), rest)]
+        # Newer full ladders: one spanning the first window, one for the second, one unused.
+        for first in (99, 129, 150):
+            saved += [(first * RATE, round((first + 2.4) * RATE), stacked)] * len(LADDER)
+        result = rebuild(original, saved, 200.0, PROFILE)
+        self.assertEqual(
+            word_texts(result, 200.0),
+            ["a", "bir", "iki", "b", "c", "Haydi", *["dur"] * 8, "git", "d"],
+        )

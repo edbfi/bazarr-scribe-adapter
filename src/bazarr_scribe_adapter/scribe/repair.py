@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Protocol, TypeGuard, cast
 from bazarr_scribe_adapter.scribe import pcm, pool
 from bazarr_scribe_adapter.scribe.errors import ScribeError
 from bazarr_scribe_adapter.scribe.provider import Params, Recorder, load_response, submit
+from bazarr_scribe_adapter.scribe.rendering import OPENING_PUNCTUATION
 from bazarr_scribe_adapter.scribe.spans import (
     TimingFault,
     Window,
@@ -88,11 +89,11 @@ def accept(
 def retimed(transcript: object, first: int, end: int, profile: Profile) -> dict[str, object] | None:
     """Return the slice response with its stacked runs retimed, or None if it has none.
 
-    Punctuation inside a run takes the start of the run word before it. Punctuation
-    before or after a run stays where it was unless the run now covers that instant, so
-    it keeps to its neighbouring word, token starts stay in order and no cue starts at
-    the slice end. The word after a run keeps the start the parser gave it, even if that
-    start was clamped to the run.
+    Punctuation between two spoken words joins the word it attaches to: the following
+    word once a token is spaced or opening, otherwise the preceding one. Punctuation after
+    a run that ends the slice stays with the run, so no cue starts at the slice end. The
+    word after a run keeps the start the parser gave it, even if that start was clamped
+    to the run.
     """
     length = (end - first) / pcm.SAMPLE_RATE
     try:
@@ -109,30 +110,31 @@ def retimed(transcript: object, first: int, end: int, profile: Profile) -> dict[
     def stamp(index: int, start: float, end: float) -> None:
         moved[index] = {**cast("Mapping[str, object]", tokens[index]), "start": start, "end": end}
 
+    def start_of(position: int) -> float:
+        # Before the first spoken word or after the last, the run's own edge.
+        position = min(max(position, 0), len(pairs) - 1)
+        return times[position][0] if position in times else pairs[position][1].start
+
+    positions = {index: position for position, (index, _) in enumerate(pairs)}
     dialogue = [(index, word) for index, word in parsed if not word.audio_event]
     for run_first, run_last in stacked(words):
+        for position in range(run_first, run_last + 1):
+            stamp(pairs[position][0], *times[position])
+        if run_last + 1 < len(pairs):
+            index, after = pairs[run_last + 1]
+            stamp(index, after.start, after.end)
         low = pairs[run_first - 1][0] if run_first else -1
         high = pairs[run_last + 1][0] if run_last + 1 < len(pairs) else len(tokens)
-        anchor = times[run_first][0]
-        position = run_first
+        position, forward = run_first - 1, False
         for index, word in dialogue:
             if not low < index < high:
                 continue
-            if position <= run_last and index == pairs[position][0]:
-                anchor, finish = times[position]
-                stamp(index, anchor, finish)
-                position += 1
-            elif position == run_first:
-                start = min(word.start, anchor)
-                stamp(index, start, start)
-            elif position > run_last and high < len(tokens):
-                start = max(word.start, anchor)
-                stamp(index, start, start)
-            else:
-                stamp(index, anchor, anchor)
-        if high < len(tokens):
-            after = pairs[run_last + 1][1]
-            stamp(high, after.start, after.end)
+            if index in positions:
+                position, forward = positions[index], False
+                continue
+            forward = forward or word.space_before or word.text[-1] in OPENING_PUNCTUATION
+            start = start_of(position + 1 if forward else position)
+            stamp(index, start, start)
     return {**transcript, "words": moved}
 
 
@@ -402,28 +404,37 @@ def _reach(
 
 
 def _cover(
-    pieces: Sequence[Piece], windows: Sequence[Window], duration: float
+    pieces: Sequence[Piece],
+    windows: Sequence[Window],
+    duration: float,
+    fallbacks: Sequence[Piece] = (),
 ) -> tuple[list[Piece], list[Window]]:
     """Choose non-overlapping pieces so that a contiguous run spans every window.
 
     Windows are taken in time order. After each one, every sample where a covering run can
     end is kept, because a run that ends later may already span the next window. A run may
     continue from there or a new one may start at or after it. Any covering choice is
-    valid; earlier listed pieces are tried first. Returns the chosen pieces and the windows
-    no run can span.
+    valid; earlier listed pieces are tried first. ``fallbacks`` join only for a window
+    that ``pieces`` alone cannot span. Returns the chosen pieces and the windows no run
+    can span.
     """
-    starts: defaultdict[int, list[Piece]] = defaultdict(list)
-    for piece in pieces:
-        starts[piece.first].append(piece)
+    tiers: list[tuple[list[Piece], defaultdict[int, list[Piece]]]] = []
+    for tier in (list(pieces), [*pieces, *fallbacks]) if fallbacks else (list(pieces),):
+        starts: defaultdict[int, list[Piece]] = defaultdict(list)
+        for piece in tier:
+            starts[piece.first].append(piece)
+        tiers.append((tier, starts))
     # Where the last run ends, and the pieces chosen to get there.
     ends: dict[int, list[Piece]] = {0: []}
     missing: list[Window] = []
     for window in sorted(windows, key=lambda item: item.left):
         need_first, need_end = _bounds(window, duration)
-        reached = _reach(ends, pieces, starts, need_first, need_end)
-        covered = {sample: chosen for sample, chosen in reached.items() if sample >= need_end}
-        if covered:
-            ends = covered
+        for tier, starts in tiers:
+            reached = _reach(ends, tier, starts, need_first, need_end)
+            covered = {sample: chosen for sample, chosen in reached.items() if sample >= need_end}
+            if covered:
+                ends = covered
+                break
         else:
             missing.append(window)
     return next(iter(ends.values())), missing
@@ -474,11 +485,8 @@ def rebuild(
             piece = _fallback(failed, first, end, profile, speech)
             if piece is not None:
                 fallbacks.append(piece)
-    chosen, missing = _cover(pieces, windows, duration)
-    # Retimed slices are a last resort: use them only where valid slices cannot cover.
-    if missing and fallbacks:
-        pieces.extend(fallbacks)
-        chosen, missing = _cover(pieces, windows, duration)
+    # Retimed slices are a last resort, only where valid slices cannot cover a window.
+    chosen, missing = _cover(pieces, windows, duration, fallbacks)
     if missing:
         raise TimingFault("Saved repairs do not cover every timing fault")
     for piece in pieces:
