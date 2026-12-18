@@ -73,7 +73,7 @@ def _sources(item: Instance) -> str:
     scope = item.sources
     if isinstance(scope, str):
         return "All audio languages"
-    return ", ".join(scope) or "Transcription languages"
+    return ", ".join(scope) or "Enabled transcription languages"
 
 
 def _changes(old: Settings, new: Settings) -> list[Change]:

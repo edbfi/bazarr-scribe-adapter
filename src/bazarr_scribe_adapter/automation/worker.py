@@ -181,6 +181,11 @@ class Worker:
         if language not in item.missing:
             logger.debug("%s · Bazarr does not request %s source subtitles", label, language)
             return 0
+        scope = self.sources()
+        if language not in self.targets(item) and scope is not None and language not in scope:
+            # The transcript would neither fill a target nor feed a translation.
+            logger.debug("%s · %s is neither a target nor a translation source", label, language)
+            return 0
         if self.config.mode == "dry-run":
             logger.debug("%s · would seek %s transcription after grace", label, language)
             self.planned["transcribe", language] += 1

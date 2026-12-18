@@ -240,6 +240,11 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         await self.scan("translate")
         self.assertEqual(self.translations, [(SOURCE, "da")])
 
+    async def test_no_paid_transcription_outside_targets_and_sources(self) -> None:
+        self.sources = ("ar",)
+        await self.scan("automatic")
+        self.assertEqual(self.searches, 0)
+
     async def test_translation_sources_default_to_transcription_languages(self) -> None:
         self.audio = ("en",)
         self.missing = ("da",)

@@ -63,7 +63,7 @@ async def _lead(config: Settings) -> None:
         if (
             "SCRIBE_LANGUAGES" not in os.environ
             and config.languages is None
-            and (config.mode == "automatic" or any(not i.sources for i in config.instances))
+            and (config.mode != "translate" or any(not i.sources for i in config.instances))
         ):
             logger.warning(
                 "Default languages enabled · set SCRIBE_LANGUAGES to restrict transcription "
