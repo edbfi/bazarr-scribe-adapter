@@ -672,6 +672,36 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         # Recovery releases the targets the outage held back.
         self.assertEqual(self.translations[5:], [(SOURCE, "da"), (SOURCE, "ur")])
 
+    async def test_probes_take_turns_so_two_failing_targets_cannot_hold_the_breaker(self) -> None:
+        self.indexed = ("tr",)
+        self.missing = ("da", "en", "ur")
+        self.targets = ()
+        await self.scan("translate", 1000)
+        error = "All configured batch translation services failed."
+        for target in ("da", "en", "ur"):
+            self.run_job(target, "Failed", error)
+        await self.scan("translate", 1200)
+        # Danish and English fail whatever the backend's state. Urdu would succeed.
+        for at, target in ((1500, "da"), (2500, "en")):
+            await self.scan("translate", at)
+            self.assertEqual(self.translations[-1], (SOURCE, target))
+            self.run_job(target, "Failed", error)
+            await self.scan("translate", at + 200)
+        await self.scan("translate", 5000)
+        self.assertEqual(self.translations[-1], (SOURCE, "ur"))
+        self.run_job("ur", "Completed")
+        await self.scan("translate", 5200)
+        self.assertEqual(self.breaker(), "closed")
+
+    async def test_a_finished_translation_is_forgotten_in_the_pass_that_settles_it(self) -> None:
+        self.indexed = ("tr",)
+        self.missing = ("da",)
+        await self.scan("translate", 1000)
+        # Bazarr indexes it, so the item leaves Wanted.
+        self.run_job("da", "Completed")
+        await self.scan("translate", 1200)
+        self.assertEqual(self.tracked(), {})
+
     async def test_unreachable_lingarr_counts_lost_jobs_as_backend_failures(self) -> None:
         self.indexed = ("tr",)
         self.missing = ("da", "en", "ur")
@@ -684,7 +714,10 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             await self.scan("translate", 1200)
         self.assertIn("cannot read Lingarr · ConnectError", "".join(logs.output))
         self.assertEqual(self.breaker(), "open")
-        self.assertEqual(set(self.tracked().values()), {("retry", 0)})
+        # Two failures cost an attempt before the third opened the breaker.
+        self.assertEqual(
+            sorted(self.tracked().values()), [("retry", 0), ("retry", 1), ("retry", 1)]
+        )
 
     async def test_jobs_lost_in_a_bazarr_restart_are_requested_again(self) -> None:
         self.indexed = ("tr",)
@@ -781,7 +814,12 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             report["main"],
             {
-                "breaker": {"state": "closed", "failures": 0, "reason": None, "next_probe": None},
+                "breaker": {
+                    "state": "closed",
+                    "failures": 2,
+                    "reason": "lost before reaching Lingarr",
+                    "next_probe": None,
+                },
                 "translations": {"retry": 2},
                 "tracked": [
                     {
@@ -792,7 +830,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                         "attempts": 1,
                         "since": "1970-01-01T00:20:00+00:00",
                         "next_retry": "1970-01-01T00:25:00+00:00",
-                        "reason": "no longer queued in Bazarr",
+                        "reason": "lost before reaching Lingarr",
                     }
                     for target in ("da", "en")
                 ],
@@ -898,7 +936,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         await self.scan("translate", 2900)
         with closing(jobs.connect()) as db:
             # A probe of that movie was admitted but never reached Lingarr.
-            self.assertTrue(lifecycle.Lifecycle(db, INSTANCE.name).admit(5000, "movie:9:da"))
+            self.assertTrue(lifecycle.Lifecycle(db, INSTANCE.name).admit(5000))
         await self.scan("translate", 5000 + 900)
         self.assertEqual(len(self.translations), 3)
 

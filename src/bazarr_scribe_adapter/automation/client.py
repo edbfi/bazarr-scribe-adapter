@@ -187,7 +187,10 @@ class Bazarr:
         try:
             address = httpx.URL(url.strip().rstrip("/"))
         except httpx.InvalidURL:
-            raise ValueError("invalid Bazarr Lingarr URL") from None
+            address = None
+        if address is None:
+            # Raised outside the handler, so no exception context keeps the URL text.
+            raise ValueError("invalid Bazarr Lingarr URL")
         token = token.strip()
         if (
             address.scheme not in ("http", "https")

@@ -258,6 +258,11 @@ class BazarrTests(unittest.IsolatedAsyncioTestCase):
                 settings |= {"translator_type": "lingarr", "lingarr_url": url}
                 with self.subTest(url=url), self.assertRaises(ValueError):
                     _ = await api.translator()
+            # Neither does an address httpx cannot parse.
+            settings["lingarr_url"] = "http://lingarr:secret"
+            with self.assertRaises(ValueError) as caught:
+                _ = await api.translator()
+            self.assertIsNone(caught.exception.__context__)
             # A body that does not decode stays out of the error.
             garbled = True
             with self.assertRaises(ValueError) as caught:

@@ -25,6 +25,10 @@ logger = logging.getLogger(__name__)
 
 type State = Literal["queued", "running", "translated", "retry", "failed"]
 SERVICES_FAILED = "all Lingarr services failed"
+UNREACHABLE = "lost while Lingarr was unreachable"
+LOST = "lost before reaching Lingarr"
+# Failures that may be the backend's rather than the subtitle's. They feed the breaker.
+BACKEND = (SERVICES_FAILED, UNREACHABLE, LOST)
 # Bazarr renames a running embedded translation while it extracts, so its pair is unknown.
 ANY_PAIR = ("*", "*")
 # Requested from Bazarr and not yet finished in Lingarr.
@@ -459,12 +463,9 @@ class Lifecycle:
                 # Give Bazarr a moment before calling a request lost.
                 if seen.at - row.sent_at < SETTLE_SECONDS:
                     continue
-                if seen.requests is None:
-                    # Bazarr's job most likely failed against the same unreachable Lingarr.
-                    self._retry(row, now, "lost while Lingarr was unreachable")
-                    self.failure(now, "Lingarr unreachable")
-                else:
-                    self._retry(row, now, "no longer queued in Bazarr", count=True)
+                # Bazarr lost the job, or it failed before Lingarr recorded it: against an
+                # unreachable Lingarr, or one Bazarr cannot reach although the adapter can.
+                self._backend(row, now, UNREACHABLE if seen.requests is None else LOST)
 
     def _match(self, row: Translation, seen: Observation) -> Request | None:
         if row.source_file is None:
@@ -508,25 +509,29 @@ class Lifecycle:
                 case "permanent":
                     self._fail(row, now, "no Lingarr service supports this language pair")
                 case "backend":
-                    before = self.breaker()
-                    target = key(row.ref, row.language)
-                    probe = before.state == "probing"
-                    self.failure(now, SERVICES_FAILED)
-                    breaker = self.breaker()
-                    if probe:
-                        # The next probe prefers another target. It costs no attempt.
-                        self._save(replace(breaker, probe=target))
-                    # While other requests succeed, the generic error is this subtitle's. A
-                    # target probed again because no other could, once probes are hourly,
-                    # pays an attempt, so a subtitle that alone fails cannot probe forever.
-                    count = breaker.state == "closed" or (
-                        probe
-                        and before.probe == target
-                        and backoff.capped(breaker.opens, backoff.PROBE_BASE, backoff.PROBE_CAP)
-                    )
-                    self._retry(row, now, SERVICES_FAILED, count=count)
+                    self._backend(row, now, SERVICES_FAILED)
                 case "item":
                     self._retry(row, now, "failed in Lingarr", count=True)
+
+    def _backend(self, row: Translation, now: float, reason: str) -> None:
+        """Retry after a failure that may be the backend's, and count it for the breaker."""
+        before = self.breaker()
+        target = key(row.ref, row.language)
+        probe = before.state == "probing"
+        self.failure(now, reason)
+        breaker = self.breaker()
+        if probe:
+            # A failed probe costs no attempt.
+            self._save(replace(breaker, probe=target))
+        # While other requests succeed, the failure is this subtitle's. A target probed
+        # again because no other could, once probes are hourly, pays an attempt, so a
+        # subtitle that alone fails cannot probe forever.
+        count = breaker.state == "closed" or (
+            probe
+            and before.probe == target
+            and backoff.capped(breaker.opens, backoff.PROBE_BASE, backoff.PROBE_CAP)
+        )
+        self._retry(row, now, reason, count=count)
 
     def _waiting_for_index(self, row: Translation, now: float) -> None:
         if now - row.changed_at >= INDEX_SECONDS:
@@ -619,17 +624,18 @@ class Lifecycle:
             with self.db:
                 _ = self.db.execute(
                     "UPDATE translations SET ready_at=0 WHERE instance=? AND state='retry' "
-                    + "AND reason=?",
-                    (self.instance, SERVICES_FAILED),
+                    + f"AND reason IN ({','.join('?' * len(BACKEND))})",
+                    (self.instance, *BACKEND),
                 )
         if breaker != CLOSED:
             self._save(CLOSED)
 
-    def admit(self, now: float, target: str | None = None) -> bool | None:
+    def admit(self, now: float, row: Translation | None = None) -> bool | None:
         """Whether a translation may be sent now. When half-open, admits one probe.
 
-        Returns None for the target of the last failed probe while the breaker would
-        probe: the caller tries other targets first and this one only if none probed.
+        Returns None for a target that already failed in a way the backend may have caused,
+        while the breaker would probe: the caller probes with any other target first, and
+        otherwise with the one that failed longest ago, so every target takes its turn.
         """
         breaker = self.breaker()
         if breaker.state == "closed":
@@ -640,7 +646,7 @@ class Lifecycle:
             # A probe or an earlier request is still queued or running. Its outcome decides,
             # unless Lingarr has reported it running for hours. It still takes a slot.
             return False
-        if target is not None and target == breaker.probe:
+        if row is not None and row.reason in BACKEND:
             return None
         # The cooldown has expired, or the probe ended without a verdict. One real request
         # is the only probe that covers every backend, and it fails fast while one is down.

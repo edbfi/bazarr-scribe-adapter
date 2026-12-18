@@ -159,7 +159,7 @@ class LifecycleTests(unittest.TestCase):
     def test_the_next_probe_prefers_another_target(self) -> None:
         for _ in range(lifecycle.BREAKER_THRESHOLD):
             self.rows.failure(0, "down")
-        self.assertTrue(self.rows.admit(10_000, "episode:7:da"))
+        self.assertTrue(self.rows.admit(10_000))
         self.send(EPISODE, 10_000)
         source = running(1, EPISODE).source_file
         failed = Request(
@@ -168,8 +168,8 @@ class LifecycleTests(unittest.TestCase):
         self.rows.settle(Observation(Counter(), [failed], 0, 20_000), 20_000)
         # The probe failed on this target. It costs no attempt.
         self.assertEqual([(r.state, r.attempts) for r in self.rows.rows()], [("retry", 0)])
-        self.assertIsNone(self.rows.admit(30_000, "episode:7:da"))
-        self.assertTrue(self.rows.admit(30_000, "movie:9:da"))
+        self.assertIsNone(self.rows.admit(30_000, self.rows.get(EPISODE.ref, "da")))
+        self.assertTrue(self.rows.admit(30_000, self.rows.get(MOVIE.ref, "da")))
         # A new attempt no longer reports the old fault.
         self.send(EPISODE, 30_000)
         self.assertEqual([r.reason for r in self.rows.rows()], [None])
@@ -182,7 +182,7 @@ class LifecycleTests(unittest.TestCase):
         for request_id in range(1, 30):
             item = (EPISODE, MOVIE)[request_id % 2]
             now = self.rows.breaker().ready_at + 1
-            self.assertTrue(self.rows.admit(now, lifecycle.key(item.ref, "da")))
+            self.assertTrue(self.rows.admit(now))
             self.send(item, now)
             failed = replace(running(request_id, item), status="Failed", error=error)
             self.rows.settle(Observation(Counter(), [failed], 0, now + 1), now + 1)

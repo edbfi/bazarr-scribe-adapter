@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 import httpx
 
-from bazarr_scribe_adapter.automation.lifecycle import Lifecycle, Observation, due, key
+from bazarr_scribe_adapter.automation.lifecycle import Lifecycle, Observation, due
 from bazarr_scribe_adapter.automation.queue import Queue
 from bazarr_scribe_adapter.profiles import (
     configured_languages,
@@ -116,8 +116,9 @@ class Worker:
     seen: Observation = field(init=False, default=Observation(None, None, None))
     # Translations this pass may still send under the instance's concurrency cap.
     capacity: int = field(init=False, default=0)
-    # The last failed probe's target, tried only if no other target probed this pass.
-    fallback: tuple[Item, Subtitle, str] | None = field(init=False, default=None)
+    # The target whose backend failure is oldest, probed only if no other target probed
+    # this pass, with when that failure happened.
+    fallback: tuple[Item, Subtitle, str, float] | None = field(init=False, default=None)
     # Whether Bazarr offers whisperai now. Checked once per pass.
     whisper: bool | None = field(init=False, default=None)
 
@@ -254,7 +255,8 @@ class Worker:
             remaining = 1
         queued = 0
         for target in targets:
-            if target == source.language or not due(self.lifecycle.get(ref, target), now):
+            row = self.lifecycle.get(ref, target)
+            if target == source.language or not due(row, now):
                 continue
             # Even with no room to send, track what Lingarr is already doing.
             if self.lifecycle.follow(item, source, target, now, self.seen):
@@ -263,10 +265,12 @@ class Worker:
                 continue
             if queued >= remaining or self.capacity <= 0:
                 continue
-            admitted = self.lifecycle.admit(now, key(ref, target))
+            admitted = self.lifecycle.admit(now, row)
             if admitted is None:
-                # The last probe failed on this target. Probe another one first.
-                self.fallback = self.fallback or (item, source, target)
+                # It failed with the backend before. Probe another target first.
+                assert row is not None
+                if self.fallback is None or row.changed_at < self.fallback[3]:
+                    self.fallback = (item, source, target, row.changed_at)
                 continue
             if not admitted:
                 continue
@@ -275,11 +279,11 @@ class Worker:
         return queued
 
     async def probe_fallback(self) -> None:
-        """Probe with the last failed probe's target when no other target could."""
+        """Probe with the oldest backend failure's target when no other target could."""
         if self.fallback is None or self.capacity <= 0:
             return
         now = time.time()
-        item, source, target = self.fallback
+        item, source, target, _ = self.fallback
         breaker = self.lifecycle.breaker()
         # The other media kind's scan probes its own due target first. A due row that no
         # scan can send, such as one for media removed from Bazarr, holds the probe for at

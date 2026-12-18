@@ -84,7 +84,7 @@ through Bazarr again, and Bazarr ignores a request that matches one it has queue
 | Observation | Action |
 | --- | --- |
 | Queued in Bazarr or running in Lingarr | Wait |
-| Gone from Bazarr's queue, for example after a restart, and not indexed | Retry with backoff |
+| Gone from Bazarr's queue before Lingarr recorded it, for example after a restart | Retry, and count it as a backend failure |
 | Lingarr finished, but Bazarr lost the result | Retry. Lingarr reuses its stored translation |
 | Lingarr failed or was interrupted by a restart | Retry with backoff |
 | All Lingarr services failed, or Lingarr is unreachable | Pause translation for the instance |
@@ -93,11 +93,13 @@ through Bazarr again, and Bazarr ignores a request that matches one it has queue
 Retries wait 5 minutes, then double up to 6 hours, with jitter. After 8 failures of its
 own, a target stops and is reported. Three backend failures in a row pause translation
 for the whole instance. After 5 minutes, then up to an hour between probes, the worker
-sends one request. When a translation succeeds, translation resumes. Failed probes cost
-no retry, so an outage leaves targets intact. Only a target probed again because no other
-could, once probes are hourly, pays one, so a subtitle that alone keeps failing every
-service still stops after 8. A Bazarr or Lingarr restart costs each target in flight one
-retry. Settled targets of media removed from Bazarr are forgotten.
+sends one request. When a translation succeeds, translation resumes. Probes take turns,
+starting with the target that failed longest ago. Failed probes cost no retry while other
+targets can take the next turn. A target probed again because no other could pays one
+once probes are hourly, so a subtitle that alone keeps failing every service stops after
+8. So does a sole good target in an outage longer than about half a day. Jobs that Bazarr
+loses before Lingarr records them also count as backend failures. Settled targets of
+media removed from Bazarr are forgotten.
 
 At most `max_translations` translations are queued or running at once per instance.
 The count includes requests Lingarr is running for anyone else. Bazarr runs only a few

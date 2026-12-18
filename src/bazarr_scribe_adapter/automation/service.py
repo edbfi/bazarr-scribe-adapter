@@ -19,7 +19,7 @@ from bazarr_scribe_adapter.settings import STATE_DIR
 from bazarr_scribe_adapter.storage.jobs import connect
 
 if TYPE_CHECKING:
-    from bazarr_scribe_adapter.automation.models import Kind, Ref
+    from bazarr_scribe_adapter.automation.models import Item, Kind, Ref
     from bazarr_scribe_adapter.settings import Instance, Settings
 
 logger = logging.getLogger(__name__)
@@ -171,14 +171,21 @@ async def scan(worker: Worker, kind: Kind) -> None:
         await worker.observe()
         # Settle every tracked translation, even those that left Wanted, before planning
         # new ones, so finished work frees its slot and a failing backend pauses this pass.
+        settled: list[Item] = []
+        gone: set[Ref] = set()
         for tracked_kind in KINDS:
             tracked = sorted(worker.lifecycle.outstanding(tracked_kind), key=lambda ref: ref.id)
             for offset in range(0, len(tracked), PAGE):
-                items, gone = await worker.api.lookup(tracked[offset : offset + PAGE])
-                for item in items:
-                    worker.reconcile(item)
-                worker.lifecycle.prune(gone)
+                items, missing = await worker.api.lookup(tracked[offset : offset + PAGE])
+                settled += items
+                gone |= missing
+        for item in settled:
+            worker.reconcile(item)
         worker.lifecycle.settle(worker.seen, time.time())
+        # Rows Lingarr had a request for settle only now. Forget what is done this pass.
+        for item in settled:
+            worker.reconcile(item)
+        worker.lifecycle.prune(gone)
         worker.plan()
     count = attempts = 0
     for offset in range(0, len(wanted), PAGE):
