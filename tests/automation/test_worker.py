@@ -639,8 +639,10 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             await self.scan("translate", 1200)
         self.assertIn("translations paused · next probe in 5m", "".join(logs.output))
         self.assertEqual(self.breaker(), "open")
-        # The outage is the backend's, not the items'. None of them used an attempt.
-        self.assertEqual(set(self.tracked().values()), {("retry", 0)})
+        # Failures count against an item only until they show a backend outage.
+        self.assertEqual(
+            self.tracked(), {"da": ("retry", 1), "en": ("retry", 1), "ur": ("retry", 0)}
+        )
         await self.scan("translate", 1499)
         self.assertEqual(len(self.translations), 3)
         # Half-open: exactly one probe, which fails again and doubles the wait.

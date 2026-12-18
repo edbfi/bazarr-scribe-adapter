@@ -82,10 +82,15 @@ async def _lead(config: Settings) -> None:
             while True:
                 # The next available grant goes to the queue after the last
                 # recipient, even if several intervening passes found it busy.
+                granted = False
                 for index in range(first, first + len(schedule)):
                     instance, kind = schedule[index % len(schedule)]
                     if await _scan(config, instance, kind, db):
                         first = (index + 1) % len(schedule)
+                        granted = True
+                if not granted:
+                    # Translation slots go to whichever queue scans first. Take turns.
+                    first = (first + 1) % len(schedule)
                 await asyncio.sleep(config.interval_seconds)
 
 

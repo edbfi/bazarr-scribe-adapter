@@ -147,8 +147,9 @@ class Worker:
     async def observe(self) -> None:
         """Read Bazarr's queue and Lingarr's requests before planning translations."""
         name = self.instance.name
-        jobs = active = None
-        requests = None if self.uses_lingarr else ()
+        at = time.time()
+        jobs = None
+        requests, active = (None, None) if self.uses_lingarr else ((), 0)
         try:
             jobs = await self.api.translation_jobs()
         except UNSENT:
@@ -157,12 +158,17 @@ class Worker:
             logger.warning("%s · cannot read Bazarr jobs · %s", name, failure_summary(exc))
         if self.lingarr is not None:
             try:
-                requests, active = await self.lingarr.recent(), await self.lingarr.active()
+                requests = await self.lingarr.recent()
+                active = await self.lingarr.active()
             except (httpx.HTTPError, ValueError) as exc:
-                requests = None
                 logger.warning("%s · cannot read Lingarr · %s", name, failure_summary(exc))
-        self.seen = Observation(jobs, requests, active)
-        self.capacity = self.instance.max_translations - self.lifecycle.busy(self.seen)
+        self.seen = Observation(jobs, requests, active, at)
+        # Without Lingarr's view, a new request could not be told apart from older ones
+        # and other work could not be counted. Translation waits for Lingarr.
+        unseen = requests is None or active is None
+        self.capacity = (
+            0 if unseen else self.instance.max_translations - self.lifecycle.busy(self.seen)
+        )
 
     async def whisper_ready(self) -> bool:
         """Wait out a whisperai throttle in Bazarr instead of searching into it."""
@@ -196,7 +202,7 @@ class Worker:
         if self.config.mode != "dry-run":
             for language in self.queue.reconcile(item):
                 logger.info("%s · indexed %s", self.label(item.ref), language)
-            for language in self.lifecycle.reconcile(item):
+            for language in self.lifecycle.reconcile(item, self.seen):
                 logger.info("%s · indexed %s translation", self.label(item.ref), language)
         item = self.resolved(item)
         if self.config.mode != "dry-run" and (item.audio or not item.untagged):

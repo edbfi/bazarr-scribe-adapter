@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, cast
 import httpx
 
 from bazarr_scribe_adapter.automation import models
+from bazarr_scribe_adapter.automation.lifecycle import ANY_PAIR
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -18,6 +19,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 # Bazarr names translation jobs after their language pair only, in upper case.
 _TRANSLATION_JOB = re.compile(r"(?:Translating|Extracting and translating) from (\S+) to (\S+)")
+# While it runs, an embedded translation is renamed after its extraction instead.
+_EXTRACTION_JOB = re.compile(r"Extracting embedded subtitles for |Extracted ")
 
 
 @dataclass(frozen=True)
@@ -132,9 +135,12 @@ class Bazarr:
             status = row.get("status")
             if not isinstance(name, str) or not isinstance(status, str):
                 raise ValueError("invalid Bazarr job")
-            match = _TRANSLATION_JOB.match(name)
-            if match and status in ("pending", "running"):
+            if status not in ("pending", "running"):
+                continue
+            if match := _TRANSLATION_JOB.match(name):
                 counts[match[1].lower(), match[2].lower()] += 1
+            elif status == "running" and _EXTRACTION_JOB.match(name):
+                counts[ANY_PAIR] += 1
         return counts
 
     async def provider_status(self, name: str) -> tuple[str, str] | None:
