@@ -54,6 +54,13 @@ def parse_words(transcript: object, duration_seconds: float, profile: Profile) -
 
 def parse_tokens(transcript: object, duration_seconds: float, profile: Profile) -> list[Word]:
     """Parse timed tokens. A repair slice of silence may legitimately contain none."""
+    return [word for _, word in parse_indexed(transcript, duration_seconds, profile)]
+
+
+def parse_indexed(
+    transcript: object, duration_seconds: float, profile: Profile
+) -> list[tuple[int, Word]]:
+    """Parse timed tokens, each with its index in the response's token list."""
     if not _is_mapping(transcript):
         raise ScribeError("ElevenLabs returned an invalid word list")
     tokens = transcript.get("words")
@@ -66,10 +73,10 @@ def parse_tokens(transcript: object, duration_seconds: float, profile: Profile) 
             if not isinstance(language, str) or not profile.accepts_language(language):
                 raise ScribeError("ElevenLabs returned an unexpected transcript language")
 
-    words: list[Word] = []
+    words: list[tuple[int, Word]] = []
     previous_dialogue_start = 0.0
     pending_space = False
-    for token in tokens:
+    for index, token in enumerate(tokens):
         if not _is_mapping(token):
             raise ScribeError("ElevenLabs returned an invalid transcript token")
         token_type = token.get("type")
@@ -122,13 +129,16 @@ def parse_tokens(transcript: object, duration_seconds: float, profile: Profile) 
         logprob = token.get("logprob")
         explicit_space = pending_space or raw_text[:1].isspace()
         words.append(
-            Word(
-                text,
-                start,
-                end,
-                explicit_space,
-                audio_event,
-                _seconds(logprob) if logprob is not None else None,
+            (
+                index,
+                Word(
+                    text,
+                    start,
+                    end,
+                    explicit_space,
+                    audio_event,
+                    _seconds(logprob) if logprob is not None else None,
+                ),
             )
         )
         if not audio_event:

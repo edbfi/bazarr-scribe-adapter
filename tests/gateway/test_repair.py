@@ -43,9 +43,22 @@ GOOD = {
         {"type": "word", "text": "dedim.", "start": 1.05, "end": 1.4},
     ],
 }
+# As many stacked words as a cluster fault: a loop, never retimed.
 LOOP = {
     "language_code": "tur",
-    "words": [{"type": "word", "text": "hayır", "start": 0.4, "end": 0.4} for _ in range(9)],
+    "words": [{"type": "word", "text": "hayır", "start": 0.4, "end": 0.4} for _ in range(24)],
+}
+# A short, confident run stacked on one instant between clean words: kept, with spread timing.
+STACKED = {
+    "language_code": "tur",
+    "words": [
+        {"type": "word", "text": "Hayır", "start": 0.2, "end": 0.5},
+        *(
+            {"type": "word", "text": "hayır,", "start": 1.5, "end": 1.5, "logprob": -0.1}
+            for _ in range(8)
+        ),
+        {"type": "word", "text": "dedim.", "start": 2.0, "end": 2.4},
+    ],
 }
 THROTTLED = httpx.Response(429, json={"detail": {"code": "rate_limit_exceeded"}})
 
@@ -134,6 +147,38 @@ class RepairTests(GatewayCase):
         self.assertEqual(
             self.ladder(), [("scribe_v3", None), ("scribe_v3", "0.2"), ("scribe_v2", None)]
         )
+
+    def test_stacked_words_are_kept_only_after_every_rung_fails(self) -> None:
+        jobs.arm(VIDEO, 30)
+        self.answers = [httpx.Response(200, json=STACKED) for _ in range(3)]
+        response = self.asr(AUDIO)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(self.ladder()), 3)
+        self.assertIn("00:00:08,000 --> 00:00:12,000\nburaya. Hayır hayır, hayır,", response.text)
+        self.assertEqual(response.text.count("hayır,"), 8)
+
+    def test_stacked_words_need_the_other_model_to_agree(self) -> None:
+        jobs.arm(VIDEO, 30)
+        # scribe_v2 hears the same words around a different one, so neither v3 rung may
+        # respace its repeats.
+        heard = cast("list[dict[str, object]]", STACKED["words"])
+        other = {
+            **STACKED,
+            "words": [heard[0], *({**w, "text": "Of!"} for w in heard[1:-1]), heard[-1]],
+        }
+        self.answers = [httpx.Response(200, json=STACKED) for _ in range(2)]
+        self.answers.append(httpx.Response(200, json=other))
+        self.assertEqual(self.asr(AUDIO).status_code, 502)
+        self.assertEqual(len(self.ladder()), 3)
+
+    def test_a_valid_later_rung_wins_over_stacked_words(self) -> None:
+        jobs.arm(VIDEO, 30)
+        self.answers = [httpx.Response(200, json=STACKED) for _ in range(2)]
+        self.answers.append(httpx.Response(200, json=GOOD))
+        response = self.asr(AUDIO)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("Hayır dedim.", response.text)
+        self.assertNotIn("hayır,", response.text)
 
     def test_caps_block_before_any_repair_request(self) -> None:
         jobs.arm(VIDEO, 30)

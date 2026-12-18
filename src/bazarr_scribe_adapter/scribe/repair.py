@@ -14,18 +14,23 @@ from typing import TYPE_CHECKING, Protocol, TypeGuard, cast
 from bazarr_scribe_adapter.scribe import pcm, pool
 from bazarr_scribe_adapter.scribe.errors import ScribeError
 from bazarr_scribe_adapter.scribe.provider import Params, Recorder, load_response, submit
+from bazarr_scribe_adapter.scribe.rendering import OPENING_PUNCTUATION
 from bazarr_scribe_adapter.scribe.spans import (
     TimingFault,
     Window,
+    agree,
     faults,
     plan,
+    retime,
+    speaks,
     spoken,
+    stacked,
     suspicious,
 )
-from bazarr_scribe_adapter.scribe.transcript import parse_tokens, parse_words
+from bazarr_scribe_adapter.scribe.transcript import parse_indexed, parse_tokens, parse_words
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
     from pathlib import Path
     from typing import BinaryIO
 
@@ -80,6 +85,60 @@ def accept(
     # The parser clamps late words to the slice end. They do not count as speech in it.
     length = (end - first) / pcm.SAMPLE_RATE
     return not faults(words) and (not speech or any(w.start < length for w in words))
+
+
+def retimed(transcript: object, first: int, end: int, profile: Profile) -> dict[str, object] | None:
+    """Return the slice response with its stacked runs retimed, or None if it has none.
+
+    Punctuation between two spoken words joins the word it attaches to: the following
+    word once a token is spaced or opening, otherwise the preceding one. Punctuation after
+    a run that ends the slice stays with the run, so no cue starts at the slice end. The
+    word after a run keeps the start the parser gave it, even if that start was clamped
+    to the run.
+    """
+    length = (end - first) / pcm.SAMPLE_RATE
+    try:
+        parsed = parse_indexed(transcript, length, profile)
+    except ScribeError:
+        return None
+    pairs = [(index, word) for index, word in parsed if speaks(word)]
+    words = [word for _, word in pairs]
+    times = retime(words, length)
+    if not times or not _is_mapping(transcript) or not _is_list(tokens := transcript.get("words")):
+        return None
+    moved = list(tokens)
+
+    def stamp(index: int, start: float, end: float) -> None:
+        moved[index] = {**cast("Mapping[str, object]", tokens[index]), "start": start, "end": end}
+
+    def start_of(position: int) -> float:
+        # Before the first spoken word or after the last, the run's own edge.
+        position = min(max(position, 0), len(pairs) - 1)
+        return times[position][0] if position in times else pairs[position][1].start
+
+    positions = {index: position for position, (index, _) in enumerate(pairs)}
+    dialogue = [(index, word) for index, word in parsed if not word.audio_event]
+    for run_first, run_last in stacked(words):
+        for position in range(run_first, run_last + 1):
+            # A lone word inside a split run keeps the stamp the parser gave it.
+            index, word = pairs[position]
+            stamp(index, *times.get(position, (word.start, word.end)))
+        if run_last + 1 < len(pairs):
+            index, after = pairs[run_last + 1]
+            stamp(index, after.start, after.end)
+        low = pairs[run_first - 1][0] if run_first else -1
+        high = pairs[run_last + 1][0] if run_last + 1 < len(pairs) else len(tokens)
+        position, forward = run_first - 1, False
+        for index, word in dialogue:
+            if not low < index < high:
+                continue
+            if index in positions:
+                position, forward = positions[index], False
+                continue
+            forward = forward or word.space_before or word.text[-1] in OPENING_PUNCTUATION
+            start = start_of(position + 1 if forward else position)
+            stamp(index, start, start)
+    return {**transcript, "words": moved}
 
 
 def credible(words: Sequence[Word]) -> list[Word]:
@@ -257,6 +316,7 @@ def _repair_slice(
     audio: BinaryIO, first: int, end: int, profile: Profile, ledger: Ledger, speech: bool
 ) -> Piece:
     seconds = (end - first) / pcm.SAMPLE_RATE
+    responses: list[object] = []
     for params in LADDER:
         path = ledger.saved(first, end, params)
         if path is None:
@@ -276,10 +336,52 @@ def _repair_slice(
             response = None
         if accept(response, first, end, profile, speech=speech):
             return Piece(first, end, cast("Mapping[str, object]", response))
+        responses.append(response)
         logger.warning(
             "Timing repair · slice at %.1fs failed checks with %s", first / pcm.SAMPLE_RATE, params
         )
-    raise TimingFault("Timing repair did not produce valid timing")
+    piece = _fallback(responses, first, end, profile, speech)
+    if piece is None:
+        raise TimingFault("Timing repair did not produce valid timing")
+    logger.warning(
+        "Timing repair · slice at %.1fs keeps stacked words with spread timing",
+        first / pcm.SAMPLE_RATE,
+    )
+    return piece
+
+
+def _spoken(response: object, length: float, profile: Profile) -> list[Word] | None:
+    try:
+        return spoken(parse_tokens(response, length, profile))
+    except ScribeError:
+        return None
+
+
+def _fallback(
+    responses: Sequence[object], first: int, end: int, profile: Profile, speech: bool
+) -> Piece | None:
+    """After every ladder rung failed, take the first response that passes once retimed.
+
+    ``responses`` are in ladder order, one per rung. Timing alone cannot tell a chant from
+    a loop, so a response is retimed only if a rung from the other model agrees with its
+    words: two independent models rarely invent the same speech.
+    """
+    if len(responses) != len(LADDER):
+        return None
+    length = (end - first) / pcm.SAMPLE_RATE
+    heard = [_spoken(response, length, profile) for response in responses]
+    for response, words, params in zip(responses, heard, LADDER, strict=True):
+        if not words or not (times := retime(words, length)):
+            continue
+        if not any(
+            other is not None and rung.model_id != params.model_id and agree(words, other, times)
+            for other, rung in zip(heard, LADDER, strict=True)
+        ):
+            continue
+        transcript = retimed(response, first, end, profile)
+        if transcript is not None and accept(transcript, first, end, profile, speech=speech):
+            return Piece(first, end, transcript)
+    return None
 
 
 def _bounds(window: Window, duration: float) -> tuple[int, int]:
@@ -298,59 +400,83 @@ def _reach(
     starts: Mapping[int, list[Piece]],
     need_first: int,
     need_end: int,
+    cost: Callable[[list[Piece]], tuple[int, ...]],
 ) -> dict[int, list[Piece]]:
-    """Return every sample a run spanning ``need_first`` can reach, with its pieces.
+    """Return every sample a run spanning ``need_first`` can reach, with its cheapest pieces.
 
-    A run continues from one of ``ends`` or starts at or after it, by ``need_first``.
+    A run continues from one of ``ends`` or starts at or after it, by ``need_first``. Of
+    runs reaching the same sample, the first found with the lowest ``cost`` is kept.
+    Pieces only move forward and samples leave the queue in order, so every run into a
+    sample is found before the sample is extended.
     """
     reached: dict[int, list[Piece]] = {}
     queue: list[int] = []
 
     def visit(sample: int, chosen: list[Piece]) -> None:
-        if sample not in reached:
-            reached[sample] = chosen
+        known = reached.get(sample)
+        if known is None:
             heapq.heappush(queue, sample)
+        elif cost(chosen) >= cost(known):
+            return
+        reached[sample] = chosen
 
     for frontier, chosen in ends.items():
         visit(frontier, chosen)
         for piece in pieces:
-            if frontier <= piece.first <= need_first and piece.end not in reached:
+            if frontier <= piece.first <= need_first:
                 visit(piece.end, [*chosen, piece])
     while queue:
         sample = heapq.heappop(queue)
         if sample < need_end:
             for piece in starts.get(sample, []):
-                if piece.end not in reached:
-                    visit(piece.end, [*reached[sample], piece])
+                visit(piece.end, [*reached[sample], piece])
     return reached
 
 
 def _cover(
-    pieces: Sequence[Piece], windows: Sequence[Window], duration: float
+    pieces: Sequence[Piece],
+    windows: Sequence[Window],
+    duration: float,
+    fallbacks: Sequence[Piece] = (),
 ) -> tuple[list[Piece], list[Window]]:
     """Choose non-overlapping pieces so that a contiguous run spans every window.
 
     Windows are taken in time order. After each one, every sample where a covering run can
     end is kept, because a run that ends later may already span the next window. A run may
-    continue from there or a new one may start at or after it. Any covering choice is
-    valid; earlier listed pieces are tried first. Returns the chosen pieces and the windows
-    no run can span.
+    continue from there or a new one may start at or after it. Runs whose ``fallbacks``
+    touch the fewest windows win, then those that retime the least window audio, then the
+    least audio; among those, earlier listed pieces are tried first. Returns the chosen
+    pieces and the windows no run can span.
     """
+    every = [*pieces, *fallbacks]
+    bounds = [_bounds(window, duration) for window in windows]
+
+    def weight(piece: Piece) -> tuple[int, int, int]:
+        inside = [min(piece.end, high) - max(piece.first, low) for low, high in bounds]
+        overlaps = [length for length in inside if length > 0]
+        return len(overlaps), sum(overlaps), piece.end - piece.first
+
+    retimed = {id(piece): weight(piece) for piece in fallbacks}
+
+    def cost(chosen: list[Piece]) -> tuple[int, ...]:
+        weights = [retimed[id(piece)] for piece in chosen if id(piece) in retimed]
+        return tuple(sum(parts) for parts in zip(*weights, strict=True)) or (0, 0, 0)
+
     starts: defaultdict[int, list[Piece]] = defaultdict(list)
-    for piece in pieces:
+    for piece in every:
         starts[piece.first].append(piece)
     # Where the last run ends, and the pieces chosen to get there.
     ends: dict[int, list[Piece]] = {0: []}
     missing: list[Window] = []
     for window in sorted(windows, key=lambda item: item.left):
         need_first, need_end = _bounds(window, duration)
-        reached = _reach(ends, pieces, starts, need_first, need_end)
+        reached = _reach(ends, every, starts, need_first, need_end, cost)
         covered = {sample: chosen for sample, chosen in reached.items() if sample >= need_end}
         if covered:
             ends = covered
         else:
             missing.append(window)
-    return next(iter(ends.values())), missing
+    return min(ends.values(), key=cost), missing
 
 
 def rebuild(
@@ -360,6 +486,9 @@ def rebuild(
     profile: Profile,
 ) -> object:
     """Offline: splice saved slices, taking the first valid response per slice in ladder order.
+
+    A slice with a saved response for every rung and none valid falls back to retiming,
+    as a live repair does, but only where valid slices cannot cover a window.
 
     ``saved`` is in request order. Each planned window must be spanned by valid slices from
     any mix of plans, so a window widened by a newer detector can use its own repair. Slices
@@ -373,18 +502,30 @@ def rebuild(
     latest = {(first, end): index for index, (first, end, _) in enumerate(requests)}
     # The sort is stable, so responses for the same slice keep their ladder order.
     requests.sort(key=lambda request: -latest[request[0], request[1]])
-    valid: dict[tuple[int, int], Piece] = {}
+    groups: dict[tuple[int, int], list[Path]] = {}
     for first, end, path in requests:
-        if (first, end) in valid:
-            continue
-        try:
-            response = load_response(path)
-        except ScribeError:
-            continue
-        if accept(response, first, end, profile, speech=had_speech(words, first, end, duration)):
-            valid[first, end] = Piece(first, end, cast("Mapping[str, object]", response))
-    pieces = list(valid.values())
-    chosen, missing = _cover(pieces, windows, duration)
+        groups.setdefault((first, end), []).append(path)
+    pieces: list[Piece] = []
+    fallbacks: list[Piece] = []
+    for (first, end), paths in groups.items():
+        speech = had_speech(words, first, end, duration)
+        failed: list[object] = []
+        for path in paths:
+            try:
+                response = load_response(path)
+            except ScribeError:
+                response = None
+            if accept(response, first, end, profile, speech=speech):
+                pieces.append(Piece(first, end, cast("Mapping[str, object]", response)))
+                break
+            failed.append(response)
+        else:
+            # A slice whose whole ladder failed may keep stacked words, as a live repair does.
+            piece = _fallback(failed, first, end, profile, speech)
+            if piece is not None:
+                fallbacks.append(piece)
+    # Retimed slices are a last resort, only where valid slices cannot cover a window.
+    chosen, missing = _cover(pieces, windows, duration, fallbacks)
     if missing:
         raise TimingFault("Saved repairs do not cover every timing fault")
     for piece in pieces:

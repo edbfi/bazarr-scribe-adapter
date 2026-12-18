@@ -5,15 +5,17 @@ Soft signals never fail a transcript, but they widen a repair window that alread
 them. Audio events have their own timeline and are excluded from these checks.
 """
 
+import difflib
 import itertools
-from collections import deque
+import unicodedata
+from collections import Counter, deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from bazarr_scribe_adapter.scribe.errors import ScribeError
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
     from bazarr_scribe_adapter.scribe.transcript import Word
 
@@ -26,6 +28,20 @@ ZERO_LENGTH_SECONDS = 0.01
 MAX_ZERO_LENGTH_RUN = 8
 # Clean words stay under 5 s. Even a held sung note stays well below this.
 MAX_WORD_SECONDS = 20.0
+# Retiming. When every repair attempt stacks short, confident runs of words on single
+# instants and both models agree on the words, they are spread across the silence around
+# them at an ordinary speaking rate instead of failing the slice.
+MIN_RETIMED_WORD_SECONDS = 0.125
+MAX_RETIMED_WORD_SECONDS = 0.5
+# Stacks are retimed only beside at least one confident word this long.
+MIN_CREDIBLE_WORD_SECONDS = 0.1
+# Share of the slice's words, back-to-back repeats collapsed, that two models must agree on.
+MIN_AGREEMENT = 0.8
+# The other model must hear at least one in this many of each stack's words near it.
+HEARD_ONE_IN = 3
+# Stamps are decimal seconds. Retiming cutoffs allow this much float rounding.
+ROUNDING_SECONDS = 1e-9
+SRT_RESOLUTION_SECONDS = 0.001
 # Soft signals: songs can hold a note and quiet speech can score poorly.
 LONG_WORD_SECONDS = 8.0
 LOW_LOGPROB = -1.0
@@ -59,9 +75,13 @@ class Window:
         return self.right[1] - self.left[0]
 
 
+def speaks(word: Word) -> bool:
+    """Whether a token is a dialogue word with spoken content. Punctuation may share a timestamp."""
+    return not word.audio_event and any(c.isalnum() for c in word.text)
+
+
 def spoken(words: Sequence[Word]) -> list[Word]:
-    """Dialogue words that carry spoken content. Punctuation may share a timestamp."""
-    return [w for w in words if not w.audio_event and any(c.isalnum() for c in w.text)]
+    return [w for w in words if speaks(w)]
 
 
 def _characters(word: Word) -> int:
@@ -123,6 +143,271 @@ def faults(words: Sequence[Word]) -> set[int]:
             found.update(range(low, index + 1))
             covered = (low, index)
     return found
+
+
+def stacked(words: Sequence[Word]) -> list[tuple[int, int]]:
+    """Return ``(first, last)`` of every zero-length run long enough to be a fault."""
+    runs: list[tuple[int, int]] = []
+    first = 0
+    for index, word in enumerate([*words, None]):
+        if word is not None and _zero_length(word):
+            continue
+        if index - first >= MAX_ZERO_LENGTH_RUN:
+            runs.append((first, index - 1))
+        first = index + 1
+    return runs
+
+
+def _instants(words: Sequence[Word], first: int, last: int) -> list[tuple[int, int]]:
+    """Split a zero-length run wherever Scribe moves to a new instant after a silence."""
+    groups = [(first, first)]
+    for index in range(first + 1, last + 1):
+        if words[index].start - words[index - 1].start > CLUSTER_WINDOW_SECONDS + ROUNDING_SECONDS:
+            groups.append((index, index))
+        else:
+            groups[-1] = (groups[-1][0], index)
+    return groups
+
+
+def retime(words: Sequence[Word], length: float) -> dict[int, tuple[float, float]] | None:
+    """Return new timing for every faulting zero-length run, or None if one is not credible.
+
+    A run is split into stacks wherever its stamps move to a new instant after more than
+    one cluster window. Each stack is spread evenly across its share of the silence
+    between the words around the run, or the slice edges, at no more than
+    ``MAX_RETIMED_WORD_SECONDS`` per word and centred on its stamps. Neighbouring stacks
+    share the silence between them at the midpoint of their stamps. A lone word in the
+    run keeps its stamp and bounds the stacks beside it; if the run still faults,
+    ``faults`` rejects the result. A stack qualifies
+    only if it fits in one cluster window, every word reports a confident logprob and its
+    silence fits it at ``MIN_RETIMED_WORD_SECONDS`` per word. A slice may move fewer words
+    than one cluster fault, must have a credible word of at least
+    ``MIN_CREDIBLE_WORD_SECONDS`` and must not already break the cluster rule. Isolated
+    zero-length words are routine Scribe output, stay where they are and do not count. Timing alone
+    cannot tell a chant from a loop, so callers must also check ``agree``. The result
+    must still pass ``faults``: retiming never relaxes the character-rate, cluster or
+    long-word rules.
+    """
+    runs = stacked(words)
+    if not any(
+        not suspicious(w) and w.end - w.start + ROUNDING_SECONDS >= MIN_CREDIBLE_WORD_SECONDS
+        for w in words
+    ):
+        return None
+    # The cluster rule of ``faults`` on the original stamps: spreading must not hide it.
+    if any(
+        later.start - earlier.start <= CLUSTER_WINDOW_SECONDS
+        for earlier, later in zip(words, words[MAX_CLUSTER_WORDS - 1 :], strict=False)
+    ):
+        return None
+    reach = list(itertools.accumulate((word.end for word in words), max))
+    times: dict[int, tuple[float, float]] = {}
+    for first, last in runs:
+        floor = reach[first - 1] if first else 0.0
+        ceiling = words[last + 1].start if last + 1 < len(words) else length
+        groups = _instants(words, first, last)
+        middles = (
+            min(max((words[end].start + words[start].start) / 2, floor), ceiling)
+            for (_, end), (start, _) in itertools.pairwise(groups)
+        )
+        edges = [floor, *middles, ceiling]
+        for index, ((start, end), (low, high)) in enumerate(
+            zip(groups, itertools.pairwise(edges), strict=True)
+        ):
+            # A lone word keeps its stamp and bounds the stacks beside it. One within a
+            # millisecond of the slice end would start a cue there, so such a run cannot
+            # be spread.
+            if start == end:
+                if words[start].start >= length - SRT_RESOLUTION_SECONDS:
+                    return None
+                continue
+            if index and groups[index - 1][0] == groups[index - 1][1]:
+                low = max(floor, words[start - 1].start)
+            if index + 1 < len(groups) and groups[index + 1][0] == groups[index + 1][1]:
+                high = min(ceiling, words[end + 1].start)
+            run = words[start : end + 1]
+            count = len(run)
+            if run[-1].start - run[0].start > CLUSTER_WINDOW_SECONDS + ROUNDING_SECONDS or any(
+                w.logprob is None or w.logprob < LOW_LOGPROB for w in run
+            ):
+                return None
+            span = min(high - low, count * MAX_RETIMED_WORD_SECONDS)
+            if span + ROUNDING_SECONDS < count * MIN_RETIMED_WORD_SECONDS:
+                return None
+            centre = (run[0].start + run[-1].start) / 2
+            begin = max(low, min(high - span, centre - span / 2))
+            step = span / count
+            for offset in range(count):
+                times[start + offset] = (begin + offset * step, begin + (offset + 1) * step)
+    return times if len(times) < MAX_CLUSTER_WORDS else None
+
+
+def _bare(word: Word) -> str:
+    """Lowercase text without punctuation, for comparison only.
+
+    Combining marks are part of the letter, except the dot casefolding adds to a Turkish
+    capital İ.
+    """
+    text = unicodedata.normalize("NFC", word.text.casefold().replace("i\u0307", "i"))
+    return "".join(c for c in text if unicodedata.category(c)[0] in "LMN")
+
+
+def _stacks(words: Sequence[Word]) -> list[tuple[int, int]]:
+    """Return ``(first, last)`` of every two or more zero-length words back to back on one instant.
+
+    A stack spans at most one cluster window from its first word, so close stamps never
+    chain separate stacks into a wider one.
+    """
+    found: list[tuple[int, int]] = []
+    first: int | None = None
+    for index, word in enumerate([*words, None]):
+        if (
+            word is not None
+            and _zero_length(word)
+            and (
+                first is None
+                or word.start - words[first].start <= CLUSTER_WINDOW_SECONDS + ROUNDING_SECONDS
+            )
+        ):
+            first = index if first is None else first
+            continue
+        if first is not None and index - 1 > first:
+            found.append((first, index - 1))
+        first = index if word is not None and _zero_length(word) else None
+    return found
+
+
+def _paired(mine: Sequence[float], theirs: Sequence[float]) -> list[int]:
+    """Return positions in ``theirs`` paired one to one with starts in ``mine``.
+
+    Pairs start within one cluster window of each other. The pairing is the largest
+    possible, and the closest overall among those. Pairs never cross in time, which
+    loses nothing on a line.
+    """
+    mine = sorted(mine)
+    order = sorted(range(len(theirs)), key=theirs.__getitem__)
+    best = [[(0, 0.0)] * (len(order) + 1) for _ in range(len(mine) + 1)]
+    for i, mine_start in enumerate(mine, 1):
+        for j, position in enumerate(order, 1):
+            gap = abs(mine_start - theirs[position])
+            count, distance = best[i - 1][j - 1]
+            pair = (count + 1, distance - gap)
+            fits = gap <= CLUSTER_WINDOW_SECONDS + ROUNDING_SECONDS
+            best[i][j] = max(best[i - 1][j], best[i][j - 1], *([pair] if fits else []))
+    positions: list[int] = []
+    i, j = len(mine), len(order)
+    while i and j:
+        if best[i][j] == best[i - 1][j]:
+            i -= 1
+        elif best[i][j] == best[i][j - 1]:
+            j -= 1
+        else:
+            positions.append(order[j - 1])
+            i, j = i - 1, j - 1
+    return positions
+
+
+def _witnesses(words: Sequence[Word]) -> list[Word]:
+    """Words of another transcript that may vouch for speech: none from a loop.
+
+    A loop repeats anything. Pileups that break the cluster rule are loops, and so are
+    words that break any other hard rule. The other model may stack a chant too: where
+    its faulting zero-length runs hold fewer words than one cluster fault, as ``retime``
+    allows, each instant in them counts as a single word.
+    """
+    runs = stacked(words)
+    spared = (
+        {index for first, last in runs for index in range(first, last + 1)}
+        if sum(last - first + 1 for first, last in runs) < MAX_CLUSTER_WORDS
+        else set[int]()
+    )
+    # The first word of each entry, and the entry each word belongs to.
+    kept: list[int] = []
+    entries: list[int] = []
+    for index, word in enumerate(words):
+        if not (
+            index in spared
+            and index - 1 in spared
+            and abs(word.start - words[index - 1].start) <= ROUNDING_SECONDS
+        ):
+            kept.append(index)
+        entries.append(len(kept) - 1)
+    flagged = faults([words[index] for index in kept])
+    looped = {index for index, entry in enumerate(entries) if entry in flagged}
+    looped.update(
+        index
+        for first in range(len(words) - MAX_CLUSTER_WORDS + 1)
+        if words[first + MAX_CLUSTER_WORDS - 1].start - words[first].start <= CLUSTER_WINDOW_SECONDS
+        for index in range(first, first + MAX_CLUSTER_WORDS)
+    )
+    return [word for index, word in enumerate(words) if index not in looped]
+
+
+def agree(
+    words: Sequence[Word], other: Sequence[Word], times: Mapping[int, tuple[float, float]]
+) -> bool:
+    """Whether another model heard the same words, repeating where ``words`` stack.
+
+    ``words`` and ``other`` are the spoken words of two independent transcripts and
+    ``times`` the new timing ``retime`` gives ``words``. Words of ``other`` caught in a
+    loop are left out first (see ``_witnesses``). The sequences must match by at
+    least ``MIN_AGREEMENT`` once back-to-back repeats are collapsed, however often each
+    repeats, and must share a word the retiming does not move. Collapsing hides how often
+    a word repeats, so every stack in ``words``, moved or not, must also be heard by
+    ``other``: at least one in ``HEARD_ONE_IN`` of its words, and two if retiming spreads
+    a repeat, starting within one cluster window of where the stack ends up. Each word
+    of ``other`` vouches for one stack only, and none paired with a word ``words`` says
+    outside any stack. Agreeing on context alone, on a repeat elsewhere or with a loop
+    proves nothing.
+    """
+    other = _witnesses(other)
+    mine = [text for text, _ in itertools.groupby(map(_bare, words))]
+    theirs = [text for text, _ in itertools.groupby(map(_bare, other))]
+    matcher = difflib.SequenceMatcher(None, mine, theirs, autojunk=False)
+    moved = {_bare(words[index]) for index in times}
+    shared = {text for a, _, size in matcher.get_matching_blocks() for text in mine[a : a + size]}
+    if matcher.ratio() < MIN_AGREEMENT or not shared - moved:
+        return False
+    heard: dict[str, list[float]] = {}
+    for word in other:
+        heard.setdefault(_bare(word), []).append(word.start)
+    stacks = _stacks(words)
+    inside = {index for first, last in stacks for index in range(first, last + 1)}
+    said: dict[str, list[float]] = {}
+    for index, word in enumerate(words):
+        if index not in inside:
+            said.setdefault(_bare(word), []).append(word.start)
+    # The other model's copies of words ``words`` says outside any stack prove nothing
+    # about a stack, so set aside as many of them as can be paired first.
+    used = {
+        (text, position) for text in said for position in _paired(said[text], heard.get(text, []))
+    }
+    windows = [
+        (
+            (times[first][0], times[last][1])
+            if first in times
+            else (words[first].start, words[last].end),
+            first,
+            last,
+        )
+        for first, last in stacks
+    ]
+    # Earliest window end first, taking the earliest free words, assigns the most.
+    for (low, high), first, last in sorted(windows, key=lambda item: item[0][1]):
+        margin = CLUSTER_WINDOW_SECONDS + ROUNDING_SECONDS
+        low, high = low - margin, high + margin
+        for text, count in Counter(map(_bare, words[first : last + 1])).items():
+            # A repeat that retiming spreads must be heard repeating.
+            needed = max(-(-count // HEARD_ONE_IN), 2 if first in times and count > 1 else 1)
+            free = [
+                (text, position)
+                for position, start in enumerate(heard.get(text, []))
+                if low <= start <= high and (text, position) not in used
+            ][:needed]
+            if len(free) < needed:
+                return False
+            used.update(free)
+    return True
 
 
 def _seeds(indices: set[int]) -> list[tuple[int, int]]:
