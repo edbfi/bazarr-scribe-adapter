@@ -254,6 +254,11 @@ def pending(conn: sqlite3.Connection, path: str, now: float) -> bool:
     )
 
 
+def starved(conn: sqlite3.Connection, path: str, now: float) -> bool:
+    """Whether a grant or mark would fund a check of the path now but for the budget."""
+    return settings.load_settings().mode == "automatic" and pending(conn, path, now)
+
+
 def answered(conn: sqlite3.Connection, path: str, now: float) -> None:
     """Spend a worker grant or mark on an answer the cache already holds."""
     with conn:

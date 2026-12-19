@@ -283,7 +283,8 @@ class DetectionTests(GatewayCase):
         load = self.enterContext(patch.object(settings, "load_settings", return_value=config))
         with closing(jobs.connect()) as conn, conn:
             detections.want(conn, VIDEO, time.time(), time.time(), fresh=True, video="v")
-        self.assertEqual(self.language(), "")
+        with self.assertNoLogs(detection.logger, "WARNING"):
+            self.assertEqual(self.language(), "")
         load.return_value = Settings(mode="automatic", limits=limits)
         with closing(jobs.connect()) as conn, conn:
             now = time.time()

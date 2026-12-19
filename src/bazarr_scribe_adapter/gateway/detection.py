@@ -113,7 +113,7 @@ def _check(
         _ = conn.execute("BEGIN IMMEDIATE")
         funding = detections.fund(conn, fingerprint, video_file, duration, profiles, time.time())
     if funding is None:
-        if detections.pending(conn, video_file, time.time()):
+        if detections.starved(conn, video_file, time.time()):
             # A grant or mark waits for room in the budget.
             logger.warning(
                 "%s · %.1fs · language check declined · budget exceeded", label, duration
