@@ -724,10 +724,11 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_check_needs_room_for_one_excerpt(self) -> None:
         self.audio = ()
-        self.limits = budget.Limits(max_seconds=2, daily_seconds=31, monthly_seconds=700)
+        # No admissible audio sends more than the 2-second per-file limit.
+        self.limits = budget.Limits(max_seconds=2, daily_seconds=1, monthly_seconds=700)
         await self.scan("automatic")
         self.assertEqual((self.searches, self.checks), (0, 0))
-        self.limits = budget.Limits(max_seconds=2, daily_seconds=34, monthly_seconds=700)
+        self.limits = budget.Limits(max_seconds=2, daily_seconds=2, monthly_seconds=700)
         self.answers = [Detection("tur", 0.97)]
         await self.scan("automatic")
         self.assertEqual((self.searches, self.checks), (1, 1))

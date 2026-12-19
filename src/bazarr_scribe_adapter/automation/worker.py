@@ -23,6 +23,7 @@ from bazarr_scribe_adapter.profiles import (
     enabled_language,
     profile_for,
 )
+from bazarr_scribe_adapter.scribe.pcm import SAMPLE_RATE
 from bazarr_scribe_adapter.scribe.speech import FIRST_SAMPLES
 from bazarr_scribe_adapter.storage import budget, detections, jobs
 
@@ -529,7 +530,10 @@ class Worker:
         limits = self.config.limits
         if self.queue.due(ref, UNKNOWN_AUDIO, now) is None or self.busy(now):
             return 0
-        if limits is None or not budget.fits(self.db, now, limits, FIRST_SAMPLES):
+        # No check of audio within the per-file limit sends more than that limit.
+        if limits is None or not budget.fits(
+            self.db, now, limits, min(FIRST_SAMPLES, round(limits.max_seconds * SAMPLE_RATE))
+        ):
             logger.debug("%s · no automatic headroom for a language check", label)
             return 0
         if not await self.whisper_ready():

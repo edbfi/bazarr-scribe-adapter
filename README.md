@@ -150,10 +150,12 @@ A check needs funding:
 - In automatic mode, the worker marks each untagged item whose audio language could lead
   to a transcription or translation. Once its grace period has less than 12 hours left,
   the adapter checks Bazarr's next upload of a marked item at once. Bazarr remembers an
-  empty answer for up to 12 hours, so when grace ends it holds the real language. If
-  Bazarr has not uploaded it by then, the worker asks Bazarr to. Either way each item is
-  checked once, the excerpts count against the budget, and a transcription still waits
-  for grace to end. A cached answer also covers a renamed file.
+  empty answer for up to 12 hours, so when grace ends it usually holds the real
+  language. If Bazarr has not uploaded it by then, the worker asks Bazarr to. Either way
+  each item is checked once, the excerpts count against the budget, and a transcription
+  still waits for grace to end. A check the budget cannot pay for waits, and Bazarr may
+  then keep an empty answer for up to 12 hours. A cached answer also covers a renamed
+  file.
   The worker sees untagged audio only if Bazarr reads the tags from the file itself. In
   Bazarr's language settings, turn on **Deep analyze media file to get audio tracks
   language** and leave **Treat unknown language audio track as** empty.
