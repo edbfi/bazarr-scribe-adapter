@@ -589,6 +589,22 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(ready, (1060,))
 
+    async def test_item_back_in_wanted_waits_for_a_new_grace(self) -> None:
+        self.audio = ()
+        self.limits = CHECK_LIMITS
+        await self.scan("automatic", 1000, 60)
+        self.missing = ()
+        await self.scan("automatic", 1100, 60)
+        # Its subtitle is deleted days later, but well within the mark's lifetime.
+        self.missing = ("tr", "da")
+        await self.scan("automatic", 90_000, 60)
+        self.answers = [Detection("tur", 0.97)]
+        self.assertEqual(self.check_as_bazarr(90_010), "tr")
+        await self.scan("automatic", 90_011, 60)
+        self.assertEqual(self.claims, [])
+        await self.scan("automatic", 90_060, 60)
+        self.assertEqual(self.claims, [202])
+
     async def test_scan_during_a_check_keeps_the_grace_deadline(self) -> None:
         self.audio = ()
         self.limits = CHECK_LIMITS

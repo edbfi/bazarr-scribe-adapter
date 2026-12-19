@@ -399,19 +399,26 @@ def revoke(conn: sqlite3.Connection, path: str) -> None:
     _ = conn.execute("DELETE FROM detection_grants WHERE path_hash = ?", (path_key(path),))
 
 
-def want(conn: sqlite3.Connection, path: str, now: float, ready: float) -> None:
+def want(conn: sqlite3.Connection, path: str, now: float, ready: float, *, fresh: bool) -> None:
     """Let Bazarr's next upload of this path spend from the automatic budget, even in grace.
 
-    ``ready`` is when grace ends. The earliest one given for the mark holds.
+    ``ready`` is when grace ends. The earliest one given for the mark holds, unless
+    ``fresh`` starts a new grace period, which makes an older mark stale.
     """
-    _ = conn.execute("DELETE FROM detection_wants WHERE expires <= ?", (now,))
+    key = path_key(path)
+    if fresh:
+        _ = conn.execute(
+            "DELETE FROM detection_wants WHERE expires <= ? OR path_hash = ?", (now, key)
+        )
+    # Renew a mark only once a day, so a pass does not rewrite every mark.
     _ = conn.execute(
         """
         INSERT INTO detection_wants VALUES (?, ?, ?)
         ON CONFLICT(path_hash) DO UPDATE
         SET expires = excluded.expires, ready = MIN(ready, excluded.ready)
+        WHERE expires < excluded.expires - 86400 OR excluded.ready < ready
         """,
-        (path_key(path), now + WANT_SECONDS, ready),
+        (key, now + WANT_SECONDS, ready),
     )
 
 

@@ -497,14 +497,15 @@ class Worker:
             self.planned["detect", "audio language"] += 1
             return 0
 
-        _ = self.queue.remember(item, "source", UNKNOWN_AUDIO, now + self.config.grace_seconds)
+        fresh = self.queue.remember(item, "source", UNKNOWN_AUDIO, now + self.config.grace_seconds)
         ready = self.queue.ready(ref, UNKNOWN_AUDIO)
         if ready is not None:
             # Bazarr remembers an empty answer until its providers renew, within 12 hours.
             # Its uploads in grace's last 12 hours are checked at once, so the answer it
-            # holds when grace ends is real.
+            # holds when grace ends is real. A new grace period replaces an older mark,
+            # left when the item last dropped out of Wanted.
             with self.db:
-                detections.want(self.db, item.path, now, ready)
+                detections.want(self.db, item.path, now, ready, fresh=fresh)
         limits = self.config.limits
         if self.queue.due(ref, UNKNOWN_AUDIO, now) is None or self.busy(now):
             return 0
