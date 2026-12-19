@@ -547,12 +547,15 @@ class Worker:
         found = self.resolved(item)
         if found.audio:
             logger.info("%s · audio language %s", label, found.audio[0])
-        elif not detections.attempted(self.db, item.path):
+            # Grace has ended. The next pass carries that over to the transcription, even
+            # when an operator permit rather than the grant paid for the check.
+            self.queue.defer(ref, UNKNOWN_AUDIO, now, delay=0)
+            return 1
+        if not detections.attempted(self.db, item.path):
             # Bazarr reused an earlier empty answer. It forgets it within 12 hours.
             logger.info("%s · Bazarr sent no language check · retrying later", label)
             return 1
-        else:
-            logger.info("%s · audio language not enabled or uncertain", label)
+        logger.info("%s · audio language not enabled or uncertain", label)
         _ = self.forget_check(item)
         return 1
 

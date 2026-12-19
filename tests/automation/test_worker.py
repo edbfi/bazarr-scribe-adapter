@@ -570,6 +570,25 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         await self.scan("automatic", 1100, 60)
         self.assertEqual((self.searches, self.claims), (2, [202]))
 
+    async def test_operator_permit_for_the_check_keeps_the_grace_deadline(self) -> None:
+        self.audio = ()
+        self.limits = CHECK_LIMITS
+        await self.scan("automatic", 1000, 60)
+        jobs.arm(VIDEO, 2)
+        self.answers = [Detection("tur", 0.97)]
+        await self.scan("automatic", 1060, 60)
+        self.assertEqual((self.searches, self.checks, self.claims), (1, 1, []))
+        await self.scan("automatic", 1061, 60)
+        # The permit holds the path for the operator, but grace no longer delays it.
+        with closing(jobs.connect()) as db:
+            ready = cast(
+                "tuple[float] | None",
+                db.execute(
+                    "SELECT ready_at FROM automation WHERE action='source' AND language='tr'"
+                ).fetchone(),
+            )
+        self.assertEqual(ready, (1060,))
+
     async def test_scan_during_a_check_keeps_the_grace_deadline(self) -> None:
         self.audio = ()
         self.limits = CHECK_LIMITS
