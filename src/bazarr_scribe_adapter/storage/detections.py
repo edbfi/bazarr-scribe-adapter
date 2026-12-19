@@ -473,9 +473,12 @@ def want(
     )
 
 
-def drop_videos(conn: sqlite3.Connection, videos: Iterable[str]) -> None:
-    """Drop the marks of paths whose waiting checks the automation queue pruned."""
-    _ = conn.executemany("DELETE FROM detection_wants WHERE video = ?", ((v,) for v in videos))
+def settle_video(conn: sqlite3.Connection, video: str, ready: float | None) -> None:
+    """Fit a file's mark to the earliest check still waiting on it, or drop it if none."""
+    if ready is None:
+        _ = conn.execute("DELETE FROM detection_wants WHERE video = ?", (video,))
+    else:
+        _ = conn.execute("UPDATE detection_wants SET ready = ? WHERE video = ?", (ready, video))
 
 
 def deadline(conn: sqlite3.Connection, path: str, now: float) -> float | None:

@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
-from bazarr_scribe_adapter.automation.models import Ref, digest
+from bazarr_scribe_adapter.automation.models import UNKNOWN_AUDIO, Ref, digest
 from bazarr_scribe_adapter.storage import detections
 
 if TYPE_CHECKING:
@@ -20,6 +20,7 @@ def initialize(db: sqlite3.Connection) -> None:
             PRIMARY KEY(instance, kind, media_id, action, language)
         )
     """)
+    _ = db.execute("CREATE INDEX IF NOT EXISTS automation_video ON automation(video)")
 
 
 def _identity(item: Item) -> str:
@@ -81,7 +82,7 @@ class Queue:
                 ).fetchall(),
             )
             # Another file may take over the old path. Its checks no longer wait.
-            detections.drop_videos(self.db, self._orphaned({video for (video,) in stale}))
+            self._settle_marks({video for (video,) in stale})
             for language in sorted({sub.language for sub in item.subtitles if not sub.forced}):
                 done = self.db.execute(
                     """DELETE FROM automation WHERE instance=? AND kind=? AND media_id=?
@@ -113,16 +114,22 @@ class Queue:
             is not None
         )
 
-    def _orphaned(self, videos: set[str]) -> set[str]:
-        """Keep the files no item still waits on, as another episode of the same file."""
-        return {
-            video
-            for video in videos
-            if self.db.execute(
-                "SELECT 1 FROM automation WHERE video=? AND action='source' LIMIT 1", (video,)
-            ).fetchone()
-            is None
-        }
+    def _settle_marks(self, videos: set[str]) -> None:
+        """Fit the marks of files whose checks were pruned to the checks still waiting.
+
+        Another episode of the same file may still wait. Its mark then takes the earliest
+        grace among those still waiting, not that of the episode that left.
+        """
+        for video in videos:
+            row = cast(
+                "tuple[float | None]",
+                self.db.execute(
+                    """SELECT MIN(ready_at) FROM automation
+                    WHERE video=? AND action='source' AND language=?""",
+                    (video, UNKNOWN_AUDIO),
+                ).fetchone(),
+            )
+            detections.settle_video(self.db, video, row[0])
 
     def ready(self, ref: Ref, language: str) -> float | None:
         """Return when a search may next run, if one is waiting."""
@@ -185,10 +192,7 @@ class Queue:
                 ((self.instance, kind, ref.id) for ref in gone),
             )
             # Bazarr may still upload an item that left Wanted. Its check no longer waits.
-            detections.drop_videos(
-                self.db,
-                self._orphaned(
-                    {video for mid, series, _, video in rows if Ref(kind, mid, series) in gone}
-                ),
+            self._settle_marks(
+                {video for mid, series, _, video in rows if Ref(kind, mid, series) in gone}
             )
         wanted.sort(key=lambda ref: due.get(ref, 0))

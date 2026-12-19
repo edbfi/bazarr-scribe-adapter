@@ -22,7 +22,14 @@ from bazarr_scribe_adapter import cli, settings
 from bazarr_scribe_adapter.automation import lifecycle, queue, service, worker
 from bazarr_scribe_adapter.automation.client import Bazarr
 from bazarr_scribe_adapter.automation.lingarr import Lingarr
-from bazarr_scribe_adapter.automation.models import Item, Kind, Ref, Subtitle, digest
+from bazarr_scribe_adapter.automation.models import (
+    UNKNOWN_AUDIO,
+    Item,
+    Kind,
+    Ref,
+    Subtitle,
+    digest,
+)
 from bazarr_scribe_adapter.gateway import detection
 from bazarr_scribe_adapter.profiles import DEFAULT_LEGACY_PROFILE, Profile
 from bazarr_scribe_adapter.scribe.detect import Detection
@@ -634,19 +641,20 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         with closing(jobs.connect()) as db:
             queue.initialize(db)
             waiting = queue.Queue(db, "main")
-            self.assertTrue(waiting.start(first, worker.UNKNOWN_AUDIO, 1060))
+            self.assertTrue(waiting.start(first, UNKNOWN_AUDIO, 1060))
             # A second episode of the same file keeps the first one's grace.
-            self.assertFalse(waiting.start(second, worker.UNKNOWN_AUDIO, 2060))
-            self.assertEqual(waiting.ready(second.ref, worker.UNKNOWN_AUDIO), 2060)
+            self.assertFalse(waiting.start(second, UNKNOWN_AUDIO, 2060))
+            self.assertEqual(waiting.ready(second.ref, UNKNOWN_AUDIO), 2060)
             # Neither its own repeat nor another file's episode is affected.
-            self.assertFalse(waiting.start(first, worker.UNKNOWN_AUDIO, 3060))
+            self.assertFalse(waiting.start(first, UNKNOWN_AUDIO, 3060))
             other = replace(first, ref=Ref("episode", 9, 3), path="/library/other.mkv")
-            self.assertTrue(waiting.start(other, worker.UNKNOWN_AUDIO, 4060))
+            self.assertTrue(waiting.start(other, UNKNOWN_AUDIO, 4060))
             with db:
                 detections.want(db, VIDEO, 1000, 1060, fresh=True, video=digest(VIDEO))
             # The first episode leaves Wanted. The second still waits on the file's mark.
             waiting.schedule("episode", [second.ref, other.ref])
-            self.assertTrue(detections.marked(db, VIDEO))
+            # Its grace is now the second episode's own, not that of the one that left.
+            self.assertEqual(detections.deadline(db, VIDEO, 1000), 2060)
             waiting.schedule("episode", [other.ref])
             self.assertFalse(detections.marked(db, VIDEO))
 
@@ -655,7 +663,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         with closing(jobs.connect()) as db:
             queue.initialize(db)
             waiting = queue.Queue(db, "main")
-            _ = waiting.remember(old, "source", worker.UNKNOWN_AUDIO, 1060)
+            _ = waiting.remember(old, "source", UNKNOWN_AUDIO, 1060)
             with db:
                 detections.want(db, VIDEO, 1000, 1060, fresh=True, video=digest(VIDEO))
             _ = waiting.reconcile(replace(old, path="/library/renamed.mkv"))

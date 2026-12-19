@@ -45,6 +45,10 @@ class Item:
     untagged: bool = False
 
 
+# The queue's language for a waiting check of untagged audio.
+UNKNOWN_AUDIO = "und"
+
+
 def digest(path: str) -> str:
     # Paths stay out of the state database. Rows keep only this digest.
     return hashlib.sha256(path.encode()).hexdigest()

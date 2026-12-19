@@ -15,7 +15,7 @@ from bazarr_scribe_adapter.automation.lifecycle import (
     Observation,
     due,
 )
-from bazarr_scribe_adapter.automation.models import digest
+from bazarr_scribe_adapter.automation.models import UNKNOWN_AUDIO, digest
 from bazarr_scribe_adapter.automation.queue import Queue
 from bazarr_scribe_adapter.profiles import (
     configured_languages,
@@ -46,7 +46,6 @@ OFFERS: dict[tuple[str, str], float] = {}
 THROTTLED: set[str] = set()
 UNSENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.UnsupportedProtocol)
 # Queue key for an item whose audio language must be checked first.
-UNKNOWN_AUDIO = "und"
 # Bazarr selects among several audio tracks by the ISO 639-2/B tag and otherwise
 # falls back to the first track. Files may tag these languages with the T code.
 AMBIGUOUS_TAGS = frozenset(
