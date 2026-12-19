@@ -24,6 +24,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, cast
 
 from bazarr_scribe_adapter import settings
+from bazarr_scribe_adapter.scribe import pcm
 from bazarr_scribe_adapter.scribe.detect import Detection
 from bazarr_scribe_adapter.scribe.speech import FIRST_SAMPLES
 from bazarr_scribe_adapter.storage import budget
@@ -237,6 +238,22 @@ def _settle_want(conn: sqlite3.Connection, path: str, now: float) -> None:
         _ = conn.execute("UPDATE path_audio SET granted = 1 WHERE path_hash = ?", (path_key(path),))
 
 
+def _pending(conn: sqlite3.Connection, path: str, now: float) -> bool:
+    """Whether a grant or a mark would fund a check of the path now."""
+    key = path_key(path)
+    return (
+        conn.execute(
+            """
+            SELECT 1 FROM detection_grants WHERE path_hash = ? AND expires > ?
+            UNION ALL
+            SELECT 1 FROM detection_wants WHERE path_hash = ? AND expires > ? AND ready <= ?
+            """,
+            (key, now, key, now, now + PROVIDER_MEMORY_SECONDS),
+        ).fetchone()
+        is not None
+    )
+
+
 def answered(conn: sqlite3.Connection, path: str, now: float) -> None:
     """Spend a worker grant or mark on an answer the cache already holds."""
     with conn:
@@ -303,11 +320,16 @@ def fund(
     if config.mode != "automatic" or limits is None:
         return None
     key = path_key(path)
+    # A grant or mark waits for room in the budget, so a check it cannot pay for does not
+    # spend it. The first excerpt is the whole audio when that is shorter.
+    if not budget.fits(conn, now, limits, min(FIRST_SAMPLES, int(duration * pcm.SAMPLE_RATE))):
+        if _pending(conn, path, now):
+            logger.warning("Automatic language check declined · budget exceeded")
+        return None
     if _use_grant(conn, path, now):
         _ = unwant(conn, path, now)
         name = f"grant:{key}:{now!r}"
-    elif budget.fits(conn, now, limits, FIRST_SAMPLES) and _use_want(conn, path, now):
-        # A mark waits for room in the budget, so a check it cannot pay for does not spend it.
+    elif _use_want(conn, path, now):
         # During grace a mark does not end grace for the transcription.
         name = f"want:{key}:{now!r}"
     else:

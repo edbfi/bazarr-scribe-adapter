@@ -242,11 +242,14 @@ class DetectionTests(GatewayCase):
         _ = self.enterContext(patch.object(settings, "load_settings", return_value=config))
         with closing(jobs.connect()) as conn, conn:
             detections.want(conn, VIDEO, time.time(), time.time(), fresh=True, video="v")
-        self.assertEqual(self.language(), "")
+        self.assertEqual(self.language(LONG_PCM), "")
         with closing(jobs.connect()) as conn:
             self.assertTrue(detections.marked(conn, VIDEO))
             self.assertFalse(detections.granted(conn, VIDEO))
         self.assertEqual(self.excerpts, [])
+        # Audio shorter than a full excerpt needs only room for itself.
+        self.answers = [Detection("tur", 0.99)]
+        self.assertEqual(self.language(), "tr")
 
     def test_permit_check_after_grace_ends_grace(self) -> None:
         limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)
@@ -312,10 +315,14 @@ class DetectionTests(GatewayCase):
         _ = self.enterContext(patch.object(settings, "load_settings", return_value=config))
         with closing(jobs.connect()) as conn, conn:
             self.assertTrue(detections.authorize(conn, VIDEO, time.time()))
-        with self.assertLogs(detection.logger, "WARNING") as logs:
+        with self.assertLogs(detections.logger, "WARNING") as logs:
             self.assertEqual(self.language(LONG_PCM), "")
         self.assertIn("budget exceeded", logs.output[0])
         self.assertEqual(self.excerpts, [])
+        # The grant waits for room rather than being spent on no check.
+        with closing(jobs.connect()) as conn:
+            self.assertTrue(detections.active(conn, time.time()))
+            self.assertFalse(detections.granted(conn, VIDEO))
 
     def test_automatic_grant_never_pays_again_for_answered_audio(self) -> None:
         limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)
