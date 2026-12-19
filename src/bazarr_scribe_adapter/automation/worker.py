@@ -250,12 +250,17 @@ class Worker:
         if remaining <= 0:
             return 0
         deadline = None
-        if self.config.mode != "dry-run" and (item.audio or not item.untagged):
+        live = self.config.mode != "dry-run"
+        known = bool(item.audio) or not item.untagged
+        if live and known:
             # No check is needed. A waiting one would only skew the queue order, but
             # its grace deadline still holds for the transcription.
             deadline = self.forget_check(item)
         targets = self.targets(item)
         if not targets:
+            if live and not known:
+                # Nothing left to fill, so Bazarr's next upload should not be checked.
+                _ = self.forget_check(item)
             return 0
         source = source_for(item, self.sources())
         if source:
@@ -475,6 +480,8 @@ class Worker:
             for language in configured_languages()
             for heard in (replace(item, audio=(language,)),)
         ):
+            if self.config.mode != "dry-run":
+                _ = self.forget_check(item)
             return 0
         if self.config.mode == "dry-run":
             logger.debug("%s · would check audio language after grace", label)

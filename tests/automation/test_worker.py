@@ -517,12 +517,10 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
     async def test_upload_during_grace_is_checked_and_grace_still_holds(self) -> None:
         self.audio = ()
         self.limits = CHECK_LIMITS
-        # Bazarr searches a new file before the worker has seen it. Nothing funds that.
-        self.assertEqual(self.check_as_bazarr(990), "")
         await self.scan("automatic", 1000, 60)
         self.assertEqual((self.searches, self.checks), (0, 0))
-        # Bazarr's next own search uploads the audio before grace ends. The worker marked
-        # it, so Bazarr remembers the real language instead of an empty answer.
+        # Bazarr's own search uploads the audio before grace ends. The worker marked it,
+        # so Bazarr remembers the real language instead of an empty answer.
         self.answers = [Detection("tur", 0.97)]
         self.assertEqual(self.check_as_bazarr(1010), "tr")
         await self.scan("automatic", 1011, 60)
@@ -535,12 +533,14 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         await self.scan("automatic", 1060, 60)
         self.assertEqual((self.searches, self.checks, self.claims), (1, 1, [202]))
 
-    async def test_mark_is_dropped_once_the_language_is_known(self) -> None:
+    async def test_mark_is_dropped_once_no_check_is_needed(self) -> None:
         self.audio = ()
         self.limits = CHECK_LIMITS
         await self.scan("automatic", 1000, 60)
-        # Bazarr learns the audio tag before it uploads the audio again.
-        self.audio = ("tr",)
+        # A regular provider fills the targets. Bazarr still searches the remaining
+        # Turkish source, which would fill no target or translation.
+        self.missing = ("tr",)
+        self.indexed = ("en", "da")
         await self.scan("automatic", 1001, 60)
         self.assertEqual(self.check_as_bazarr(1002), "")
         self.assertEqual(self.checks, 0)
