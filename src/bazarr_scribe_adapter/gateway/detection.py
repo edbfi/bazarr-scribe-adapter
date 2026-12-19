@@ -113,7 +113,15 @@ def _check(
         _ = conn.execute("BEGIN IMMEDIATE")
         funding = detections.fund(conn, fingerprint, video_file, duration, profiles, time.time())
     if funding is None:
-        logger.info("%s · %.1fs · language check declined · no permit or grant", label, duration)
+        if detections.pending(conn, video_file, time.time()):
+            # A grant or mark waits for room in the budget.
+            logger.warning(
+                "%s · %.1fs · language check declined · budget exceeded", label, duration
+            )
+        else:
+            logger.info(
+                "%s · %.1fs · language check declined · no permit or grant", label, duration
+            )
         return found
     if funding.metered and detections.attempted(conn, video_file):
         # Only an operator permit pays to check the same audio again.

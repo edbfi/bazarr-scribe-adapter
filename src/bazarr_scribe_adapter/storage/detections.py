@@ -238,7 +238,7 @@ def _settle_want(conn: sqlite3.Connection, path: str, now: float) -> None:
         _ = conn.execute("UPDATE path_audio SET granted = 1 WHERE path_hash = ?", (path_key(path),))
 
 
-def _pending(conn: sqlite3.Connection, path: str, now: float) -> bool:
+def pending(conn: sqlite3.Connection, path: str, now: float) -> bool:
     """Whether a grant or a mark would fund a check of the path now."""
     key = path_key(path)
     return (
@@ -323,8 +323,6 @@ def fund(
     # A grant or mark waits for room in the budget, so a check it cannot pay for does not
     # spend it. The first excerpt is the whole audio when that is shorter.
     if not budget.fits(conn, now, limits, min(FIRST_SAMPLES, int(duration * pcm.SAMPLE_RATE))):
-        if _pending(conn, path, now):
-            logger.warning("Automatic language check declined · budget exceeded")
         return None
     if _use_grant(conn, path, now):
         _ = unwant(conn, path, now)

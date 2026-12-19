@@ -315,7 +315,7 @@ class DetectionTests(GatewayCase):
         _ = self.enterContext(patch.object(settings, "load_settings", return_value=config))
         with closing(jobs.connect()) as conn, conn:
             self.assertTrue(detections.authorize(conn, VIDEO, time.time()))
-        with self.assertLogs(detections.logger, "WARNING") as logs:
+        with self.assertLogs(detection.logger, "WARNING") as logs:
             self.assertEqual(self.language(LONG_PCM), "")
         self.assertIn("budget exceeded", logs.output[0])
         self.assertEqual(self.excerpts, [])
