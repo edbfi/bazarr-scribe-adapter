@@ -602,6 +602,9 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         await self.scan("automatic", 1000, 60)
         self.missing = ()
         await self.scan("automatic", 1100, 60)
+        # A mark outlived its check, as one left by a worker stopped mid-pass.
+        with closing(jobs.connect()) as db, db:
+            detections.want(db, VIDEO, 1100, 1060, fresh=True, video=digest(VIDEO))
         # Its subtitle is deleted days later, but well within the mark's lifetime.
         self.missing = ("tr", "da")
         await self.scan("automatic", 90_000, 60)
@@ -666,6 +669,14 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(detections.deadline(db, VIDEO, 1000), 2060)
             waiting.forget_check(second)
             self.assertFalse(detections.marked(db, VIDEO))
+            # Pruning only a sibling's transcription search leaves a retried check's grace.
+            _ = waiting.start(first, UNKNOWN_AUDIO, 1060)
+            waiting.defer(first.ref, UNKNOWN_AUDIO, 1060)
+            _ = waiting.remember(second, "source", "tr", 2060)
+            with db:
+                detections.want(db, VIDEO, 1000, 1060, fresh=True, video=digest(VIDEO))
+            waiting.schedule("episode", [first.ref])
+            self.assertEqual(detections.deadline(db, VIDEO, 1000), 1060)
 
     def test_renamed_item_drops_the_old_paths_mark(self) -> None:
         old = Item(Ref("episode", 7, 3), VIDEO, (), ("tr",), (), untagged=True)

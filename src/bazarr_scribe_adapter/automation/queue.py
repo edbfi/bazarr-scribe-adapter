@@ -78,15 +78,15 @@ class Queue:
         indexed: list[str] = []
         with self.db:
             stale = cast(
-                "list[tuple[str]]",
+                "list[tuple[str, str]]",
                 self.db.execute(
                     """DELETE FROM automation WHERE instance=? AND kind=? AND media_id=?
-                    AND video<>? RETURNING video""",
+                    AND video<>? RETURNING video, language""",
                     (*key, _identity(item)),
                 ).fetchall(),
             )
-            # Another file may take over the old path. Its checks no longer wait.
-            self._settle_marks({video for (video,) in stale})
+            # Another file may take over the old path. Its language check no longer waits.
+            self._settle_marks({video for video, language in stale if language == UNKNOWN_AUDIO})
             for language in sorted({sub.language for sub in item.subtitles if not sub.forced}):
                 done = self.db.execute(
                     """DELETE FROM automation WHERE instance=? AND kind=? AND media_id=?
@@ -179,24 +179,29 @@ class Queue:
         # must not consume the entire search allowance on every scan.
         # Queue rows are written by remember() with integer media IDs and a numeric deadline.
         rows = cast(
-            "list[tuple[int, int | None, float, str]]",
+            "list[tuple[int, int | None, float, str, str]]",
             self.db.execute(
                 """
-                SELECT media_id,series_id,ready_at,video FROM automation
+                SELECT media_id,series_id,ready_at,video,language FROM automation
                 WHERE instance=? AND kind=? AND action='source'
                 """,
                 (self.instance, kind),
             ).fetchall(),
         )
-        due = {Ref(kind, mid, series): ready for mid, series, ready, _ in rows}
+        due = {Ref(kind, mid, series): ready for mid, series, ready, _, _ in rows}
         gone = due.keys() - set(wanted)
         with self.db:
             _ = self.db.executemany(
                 "DELETE FROM automation WHERE instance=? AND kind=? AND media_id=? AND action='source'",
                 ((self.instance, kind, ref.id) for ref in gone),
             )
-            # Bazarr may still upload an item that left Wanted. Its check no longer waits.
+            # Bazarr may still upload an item that left Wanted. Its language check no longer
+            # waits.
             self._settle_marks(
-                {video for mid, series, _, video in rows if Ref(kind, mid, series) in gone}
+                {
+                    video
+                    for mid, series, _, video, language in rows
+                    if Ref(kind, mid, series) in gone and language == UNKNOWN_AUDIO
+                }
             )
         wanted.sort(key=lambda ref: due.get(ref, 0))
