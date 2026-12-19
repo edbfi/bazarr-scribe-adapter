@@ -250,7 +250,7 @@ class Worker:
         # Drop the mark first, so a failure leaves the queue row for a later retry.
         with self.db:
             _ = detections.unwant(self.db, item.path, time.time())
-        _ = self.queue.discard(item.ref, UNKNOWN_AUDIO)
+        self.queue.discard(item.ref, UNKNOWN_AUDIO)
 
     def checkable(self, item: Item) -> bool:
         """Whether learning the audio language could lead to a transcription or translation."""

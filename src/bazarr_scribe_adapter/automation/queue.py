@@ -59,18 +59,13 @@ class Queue:
             )
             return bool(row.rowcount)
 
-    def discard(self, ref: Ref, language: str) -> float | None:
-        """Forget a search and return its deadline, if one was waiting."""
+    def discard(self, ref: Ref, language: str) -> None:
         with self.db:
-            row = cast(
-                "tuple[float] | None",
-                self.db.execute(
-                    """DELETE FROM automation WHERE instance=? AND kind=? AND media_id=?
-                    AND action='source' AND language=? RETURNING ready_at""",
-                    (self.instance, ref.kind, ref.id, language),
-                ).fetchone(),
+            _ = self.db.execute(
+                """DELETE FROM automation WHERE instance=? AND kind=? AND media_id=?
+                AND action='source' AND language=?""",
+                (self.instance, ref.kind, ref.id, language),
             )
-        return None if row is None else row[0]
 
     def reconcile(self, item: Item) -> list[str]:
         """Drop stale paths and return source languages Bazarr has since indexed."""
