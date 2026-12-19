@@ -320,9 +320,11 @@ def fund(
     if config.mode != "automatic" or limits is None:
         return None
     key = path_key(path)
+    if not pending(conn, path, now):
+        return None
     # A grant or mark waits for room in the budget, so a check it cannot pay for does not
     # spend it. The first excerpt is the whole audio when that is shorter.
-    if not budget.fits(conn, now, limits, min(FIRST_SAMPLES, int(duration * pcm.SAMPLE_RATE))):
+    if not budget.fits(conn, now, limits, min(FIRST_SAMPLES, round(duration * pcm.SAMPLE_RATE))):
         return None
     if _use_grant(conn, path, now):
         _ = unwant(conn, path, now)

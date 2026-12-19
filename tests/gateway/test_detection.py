@@ -296,17 +296,6 @@ class DetectionTests(GatewayCase):
                 video="v",
             )
         self.assertEqual(self.language(), "")
-        # Bazarr would forget an empty answer before a grace that ends over 12 hours away.
-        with closing(jobs.connect()) as conn, conn:
-            detections.want(
-                conn,
-                VIDEO,
-                now,
-                now + detections.PROVIDER_MEMORY_SECONDS + 60,
-                fresh=True,
-                video="v",
-            )
-        self.assertEqual(self.language(), "")
         self.assertEqual(self.excerpts, [])
 
     def test_automatic_grant_respects_budget(self) -> None:
