@@ -224,12 +224,18 @@ def _use_want(conn: sqlite3.Connection, path: str, now: float) -> bool:
     return mark is not None
 
 
+def _settle_want(conn: sqlite3.Connection, path: str, now: float) -> None:
+    """Drop the mark of a path checked some other way. After grace, that ends grace too."""
+    ready = unwant(conn, path)
+    if ready is not None and ready <= now:
+        _ = conn.execute("UPDATE path_audio SET granted = 1 WHERE path_hash = ?", (path_key(path),))
+
+
 def answered(conn: sqlite3.Connection, path: str, now: float) -> None:
     """Spend a worker grant or mark on an answer the cache already holds."""
     with conn:
-        if not _use_grant(conn, path, now):
-            _ = _use_want(conn, path, now)
-        _ = unwant(conn, path)
+        _ = _use_grant(conn, path, now)
+        _settle_want(conn, path, now)
 
 
 @dataclass(frozen=True)
@@ -284,7 +290,7 @@ def fund(
         name = f"permit:{key}:{row[0]!r}"
         if not _spent(conn, name):
             # The permit pays for the check the mark was waiting for.
-            _ = unwant(conn, path)
+            _settle_want(conn, path, now)
             return Funding(name, metered=False)
     config = settings.load_settings()
     limits = config.limits

@@ -218,6 +218,21 @@ class DetectionTests(GatewayCase):
             self.assertIsNone(detections.unwant(conn, VIDEO))
         self.assertEqual(len(self.excerpts), 1)
 
+    def test_permit_check_after_grace_ends_grace(self) -> None:
+        limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)
+        config = Settings(mode="automatic", limits=limits)
+        _ = self.enterContext(patch.object(settings, "load_settings", return_value=config))
+        jobs.arm(VIDEO, 2)
+        with closing(jobs.connect()) as conn, conn:
+            detections.want(conn, VIDEO, time.time(), time.time(), fresh=True, margin=3600)
+        self.answers = [Detection("tur", 0.99)]
+        self.assertEqual(self.language(), "tr")
+        with closing(jobs.connect()) as conn:
+            self.assertTrue(detections.granted(conn, VIDEO))
+            self.assertFalse(detections.marked(conn, VIDEO))
+            # The permit paid, so the automatic budget is untouched.
+            self.assertTrue(budget.fits(conn, time.time(), limits, 900 * 16_000))
+
     def test_armed_permit_takes_over_a_worker_mark(self) -> None:
         limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)
         config = Settings(mode="automatic", limits=limits)
