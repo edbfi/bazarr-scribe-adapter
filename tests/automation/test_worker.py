@@ -616,6 +616,18 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.check_as_bazarr(1070), "")
         self.assertEqual(self.checks, 0)
 
+    async def test_item_back_in_wanted_with_a_tag_waits_for_a_new_grace(self) -> None:
+        self.audio = ()
+        await self.scan("automatic", 1000, 60)
+        self.missing = ()
+        await self.scan("automatic", 1010, 60)
+        self.missing = ("tr", "da")
+        self.audio = ("tr",)
+        await self.scan("automatic", 90_000, 60)
+        self.assertEqual(self.claims, [])
+        await self.scan("automatic", 90_060, 60)
+        self.assertEqual(self.claims, [202])
+
     async def test_scan_during_a_check_keeps_the_grace_deadline(self) -> None:
         self.audio = ()
         self.limits = CHECK_LIMITS

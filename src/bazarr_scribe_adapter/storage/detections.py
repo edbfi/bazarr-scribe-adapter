@@ -35,6 +35,9 @@ if TYPE_CHECKING:
 
 MAX_ATTEMPTS = 2
 GRANT_SECONDS = 600
+# The worker renews a waiting check's mark, and drops it when the item leaves Wanted.
+# A mark the worker no longer tends, as after a switch out of automatic mode, lapses.
+WANT_SECONDS = 7 * 86_400
 # Bazarr's provider pool renews its providers, and the answers they remember, this often.
 PROVIDER_MEMORY_SECONDS = 12 * 3600
 logger = logging.getLogger(__name__)
@@ -404,22 +407,18 @@ def revoke(conn: sqlite3.Connection, path: str) -> None:
     _ = conn.execute("DELETE FROM detection_grants WHERE path_hash = ?", (path_key(path),))
 
 
-def want(
-    conn: sqlite3.Connection, path: str, now: float, ready: float, *, fresh: bool, margin: float
-) -> None:
+def want(conn: sqlite3.Connection, path: str, now: float, ready: float, *, fresh: bool) -> None:
     """Let Bazarr's next upload of this path spend from the automatic budget, even in grace.
 
     ``ready`` is when grace ends. The earliest one given for the mark holds, unless
-    ``fresh`` starts a new grace period, which makes an older mark stale. The mark lasts
-    ``margin`` past grace or past ``now``, so one the worker stops renewing, as when the
-    item leaves Bazarr's Wanted list, lapses soon after grace.
+    ``fresh`` starts a new grace period, which makes an older mark stale.
     """
     key = path_key(path)
     if fresh:
         _ = conn.execute(
             "DELETE FROM detection_wants WHERE expires <= ? OR path_hash = ?", (now, key)
         )
-    # Renew a mark only when half its margin is used, so a pass does not rewrite every mark.
+    # Renew a mark only when half its lifetime is used, so a pass does not rewrite every mark.
     _ = conn.execute(
         """
         INSERT INTO detection_wants VALUES (?, ?, ?, ?)
@@ -427,7 +426,7 @@ def want(
         SET expires = excluded.expires, ready = MIN(ready, excluded.ready)
         WHERE excluded.expires > expires + ? OR excluded.ready < ready
         """,
-        (key, max(ready, now) + margin, ready, video(path), margin / 2),
+        (key, max(ready, now) + WANT_SECONDS, ready, video(path), WANT_SECONDS / 2),
     )
 
 

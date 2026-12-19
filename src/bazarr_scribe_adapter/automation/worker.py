@@ -509,10 +509,8 @@ class Worker:
             # Its uploads in grace's last 12 hours are checked at once, so the answer it
             # holds when grace ends is real. A new grace period replaces an older mark,
             # left when the item last dropped out of Wanted.
-            # The worker renews the mark each pass while the check waits.
-            margin = max(2 * self.config.interval_seconds, 3600)
             with self.db:
-                detections.want(self.db, item.path, now, ready, fresh=fresh, margin=margin)
+                detections.want(self.db, item.path, now, ready, fresh=fresh)
         limits = self.config.limits
         if self.queue.due(ref, UNKNOWN_AUDIO, now) is None or self.busy(now):
             return 0
