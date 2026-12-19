@@ -35,9 +35,6 @@ if TYPE_CHECKING:
 
 MAX_ATTEMPTS = 2
 GRANT_SECONDS = 600
-# The worker renews a mark each time it plans the check. Marks for media that left
-# Bazarr's Wanted list lapse on their own.
-WANT_SECONDS = 7 * 86_400
 # Bazarr's provider pool renews its providers, and the answers they remember, this often.
 PROVIDER_MEMORY_SECONDS = 12 * 3600
 logger = logging.getLogger(__name__)
@@ -399,26 +396,40 @@ def revoke(conn: sqlite3.Connection, path: str) -> None:
     _ = conn.execute("DELETE FROM detection_grants WHERE path_hash = ?", (path_key(path),))
 
 
-def want(conn: sqlite3.Connection, path: str, now: float, ready: float, *, fresh: bool) -> None:
+def want(
+    conn: sqlite3.Connection, path: str, now: float, ready: float, *, fresh: bool, margin: float
+) -> None:
     """Let Bazarr's next upload of this path spend from the automatic budget, even in grace.
 
     ``ready`` is when grace ends. The earliest one given for the mark holds, unless
-    ``fresh`` starts a new grace period, which makes an older mark stale.
+    ``fresh`` starts a new grace period, which makes an older mark stale. The mark lasts
+    ``margin`` past grace or past ``now``, so one the worker stops renewing, as when the
+    item leaves Bazarr's Wanted list, lapses soon after grace.
     """
     key = path_key(path)
     if fresh:
         _ = conn.execute(
             "DELETE FROM detection_wants WHERE expires <= ? OR path_hash = ?", (now, key)
         )
-    # Renew a mark only once a day, so a pass does not rewrite every mark.
+    # Renew a mark only when half its margin is used, so a pass does not rewrite every mark.
     _ = conn.execute(
         """
         INSERT INTO detection_wants VALUES (?, ?, ?)
         ON CONFLICT(path_hash) DO UPDATE
         SET expires = excluded.expires, ready = MIN(ready, excluded.ready)
-        WHERE expires < excluded.expires - 86400 OR excluded.ready < ready
+        WHERE excluded.expires > expires + ? OR excluded.ready < ready
         """,
-        (key, now + WANT_SECONDS, ready),
+        (key, max(ready, now) + margin, ready, margin / 2),
+    )
+
+
+def marked(conn: sqlite3.Connection, path: str) -> bool:
+    """Whether the path has a mark, lapsed or not."""
+    return (
+        conn.execute(
+            "SELECT 1 FROM detection_wants WHERE path_hash = ?", (path_key(path),)
+        ).fetchone()
+        is not None
     )
 
 

@@ -231,8 +231,10 @@ class Worker:
 
     def forget_check(self, item: Item) -> float | None:
         """Drop a waiting language check and return when its grace ends."""
-        # Audio Bazarr has since tagged still has its mark until the check is dropped.
-        if not item.untagged and self.queue.ready(item.ref, UNKNOWN_AUDIO) is None:
+        # Skip the writes when nothing waits. Audio Bazarr has since tagged may still have both.
+        if self.queue.ready(item.ref, UNKNOWN_AUDIO) is None and not detections.marked(
+            self.db, item.path
+        ):
             return None
         # Drop the mark first, so a failure leaves the queue row for a later retry.
         with self.db:
@@ -504,8 +506,10 @@ class Worker:
             # Its uploads in grace's last 12 hours are checked at once, so the answer it
             # holds when grace ends is real. A new grace period replaces an older mark,
             # left when the item last dropped out of Wanted.
+            # The worker renews the mark each pass while the check waits.
+            margin = max(2 * self.config.interval_seconds, 3600)
             with self.db:
-                detections.want(self.db, item.path, now, ready, fresh=fresh)
+                detections.want(self.db, item.path, now, ready, fresh=fresh, margin=margin)
         limits = self.config.limits
         if self.queue.due(ref, UNKNOWN_AUDIO, now) is None or self.busy(now):
             return 0
