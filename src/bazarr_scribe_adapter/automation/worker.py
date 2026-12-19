@@ -231,12 +231,12 @@ class Worker:
 
     def forget_check(self, item: Item) -> float | None:
         """Drop a waiting language check and return when its grace ends."""
-        mark = None
-        # Audio Bazarr has since tagged still has its mark.
-        if item.untagged or self.queue.ready(item.ref, UNKNOWN_AUDIO) is not None:
-            # Drop the mark first, so a failure leaves the queue row for a later retry.
-            with self.db:
-                mark = detections.unwant(self.db, item.path)
+        # Audio Bazarr has since tagged still has its mark until the check is dropped.
+        if not item.untagged and self.queue.ready(item.ref, UNKNOWN_AUDIO) is None:
+            return None
+        # Drop the mark first, so a failure leaves the queue row for a later retry.
+        with self.db:
+            mark = detections.unwant(self.db, item.path)
         waiting = self.queue.discard(item.ref, UNKNOWN_AUDIO)
         # A retry moves the queue row past grace. The mark keeps when grace ends.
         return min((t for t in (mark, waiting) if t is not None), default=None)
