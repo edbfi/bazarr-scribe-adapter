@@ -318,7 +318,8 @@ def fund(
         # Arming sets a new expiry, so each arm funds its own check.
         name = f"permit:{key}:{row[0]!r}"
         if not _spent(conn, name):
-            # The permit pays for the check the mark was waiting for.
+            # The permit pays for the check a worker grant or mark was waiting for.
+            _ = _use_grant(conn, path, now)
             _settle_want(conn, path, now)
             return Funding(name, metered=False)
     config = settings.load_settings()

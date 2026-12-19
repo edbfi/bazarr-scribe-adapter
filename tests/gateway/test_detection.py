@@ -291,11 +291,14 @@ class DetectionTests(GatewayCase):
         jobs.arm(VIDEO, 2)
         with closing(jobs.connect()) as conn, conn:
             detections.want(conn, VIDEO, time.time(), time.time(), fresh=True, video="v")
+            self.assertTrue(detections.authorize(conn, VIDEO, time.time()))
         self.answers = [Detection("tur", 0.99)]
         self.assertEqual(self.language(), "tr")
         with closing(jobs.connect()) as conn:
             self.assertTrue(detections.granted(conn, VIDEO))
             self.assertFalse(detections.marked(conn, VIDEO))
+            # A grant left by the worker's timed-out request no longer holds its slot.
+            self.assertFalse(detections.active(conn, time.time()))
             # The permit paid, so the automatic budget is untouched.
             self.assertTrue(budget.fits(conn, time.time(), limits, 900 * 16_000))
 
