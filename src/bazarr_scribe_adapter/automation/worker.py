@@ -231,10 +231,20 @@ class Worker:
 
     def forget_check(self, item: Item) -> float | None:
         """Drop a waiting language check and return when its grace ends."""
-        # Drop the mark first, so a failure leaves the queue row for a later retry.
-        with self.db:
-            detections.unwant(self.db, item.path)
+        if item.untagged:
+            # Drop the mark first, so a failure leaves the queue row for a later retry.
+            with self.db:
+                detections.unwant(self.db, item.path)
         return self.queue.discard(item.ref, UNKNOWN_AUDIO)
+
+    def checkable(self, item: Item) -> bool:
+        """Whether learning the audio language could lead to a transcription or translation."""
+        scope = self.sources()
+        return any(
+            source_for(heard, scope) or self.useful(heard, language)
+            for language in configured_languages()
+            for heard in (replace(item, audio=(language,)),)
+        )
 
     def reconcile(self, item: Item) -> None:
         for language in self.queue.reconcile(item):
@@ -249,9 +259,11 @@ class Worker:
         live = self.config.mode != "dry-run"
         known = bool(item.audio) or not item.untagged
         targets = self.targets(item)
-        if live and not known and not targets:
-            # Nothing left to fill, so Bazarr's next upload should not be checked.
-            _ = self.forget_check(item)
+        if not known and not (targets and self.checkable(item)):
+            if live:
+                # No check is useful, so Bazarr's next upload should not be checked.
+                _ = self.forget_check(item)
+            return 0
         if remaining <= 0:
             return 0
         deadline = None
@@ -476,26 +488,18 @@ class Worker:
                         logger.debug("%s · audio language unknown after a language check", label)
                         _ = self.forget_check(item)
             return 0
-        # Check only if an enabled language would lead to a transcription or translation.
-        scope = self.sources()
-        if not any(
-            source_for(heard, scope) or self.useful(heard, language)
-            for language in configured_languages()
-            for heard in (replace(item, audio=(language,)),)
-        ):
-            if self.config.mode != "dry-run":
-                _ = self.forget_check(item)
-            return 0
         if self.config.mode == "dry-run":
             logger.debug("%s · would check audio language after grace", label)
             self.planned["detect", "audio language"] += 1
             return 0
 
-        # Bazarr may upload the audio before grace ends, and it remembers an empty answer
-        # for up to 12 hours. Check that upload at once so it remembers the real language.
-        with self.db:
-            detections.want(self.db, item.path, now)
         _ = self.queue.remember(item, "source", UNKNOWN_AUDIO, now + self.config.grace_seconds)
+        ready = self.queue.ready(ref, UNKNOWN_AUDIO)
+        if ready is not None and now >= ready - detections.PROVIDER_MEMORY_SECONDS:
+            # Bazarr remembers an empty answer until its providers renew, within 12 hours.
+            # Check its next upload at once, so the answer it holds when grace ends is real.
+            with self.db:
+                detections.want(self.db, item.path, now, ready)
         limits = self.config.limits
         if self.queue.due(ref, UNKNOWN_AUDIO, now) is None or self.busy(now):
             return 0

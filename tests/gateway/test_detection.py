@@ -188,7 +188,7 @@ class DetectionTests(GatewayCase):
         config = Settings(mode="automatic", limits=limits)
         _ = self.enterContext(patch.object(settings, "load_settings", return_value=config))
         with closing(jobs.connect()) as conn, conn:
-            detections.want(conn, VIDEO, time.time())
+            detections.want(conn, VIDEO, time.time(), time.time() + 3600)
         self.answers = [Detection("tur", 0.99)]
         self.assertEqual(self.language(), "tr")
         with closing(jobs.connect()) as conn:
@@ -201,16 +201,39 @@ class DetectionTests(GatewayCase):
         self.assertEqual(self.language(bytes(64_000)), "")
         self.assertEqual(len(self.excerpts), 1)
 
+    def test_worker_mark_after_grace_ends_grace(self) -> None:
+        limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)
+        config = Settings(mode="automatic", limits=limits)
+        _ = self.enterContext(patch.object(settings, "load_settings", return_value=config))
+        with closing(jobs.connect()) as conn, conn:
+            detections.want(conn, VIDEO, time.time(), time.time())
+        self.answers = [Detection("tur", 0.99)]
+        self.assertEqual(self.language(), "tr")
+        with closing(jobs.connect()) as conn:
+            self.assertTrue(detections.granted(conn, VIDEO))
+
+    def test_armed_permit_takes_over_a_worker_mark(self) -> None:
+        limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)
+        config = Settings(mode="automatic", limits=limits)
+        _ = self.enterContext(patch.object(settings, "load_settings", return_value=config))
+        with closing(jobs.connect()) as conn, conn:
+            detections.want(conn, VIDEO, time.time(), time.time())
+        # A permit too short for the audio funds nothing, and the automatic budget neither.
+        jobs.arm(VIDEO, 1.9)
+        self.assertEqual(self.language(), "")
+        self.assertEqual(self.excerpts, [])
+
     def test_worker_mark_lapses_and_needs_automatic_mode(self) -> None:
         limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)
         config = Settings(mode="translate", limits=limits)
         load = self.enterContext(patch.object(settings, "load_settings", return_value=config))
         with closing(jobs.connect()) as conn, conn:
-            detections.want(conn, VIDEO, time.time())
+            detections.want(conn, VIDEO, time.time(), time.time())
         self.assertEqual(self.language(), "")
         load.return_value = Settings(mode="automatic", limits=limits)
         with closing(jobs.connect()) as conn, conn:
-            detections.want(conn, VIDEO, time.time() - detections.WANT_SECONDS)
+            now = time.time()
+            detections.want(conn, VIDEO, now - detections.WANT_SECONDS, now)
         self.assertEqual(self.language(), "")
         self.assertEqual(self.excerpts, [])
 

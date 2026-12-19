@@ -114,7 +114,9 @@ def arm(path: str, max_seconds: float, profile: Profile = DEFAULT_LEGACY_PROFILE
         if not permit.rowcount:
             raise ValueError("permit already used")
         budget.revoke(conn, key)
+        # The permit, not the automatic budget, pays for the path's next check.
         detections.revoke(conn, path)
+        detections.unwant(conn, path)
 
 
 @dataclass(frozen=True)

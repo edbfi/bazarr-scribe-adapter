@@ -90,6 +90,18 @@ class Queue:
                     indexed.append(language)
         return indexed
 
+    def ready(self, ref: Ref, language: str) -> float | None:
+        """Return when a search may next run, if one is waiting."""
+        row = cast(
+            "tuple[float] | None",
+            self.db.execute(
+                """SELECT ready_at FROM automation WHERE instance=? AND kind=? AND media_id=?
+                AND action='source' AND language=?""",
+                (self.instance, ref.kind, ref.id, language),
+            ).fetchone(),
+        )
+        return None if row is None else row[0]
+
     def due(self, ref: Ref, language: str, now: float) -> tuple[int | None] | None:
         """Return the last score tried by Bazarr, or no row until the deadline."""
         # The score is a validated integer, initially NULL before a native search.

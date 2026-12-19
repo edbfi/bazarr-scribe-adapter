@@ -525,13 +525,38 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.check_as_bazarr(1010), "tr")
         await self.scan("automatic", 1011, 60)
         self.assertEqual((self.searches, self.checks, self.claims), (0, 1, []))
-        with closing(jobs.connect()) as db:
-            self.assertFalse(detections.granted(db, VIDEO))
         # The transcription still waits for the grace that began when the worker saw it.
         await self.scan("automatic", 1059, 60)
         self.assertEqual(self.claims, [])
         await self.scan("automatic", 1060, 60)
         self.assertEqual((self.searches, self.checks, self.claims), (1, 1, [202]))
+
+    async def test_mark_waits_for_the_last_12_hours_of_grace(self) -> None:
+        self.audio = ()
+        self.limits = CHECK_LIMITS
+        grace = 86_400
+        await self.scan("automatic", 1000, grace)
+        # Bazarr forgets an empty answer this early before grace ends.
+        self.assertEqual(self.check_as_bazarr(1010), "")
+        await self.scan("automatic", 1000 + grace - 43_200, grace)
+        self.answers = [Detection("tur", 0.97)]
+        self.assertEqual(self.check_as_bazarr(1001 + grace - 43_200), "tr")
+        self.assertEqual(self.checks, 1)
+
+    async def test_upload_after_grace_transcribes_at_once(self) -> None:
+        self.audio = ()
+        self.limits = CHECK_LIMITS
+        self.bazarr_asks = False
+        await self.scan("automatic", 1000, 60)
+        # Bazarr reuses an earlier empty answer, so the worker's check waits an hour.
+        await self.scan("automatic", 1060, 60)
+        self.assertEqual((self.searches, self.checks), (1, 0))
+        # Its providers renew and its own search uploads the marked audio.
+        self.bazarr_asks = True
+        self.answers = [Detection("tur", 0.97)]
+        self.assertEqual(self.check_as_bazarr(1100), "tr")
+        await self.scan("automatic", 1101, 60)
+        self.assertEqual((self.searches, self.checks, self.claims), (2, 1, [202]))
 
     async def test_scan_during_a_check_keeps_the_grace_deadline(self) -> None:
         self.audio = ()
