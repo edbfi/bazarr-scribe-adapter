@@ -246,14 +246,15 @@ class Worker:
 
     def forget_check(self, item: Item) -> None:
         """Drop a waiting language check and its mark."""
+        # Another episode of the file may still wait on its mark.
+        shared = self.queue.shared(item, UNKNOWN_AUDIO)
         # Skip the writes when nothing waits. Audio Bazarr has since tagged may still have both.
-        if self.queue.ready(item.ref, UNKNOWN_AUDIO) is None and not detections.marked(
-            self.db, item.path
+        if self.queue.ready(item.ref, UNKNOWN_AUDIO) is None and (
+            shared or not detections.marked(self.db, item.path)
         ):
             return
-        # Drop the mark first, so a failure leaves the queue row for a later retry. Another
-        # episode of the file may still wait on it.
-        if not self.queue.shared(item, UNKNOWN_AUDIO):
+        # Drop the mark first, so a failure leaves the queue row for a later retry.
+        if not shared:
             with self.db:
                 _ = detections.unwant(self.db, item.path, time.time())
         self.queue.discard(item.ref, UNKNOWN_AUDIO)
