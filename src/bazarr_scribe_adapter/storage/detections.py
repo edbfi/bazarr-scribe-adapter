@@ -176,6 +176,19 @@ def attempted(conn: sqlite3.Connection, path: str) -> bool:
     )
 
 
+def checking(conn: sqlite3.Connection, path: str) -> bool:
+    """Whether an excerpt of the path's current audio is being sent now."""
+    latest = _latest(conn, path)
+    return (
+        latest is not None
+        and conn.execute(
+            "SELECT 1 FROM detections WHERE fingerprint = ? AND status = 'sending' LIMIT 1",
+            (latest[0],),
+        ).fetchone()
+        is not None
+    )
+
+
 def granted(conn: sqlite3.Connection, path: str) -> bool:
     """Whether a worker grant was used for the path's current audio, so grace has passed."""
     latest = _latest(conn, path)

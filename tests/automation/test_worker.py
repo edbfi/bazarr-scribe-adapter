@@ -533,6 +533,26 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         await self.scan("automatic", 1060, 60)
         self.assertEqual((self.searches, self.checks, self.claims), (1, 1, [202]))
 
+    async def test_scan_during_a_check_keeps_the_grace_deadline(self) -> None:
+        self.audio = ()
+        self.limits = CHECK_LIMITS
+        await self.scan("automatic", 1000, 60)
+        # Bazarr's upload is being checked when the next pass runs.
+        fingerprint = hashlib.sha256(PCM).hexdigest()
+        funding = detections.Funding("permit:test", metered=False)
+        with closing(jobs.connect()) as db:
+            detections.seen(db, VIDEO, fingerprint, ())
+            with db:
+                sequence = detections.begin(db, fingerprint, VIDEO, funding, 1, 1049)
+            assert sequence is not None
+        await self.scan("automatic", 1050, 60)
+        with closing(jobs.connect()) as db:
+            detections.finish(db, fingerprint, sequence, "done", Detection("tur", 0.97))
+        await self.scan("automatic", 1059, 60)
+        self.assertEqual(self.claims, [])
+        await self.scan("automatic", 1060, 60)
+        self.assertEqual(self.claims, [202])
+
     async def test_mark_is_dropped_once_no_check_is_needed(self) -> None:
         self.audio = ()
         self.limits = CHECK_LIMITS

@@ -231,11 +231,10 @@ class Worker:
 
     def forget_check(self, item: Item) -> float | None:
         """Drop a waiting language check and return when its grace ends."""
-        deadline = self.queue.discard(item.ref, UNKNOWN_AUDIO)
-        if deadline is not None:
-            with self.db:
-                detections.unwant(self.db, item.path)
-        return deadline
+        # Drop the mark first, so a failure leaves the queue row for a later retry.
+        with self.db:
+            detections.unwant(self.db, item.path)
+        return self.queue.discard(item.ref, UNKNOWN_AUDIO)
 
     def reconcile(self, item: Item) -> None:
         for language in self.queue.reconcile(item):
@@ -469,8 +468,9 @@ class Worker:
         label = self.label(ref)
         now = time.time()
         if detections.attempted(self.db, item.path):
-            logger.debug("%s · audio language unknown after a language check", label)
-            if self.config.mode != "dry-run":
+            # Keep the grace deadline until a check Bazarr's upload started has ended.
+            if self.config.mode != "dry-run" and not detections.checking(self.db, item.path):
+                logger.debug("%s · audio language unknown after a language check", label)
                 _ = self.forget_check(item)
             return 0
         # Check only if an enabled language would lead to a transcription or translation.
