@@ -572,7 +572,10 @@ class Worker:
             logger.info("%s · Bazarr sent no language check · retrying later", label)
             return 1
         logger.info("%s · audio language not enabled or uncertain", label)
-        self.forget_check(item)
+        # Another check of the path, as one an operator permit pays for, may still run.
+        with detections.idle() as idle:
+            if idle and not self.resolved(item).audio:
+                self.forget_check(item)
         return 1
 
     async def _search(

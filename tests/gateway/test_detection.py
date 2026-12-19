@@ -251,6 +251,19 @@ class DetectionTests(GatewayCase):
         self.answers = [Detection("tur", 0.99)]
         self.assertEqual(self.language(), "tr")
 
+    def test_oversized_audio_is_declined_for_free_without_budget_room(self) -> None:
+        limits = budget.Limits(max_seconds=1, daily_seconds=1, monthly_seconds=900)
+        config = Settings(mode="automatic", limits=limits)
+        _ = self.enterContext(patch.object(settings, "load_settings", return_value=config))
+        with closing(jobs.connect()) as conn, conn:
+            detections.want(conn, VIDEO, time.time(), time.time(), fresh=True, video="v")
+        self.assertEqual(self.language(LONG_PCM), "")
+        with closing(jobs.connect()) as conn:
+            # The final row stops the worker from asking Bazarr for this audio again.
+            self.assertTrue(detections.attempted(conn, VIDEO))
+            self.assertFalse(detections.marked(conn, VIDEO))
+        self.assertEqual(self.excerpts, [])
+
     def test_permit_check_after_grace_ends_grace(self) -> None:
         limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)
         config = Settings(mode="automatic", limits=limits)

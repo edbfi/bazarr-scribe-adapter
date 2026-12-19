@@ -111,9 +111,12 @@ def _check(
     label = f"Audio {fingerprint[:12]}"
     with conn:
         _ = conn.execute("BEGIN IMMEDIATE")
-        funding = detections.fund(conn, fingerprint, video_file, duration, profiles, time.time())
+        now = time.time()
+        funding = detections.fund(conn, fingerprint, video_file, duration, profiles, now)
+        # Read in the same transaction, so a mark added or spent meanwhile cannot skew it.
+        starved = funding is None and detections.starved(conn, video_file, now)
     if funding is None:
-        if detections.starved(conn, video_file, time.time()):
+        if starved:
             # A grant or mark waits for room in the budget.
             logger.warning(
                 "%s · %.1fs · language check declined · budget exceeded", label, duration

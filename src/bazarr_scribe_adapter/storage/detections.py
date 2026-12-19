@@ -328,8 +328,12 @@ def fund(
     if not pending(conn, path, now):
         return None
     # A grant or mark waits for room in the budget, so a check it cannot pay for does not
-    # spend it. The first excerpt is the whole audio when that is shorter.
-    if not budget.fits(conn, now, limits, min(FIRST_SAMPLES, round(duration * pcm.SAMPLE_RATE))):
+    # spend it. The first excerpt is the whole audio when that is shorter. Audio over the
+    # per-file limit costs nothing to decline.
+    fits = 0 < duration <= limits.max_seconds
+    if fits and not budget.fits(
+        conn, now, limits, min(FIRST_SAMPLES, round(duration * pcm.SAMPLE_RATE))
+    ):
         return None
     if _use_grant(conn, path, now):
         _ = unwant(conn, path, now)
@@ -339,7 +343,7 @@ def fund(
         name = f"want:{key}:{now!r}"
     else:
         return None
-    if not 0 < duration <= limits.max_seconds:
+    if not fits:
         logger.warning("Automatic language check declined · exceeds per-file duration limit")
         # A free final row stops the worker from asking Bazarr for this audio again.
         _ = conn.execute(
