@@ -81,7 +81,7 @@ class Queue:
                 ).fetchall(),
             )
             # Another file may take over the old path. Its checks no longer wait.
-            detections.drop_videos(self.db, {video for (video,) in stale})
+            detections.drop_videos(self.db, self._orphaned({video for (video,) in stale}))
             for language in sorted({sub.language for sub in item.subtitles if not sub.forced}):
                 done = self.db.execute(
                     """DELETE FROM automation WHERE instance=? AND kind=? AND media_id=?
@@ -98,11 +98,10 @@ class Queue:
         Another item of the same file, as another episode of a multi-episode file, may
         already wait on one. Its earlier grace then still holds.
         """
-        return self.remember(item, "source", language, ready_at) and not self._shared(
-            item, language
-        )
+        return self.remember(item, "source", language, ready_at) and not self.shared(item, language)
 
-    def _shared(self, item: Item, language: str) -> bool:
+    def shared(self, item: Item, language: str) -> bool:
+        """Whether another item waits on a search in this language for the same file."""
         return (
             self.db.execute(
                 """
@@ -113,6 +112,17 @@ class Queue:
             ).fetchone()
             is not None
         )
+
+    def _orphaned(self, videos: set[str]) -> set[str]:
+        """Keep the files no item still waits on, as another episode of the same file."""
+        return {
+            video
+            for video in videos
+            if self.db.execute(
+                "SELECT 1 FROM automation WHERE video=? AND action='source' LIMIT 1", (video,)
+            ).fetchone()
+            is None
+        }
 
     def ready(self, ref: Ref, language: str) -> float | None:
         """Return when a search may next run, if one is waiting."""
@@ -177,6 +187,8 @@ class Queue:
             # Bazarr may still upload an item that left Wanted. Its check no longer waits.
             detections.drop_videos(
                 self.db,
-                {video for mid, series, _, video in rows if Ref(kind, mid, series) in gone},
+                self._orphaned(
+                    {video for mid, series, _, video in rows if Ref(kind, mid, series) in gone}
+                ),
             )
         wanted.sort(key=lambda ref: due.get(ref, 0))

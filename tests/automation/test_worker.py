@@ -642,6 +642,13 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(waiting.start(first, worker.UNKNOWN_AUDIO, 3060))
             other = replace(first, ref=Ref("episode", 9, 3), path="/library/other.mkv")
             self.assertTrue(waiting.start(other, worker.UNKNOWN_AUDIO, 4060))
+            with db:
+                detections.want(db, VIDEO, 1000, 1060, fresh=True, video=digest(VIDEO))
+            # The first episode leaves Wanted. The second still waits on the file's mark.
+            waiting.schedule("episode", [second.ref, other.ref])
+            self.assertTrue(detections.marked(db, VIDEO))
+            waiting.schedule("episode", [other.ref])
+            self.assertFalse(detections.marked(db, VIDEO))
 
     def test_renamed_item_drops_the_old_paths_mark(self) -> None:
         old = Item(Ref("episode", 7, 3), VIDEO, (), ("tr",), (), untagged=True)

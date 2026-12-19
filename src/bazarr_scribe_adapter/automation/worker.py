@@ -237,6 +237,9 @@ class Worker:
         if waiting is None:
             # Only a waiting check's own mark holds its grace deadline.
             return None
+        if self.queue.shared(item, UNKNOWN_AUDIO):
+            # Another episode of the file may have set the mark's earlier deadline.
+            return waiting
         # A retry moves the queue row past grace. The mark keeps when grace ends.
         mark = detections.deadline(self.db, item.path, time.time())
         return waiting if mark is None else min(mark, waiting)
@@ -248,9 +251,11 @@ class Worker:
             self.db, item.path
         ):
             return
-        # Drop the mark first, so a failure leaves the queue row for a later retry.
-        with self.db:
-            _ = detections.unwant(self.db, item.path, time.time())
+        # Drop the mark first, so a failure leaves the queue row for a later retry. Another
+        # episode of the file may still wait on it.
+        if not self.queue.shared(item, UNKNOWN_AUDIO):
+            with self.db:
+                _ = detections.unwant(self.db, item.path, time.time())
         self.queue.discard(item.ref, UNKNOWN_AUDIO)
 
     def checkable(self, item: Item) -> bool:
