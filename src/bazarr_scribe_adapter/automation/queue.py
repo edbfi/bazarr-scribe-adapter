@@ -92,8 +92,17 @@ class Queue:
                     indexed.append(language)
         return indexed
 
-    def shared(self, item: Item, language: str) -> bool:
-        """Whether another item waits on a search in this language for the same file."""
+    def start(self, item: Item, language: str, ready_at: float) -> bool:
+        """Remember a search and return whether it starts a new grace for its file.
+
+        Another item of the same file, as another episode of a multi-episode file, may
+        already wait on one. Its earlier grace then still holds.
+        """
+        return self.remember(item, "source", language, ready_at) and not self._shared(
+            item, language
+        )
+
+    def _shared(self, item: Item, language: str) -> bool:
         return (
             self.db.execute(
                 """

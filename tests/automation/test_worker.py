@@ -628,16 +628,20 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         await self.scan("automatic", 90_060, 60)
         self.assertEqual(self.claims, [202])
 
-    def test_queue_sees_another_episode_waiting_on_the_same_file(self) -> None:
+    def test_new_check_starts_a_grace_only_for_a_file_no_other_episode_waits_on(self) -> None:
         first = Item(Ref("episode", 7, 3), VIDEO, (), ("tr",), (), untagged=True)
         second = replace(first, ref=Ref("episode", 8, 3))
         with closing(jobs.connect()) as db:
             queue.initialize(db)
             waiting = queue.Queue(db, "main")
-            _ = waiting.remember(first, "source", worker.UNKNOWN_AUDIO, 1060)
-            self.assertTrue(waiting.remember(second, "source", worker.UNKNOWN_AUDIO, 2060))
-            self.assertTrue(waiting.shared(second, worker.UNKNOWN_AUDIO))
-            self.assertFalse(waiting.shared(replace(first, path="/library/other.mkv"), "und"))
+            self.assertTrue(waiting.start(first, worker.UNKNOWN_AUDIO, 1060))
+            # A second episode of the same file keeps the first one's grace.
+            self.assertFalse(waiting.start(second, worker.UNKNOWN_AUDIO, 2060))
+            self.assertEqual(waiting.ready(second.ref, worker.UNKNOWN_AUDIO), 2060)
+            # Neither its own repeat nor another file's episode is affected.
+            self.assertFalse(waiting.start(first, worker.UNKNOWN_AUDIO, 3060))
+            other = replace(first, ref=Ref("episode", 9, 3), path="/library/other.mkv")
+            self.assertTrue(waiting.start(other, worker.UNKNOWN_AUDIO, 4060))
 
     def test_renamed_item_drops_the_old_paths_mark(self) -> None:
         old = Item(Ref("episode", 7, 3), VIDEO, (), ("tr",), (), untagged=True)
