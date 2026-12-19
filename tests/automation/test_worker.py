@@ -23,7 +23,7 @@ from bazarr_scribe_adapter.automation.client import Bazarr
 from bazarr_scribe_adapter.automation.lingarr import Lingarr
 from bazarr_scribe_adapter.automation.models import Item, Kind, Ref, Subtitle
 from bazarr_scribe_adapter.gateway import detection
-from bazarr_scribe_adapter.profiles import Profile
+from bazarr_scribe_adapter.profiles import DEFAULT_LEGACY_PROFILE, Profile
 from bazarr_scribe_adapter.scribe.detect import Detection
 from bazarr_scribe_adapter.settings import Instance, Settings, Sources
 from bazarr_scribe_adapter.storage import budget, detections, jobs
@@ -513,6 +513,56 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         await self.scan("automatic", 4600)
         await self.scan("automatic", 4601)
         self.assertEqual((self.searches, self.checks, self.claims), (3, 1, [202]))
+
+    async def test_upload_during_grace_is_checked_and_grace_still_holds(self) -> None:
+        self.audio = ()
+        self.limits = CHECK_LIMITS
+        # Bazarr searches a new file before the worker has seen it. Nothing funds that.
+        self.assertEqual(self.check_as_bazarr(990), "")
+        await self.scan("automatic", 1000, 60)
+        self.assertEqual((self.searches, self.checks), (0, 0))
+        # Bazarr's next own search uploads the audio before grace ends. The worker marked
+        # it, so Bazarr remembers the real language instead of an empty answer.
+        self.answers = [Detection("tur", 0.97)]
+        self.assertEqual(self.check_as_bazarr(1010), "tr")
+        await self.scan("automatic", 1011, 60)
+        self.assertEqual((self.searches, self.checks, self.claims), (0, 1, []))
+        with closing(jobs.connect()) as db:
+            self.assertFalse(detections.granted(db, VIDEO))
+        # The transcription still waits for the grace that began when the worker saw it.
+        await self.scan("automatic", 1059, 60)
+        self.assertEqual(self.claims, [])
+        await self.scan("automatic", 1060, 60)
+        self.assertEqual((self.searches, self.checks, self.claims), (1, 1, [202]))
+
+    async def test_mark_is_dropped_once_the_language_is_known(self) -> None:
+        self.audio = ()
+        self.limits = CHECK_LIMITS
+        await self.scan("automatic", 1000, 60)
+        # Bazarr learns the audio tag before it uploads the audio again.
+        self.audio = ("tr",)
+        await self.scan("automatic", 1001, 60)
+        self.assertEqual(self.check_as_bazarr(1002), "")
+        self.assertEqual(self.checks, 0)
+
+    async def test_lost_transcript_is_served_again_without_grace(self) -> None:
+        await self.scan("automatic", 1000, 60)
+        await self.scan("automatic", 1060, 60)
+        self.assertEqual(self.claims, [202])
+        fingerprint = hashlib.sha256(PCM).hexdigest()
+        with closing(jobs.connect()) as db:
+            jobs.settle(
+                db,
+                fingerprint,
+                DEFAULT_LEGACY_PROFILE,
+                "1\n00:00:00,500 --> 00:00:01,500\nMerhaba\n\n",
+            )
+        self.indexed = ("tr",)
+        await self.scan("automatic", 1061, 60)
+        # The subtitle is lost, as when Sonarr deletes it with a replaced file record.
+        self.indexed = ()
+        await self.scan("automatic", 1062, 60)
+        self.assertEqual(self.claims, [202, 200])
 
     async def test_check_needs_room_for_one_excerpt(self) -> None:
         self.audio = ()

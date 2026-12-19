@@ -229,6 +229,14 @@ class Worker:
         self.held |= busy
         return busy
 
+    def forget_check(self, item: Item) -> float | None:
+        """Drop a waiting language check and return when its grace ends."""
+        deadline = self.queue.discard(item.ref, UNKNOWN_AUDIO)
+        if deadline is not None:
+            with self.db:
+                detections.unwant(self.db, item.path)
+        return deadline
+
     def reconcile(self, item: Item) -> None:
         for language in self.queue.reconcile(item):
             logger.info("%s · indexed %s", self.label(item.ref), language)
@@ -239,18 +247,22 @@ class Worker:
         if self.config.mode != "dry-run":
             self.reconcile(item)
         item = self.resolved(item)
+        if remaining <= 0:
+            return 0
+        deadline = None
         if self.config.mode != "dry-run" and (item.audio or not item.untagged):
-            # No check is needed. A waiting one would only skew the queue order.
-            self.queue.discard(item.ref, UNKNOWN_AUDIO)
+            # No check is needed. A waiting one would only skew the queue order, but
+            # its grace deadline still holds for the transcription.
+            deadline = self.forget_check(item)
         targets = self.targets(item)
-        if not targets or remaining <= 0:
+        if not targets:
             return 0
         source = source_for(item, self.sources())
         if source:
             return await self._translate(item, source, targets, remaining)
         if self.config.mode == "translate":
             return 0
-        return await self._transcribe(item)
+        return await self._transcribe(item, deadline)
 
     async def _translate(
         self, item: Item, source: Subtitle, targets: list[str], remaining: int
@@ -392,7 +404,7 @@ class Worker:
             return False
         return True
 
-    async def _transcribe(self, item: Item) -> int:
+    async def _transcribe(self, item: Item, deadline: float | None = None) -> int:
         if not item.audio:
             return await self._detect(item) if item.untagged else 0
         ref = item.ref
@@ -416,14 +428,20 @@ class Worker:
         # Give normal Bazarr provider searches a head start. Never hold a transaction
         # while waiting on Bazarr or while it calls back into /asr. The worker grants a
         # language check only after grace, so an item it checked may search at once.
-        checked = detections.granted(self.db, item.path)
-        ready = now if checked else now + self.config.grace_seconds
+        # A transcript the adapter delivered before is served from its cache for free.
+        permit = profile_for(language, default_captions()).permit_key(item.path)
+        skip_grace = detections.granted(self.db, item.path) or budget.replayable(
+            self.db, permit, now
+        )
+        ready = now if skip_grace else now + self.config.grace_seconds
+        if deadline is not None:
+            # Grace began when the worker first saw the untagged audio.
+            ready = min(ready, deadline)
         _ = self.queue.remember(item, "source", language, ready)
         due = self.queue.due(ref, language, now)
         if due is None or self.busy(now):
             return 0
         limits = self.config.limits
-        permit = profile_for(language, default_captions()).permit_key(item.path)
         if limits is None or not budget.eligible(self.db, permit, limits, now):
             logger.debug("%s · no automatic headroom or path unavailable", label)
             return 0
@@ -448,7 +466,7 @@ class Worker:
         if detections.attempted(self.db, item.path):
             logger.debug("%s · audio language unknown after a language check", label)
             if self.config.mode != "dry-run":
-                self.queue.discard(ref, UNKNOWN_AUDIO)
+                _ = self.forget_check(item)
             return 0
         # Check only if an enabled language would lead to a transcription or translation.
         scope = self.sources()
@@ -463,6 +481,10 @@ class Worker:
             self.planned["detect", "audio language"] += 1
             return 0
 
+        # Bazarr may upload the audio before grace ends, and it remembers an empty answer
+        # for up to 12 hours. Check that upload at once so it remembers the real language.
+        with self.db:
+            detections.want(self.db, item.path, now)
         _ = self.queue.remember(item, "source", UNKNOWN_AUDIO, now + self.config.grace_seconds)
         limits = self.config.limits
         if self.queue.due(ref, UNKNOWN_AUDIO, now) is None or self.busy(now):
@@ -507,11 +529,12 @@ class Worker:
         if found.audio:
             logger.info("%s · audio language %s", label, found.audio[0])
         elif not detections.attempted(self.db, item.path):
+            # Bazarr reused an earlier empty answer. It forgets it within 12 hours.
             logger.info("%s · Bazarr sent no language check · retrying later", label)
             return 1
         else:
             logger.info("%s · audio language not enabled or uncertain", label)
-        self.queue.discard(ref, UNKNOWN_AUDIO)
+        _ = self.forget_check(item)
         return 1
 
     async def _search(

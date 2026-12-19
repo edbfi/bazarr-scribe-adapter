@@ -6,6 +6,9 @@
   Re-arming the path funds another. The permit stays available for the transcription.
 - In automatic mode the worker grants one path at a time. The check consumes the grant
   and its excerpts count against the daily and monthly limits.
+- In automatic mode the worker also marks untagged audio it would transcribe. Bazarr's next
+  upload of a marked path is checked at once, even during grace. Bazarr remembers an
+  empty answer for up to 12 hours, so the first answer it gets should be the real one.
 - One check sends at most ``MAX_ATTEMPTS`` excerpts. Each is recorded before it is sent.
 - Each path maps to the audio Bazarr last uploaded for it. The worker reads answers through
   that mapping, so a rename keeps its answer and a replaced file is checked again.
@@ -31,6 +34,9 @@ if TYPE_CHECKING:
 
 MAX_ATTEMPTS = 2
 GRANT_SECONDS = 600
+# The worker renews a mark each time it plans the check. Marks for media that left
+# Bazarr's Wanted list lapse on their own.
+WANT_SECONDS = 7 * 86_400
 logger = logging.getLogger(__name__)
 
 
@@ -56,6 +62,11 @@ def initialize(conn: sqlite3.Connection) -> None:
     """)
     _ = conn.execute("""
         CREATE TABLE IF NOT EXISTS detection_grants (
+            path_hash TEXT PRIMARY KEY, expires REAL NOT NULL
+        )
+    """)
+    _ = conn.execute("""
+        CREATE TABLE IF NOT EXISTS detection_wants (
             path_hash TEXT PRIMARY KEY, expires REAL NOT NULL
         )
     """)
@@ -181,6 +192,13 @@ def _use_grant(conn: sqlite3.Connection, path: str, now: float) -> bool:
     return bool(grant.rowcount)
 
 
+def _use_want(conn: sqlite3.Connection, path: str, now: float) -> bool:
+    mark = conn.execute(
+        "DELETE FROM detection_wants WHERE path_hash = ? AND expires > ?", (path_key(path), now)
+    )
+    return bool(mark.rowcount)
+
+
 def answered(conn: sqlite3.Connection, path: str, now: float) -> None:
     """Spend a worker grant on an answer the cache already holds."""
     with conn:
@@ -244,9 +262,13 @@ def fund(
     if config.mode != "automatic" or limits is None:
         return None
     key = path_key(path)
-    if not _use_grant(conn, path, now):
+    if _use_grant(conn, path, now):
+        name = f"grant:{key}:{now!r}"
+    elif _use_want(conn, path, now):
+        # Unlike a grant, a mark does not end grace for the transcription.
+        name = f"want:{key}:{now!r}"
+    else:
         return None
-    name = f"grant:{key}:{now!r}"
     if not 0 < duration <= limits.max_seconds:
         logger.warning("Automatic language check declined · exceeds per-file duration limit")
         # A free final row stops the worker from asking Bazarr for this audio again.
@@ -342,3 +364,19 @@ def authorize(conn: sqlite3.Connection, path: str, now: float) -> bool:
 
 def revoke(conn: sqlite3.Connection, path: str) -> None:
     _ = conn.execute("DELETE FROM detection_grants WHERE path_hash = ?", (path_key(path),))
+
+
+def want(conn: sqlite3.Connection, path: str, now: float) -> None:
+    """Let Bazarr's next upload of this path spend from the automatic budget, even in grace."""
+    _ = conn.execute("DELETE FROM detection_wants WHERE expires <= ?", (now,))
+    _ = conn.execute(
+        """
+        INSERT INTO detection_wants VALUES (?, ?)
+        ON CONFLICT(path_hash) DO UPDATE SET expires = excluded.expires
+        """,
+        (path_key(path), now + WANT_SECONDS),
+    )
+
+
+def unwant(conn: sqlite3.Connection, path: str) -> None:
+    _ = conn.execute("DELETE FROM detection_wants WHERE path_hash = ?", (path_key(path),))

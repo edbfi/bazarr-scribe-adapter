@@ -183,6 +183,37 @@ class DetectionTests(GatewayCase):
             found = detections.for_path(conn, VIDEO)
         self.assertEqual(found, Detection("tur", 0.99))
 
+    def test_worker_mark_funds_one_metered_check_without_ending_grace(self) -> None:
+        limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)
+        config = Settings(mode="automatic", limits=limits)
+        _ = self.enterContext(patch.object(settings, "load_settings", return_value=config))
+        with closing(jobs.connect()) as conn, conn:
+            detections.want(conn, VIDEO, time.time())
+        self.answers = [Detection("tur", 0.99)]
+        self.assertEqual(self.language(), "tr")
+        with closing(jobs.connect()) as conn:
+            self.assertFalse(detections.granted(conn, VIDEO))
+            self.assertFalse(detections.active(conn, time.time()))
+            # The 2-second check counts against the budget.
+            self.assertTrue(budget.fits(conn, time.time(), limits, 898 * 16_000))
+            self.assertFalse(budget.fits(conn, time.time(), limits, 898 * 16_000 + 1))
+        # The mark was spent. New audio under the same name waits for the worker.
+        self.assertEqual(self.language(bytes(64_000)), "")
+        self.assertEqual(len(self.excerpts), 1)
+
+    def test_worker_mark_lapses_and_needs_automatic_mode(self) -> None:
+        limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)
+        config = Settings(mode="translate", limits=limits)
+        load = self.enterContext(patch.object(settings, "load_settings", return_value=config))
+        with closing(jobs.connect()) as conn, conn:
+            detections.want(conn, VIDEO, time.time())
+        self.assertEqual(self.language(), "")
+        load.return_value = Settings(mode="automatic", limits=limits)
+        with closing(jobs.connect()) as conn, conn:
+            detections.want(conn, VIDEO, time.time() - detections.WANT_SECONDS)
+        self.assertEqual(self.language(), "")
+        self.assertEqual(self.excerpts, [])
+
     def test_automatic_grant_respects_budget(self) -> None:
         limits = budget.Limits(max_seconds=120, daily_seconds=31, monthly_seconds=900)
         config = Settings(mode="automatic", limits=limits)
