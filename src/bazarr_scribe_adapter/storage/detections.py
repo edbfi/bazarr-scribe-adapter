@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, cast
 
 from bazarr_scribe_adapter import settings
 from bazarr_scribe_adapter.scribe.detect import Detection
+from bazarr_scribe_adapter.scribe.speech import FIRST_SAMPLES
 from bazarr_scribe_adapter.storage import budget
 
 if TYPE_CHECKING:
@@ -305,7 +306,8 @@ def fund(
     if _use_grant(conn, path, now):
         _ = unwant(conn, path, now)
         name = f"grant:{key}:{now!r}"
-    elif _use_want(conn, path, now):
+    elif budget.fits(conn, now, limits, FIRST_SAMPLES) and _use_want(conn, path, now):
+        # A mark waits for room in the budget, so a check it cannot pay for does not spend it.
         # During grace a mark does not end grace for the transcription.
         name = f"want:{key}:{now!r}"
     else:
@@ -407,11 +409,14 @@ def revoke(conn: sqlite3.Connection, path: str) -> None:
     _ = conn.execute("DELETE FROM detection_grants WHERE path_hash = ?", (path_key(path),))
 
 
-def want(conn: sqlite3.Connection, path: str, now: float, ready: float, *, fresh: bool) -> None:
+def want(
+    conn: sqlite3.Connection, path: str, now: float, ready: float, *, fresh: bool, video: str
+) -> None:
     """Let Bazarr's next upload of this path spend from the automatic budget, even in grace.
 
     ``ready`` is when grace ends. The earliest one given for the mark holds, unless
-    ``fresh`` starts a new grace period, which makes an older mark stale.
+    ``fresh`` starts a new grace period, which makes an older mark stale. ``video`` is the
+    automation queue's digest of the path, so pruning its waiting check drops the mark.
     """
     key = path_key(path)
     if fresh:
@@ -426,13 +431,8 @@ def want(conn: sqlite3.Connection, path: str, now: float, ready: float, *, fresh
         SET expires = excluded.expires, ready = MIN(ready, excluded.ready)
         WHERE excluded.expires > expires + ? OR excluded.ready < ready
         """,
-        (key, max(ready, now) + WANT_SECONDS, ready, video(path), WANT_SECONDS / 2),
+        (key, max(ready, now) + WANT_SECONDS, ready, video, WANT_SECONDS / 2),
     )
-
-
-def video(path: str) -> str:
-    """The automation queue's digest of a path, so pruning its waiting check drops its mark."""
-    return hashlib.sha256(path.encode()).hexdigest()
 
 
 def drop_videos(conn: sqlite3.Connection, videos: Iterable[str]) -> None:

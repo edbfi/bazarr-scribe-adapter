@@ -15,6 +15,7 @@ from bazarr_scribe_adapter.automation.lifecycle import (
     Observation,
     due,
 )
+from bazarr_scribe_adapter.automation.models import digest
 from bazarr_scribe_adapter.automation.queue import Queue
 from bazarr_scribe_adapter.profiles import (
     configured_languages,
@@ -510,7 +511,9 @@ class Worker:
             # holds when grace ends is real. A new grace period replaces an older mark,
             # left when the item last dropped out of Wanted.
             with self.db:
-                detections.want(self.db, item.path, now, ready, fresh=fresh)
+                detections.want(
+                    self.db, item.path, now, ready, fresh=fresh, video=digest(item.path)
+                )
         limits = self.config.limits
         if self.queue.due(ref, UNKNOWN_AUDIO, now) is None or self.busy(now):
             return 0

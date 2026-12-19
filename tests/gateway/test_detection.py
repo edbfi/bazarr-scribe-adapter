@@ -188,7 +188,7 @@ class DetectionTests(GatewayCase):
         config = Settings(mode="automatic", limits=limits)
         _ = self.enterContext(patch.object(settings, "load_settings", return_value=config))
         with closing(jobs.connect()) as conn, conn:
-            detections.want(conn, VIDEO, time.time(), time.time() + 3600, fresh=True)
+            detections.want(conn, VIDEO, time.time(), time.time() + 3600, fresh=True, video="v")
         self.answers = [Detection("tur", 0.99)]
         self.assertEqual(self.language(), "tr")
         with closing(jobs.connect()) as conn:
@@ -211,7 +211,7 @@ class DetectionTests(GatewayCase):
         with closing(jobs.connect()) as conn:
             self.assertFalse(detections.granted(conn, VIDEO))
             with conn:
-                detections.want(conn, VIDEO, time.time(), time.time(), fresh=True)
+                detections.want(conn, VIDEO, time.time(), time.time(), fresh=True, video="v")
         self.assertEqual(self.language(), "tr")
         with closing(jobs.connect()) as conn:
             self.assertTrue(detections.granted(conn, VIDEO))
@@ -230,10 +230,23 @@ class DetectionTests(GatewayCase):
                 now - detections.WANT_SECONDS,
                 now - detections.WANT_SECONDS,
                 fresh=True,
+                video="v",
             )
         self.assertEqual(self.language(), "tr")
         with closing(jobs.connect()) as conn:
             self.assertFalse(detections.granted(conn, VIDEO))
+
+    def test_worker_mark_waits_for_budget_room(self) -> None:
+        limits = budget.Limits(max_seconds=120, daily_seconds=31, monthly_seconds=900)
+        config = Settings(mode="automatic", limits=limits)
+        _ = self.enterContext(patch.object(settings, "load_settings", return_value=config))
+        with closing(jobs.connect()) as conn, conn:
+            detections.want(conn, VIDEO, time.time(), time.time(), fresh=True, video="v")
+        self.assertEqual(self.language(), "")
+        with closing(jobs.connect()) as conn:
+            self.assertTrue(detections.marked(conn, VIDEO))
+            self.assertFalse(detections.granted(conn, VIDEO))
+        self.assertEqual(self.excerpts, [])
 
     def test_permit_check_after_grace_ends_grace(self) -> None:
         limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)
@@ -241,7 +254,7 @@ class DetectionTests(GatewayCase):
         _ = self.enterContext(patch.object(settings, "load_settings", return_value=config))
         jobs.arm(VIDEO, 2)
         with closing(jobs.connect()) as conn, conn:
-            detections.want(conn, VIDEO, time.time(), time.time(), fresh=True)
+            detections.want(conn, VIDEO, time.time(), time.time(), fresh=True, video="v")
         self.answers = [Detection("tur", 0.99)]
         self.assertEqual(self.language(), "tr")
         with closing(jobs.connect()) as conn:
@@ -255,7 +268,7 @@ class DetectionTests(GatewayCase):
         config = Settings(mode="automatic", limits=limits)
         _ = self.enterContext(patch.object(settings, "load_settings", return_value=config))
         with closing(jobs.connect()) as conn, conn:
-            detections.want(conn, VIDEO, time.time(), time.time(), fresh=True)
+            detections.want(conn, VIDEO, time.time(), time.time(), fresh=True, video="v")
         # A permit too short for the audio funds nothing, and the automatic budget neither.
         jobs.arm(VIDEO, 1.9)
         self.assertEqual(self.language(), "")
@@ -266,7 +279,7 @@ class DetectionTests(GatewayCase):
         config = Settings(mode="translate", limits=limits)
         load = self.enterContext(patch.object(settings, "load_settings", return_value=config))
         with closing(jobs.connect()) as conn, conn:
-            detections.want(conn, VIDEO, time.time(), time.time(), fresh=True)
+            detections.want(conn, VIDEO, time.time(), time.time(), fresh=True, video="v")
         self.assertEqual(self.language(), "")
         load.return_value = Settings(mode="automatic", limits=limits)
         with closing(jobs.connect()) as conn, conn:
@@ -277,6 +290,7 @@ class DetectionTests(GatewayCase):
                 now - detections.WANT_SECONDS,
                 now - detections.WANT_SECONDS,
                 fresh=True,
+                video="v",
             )
         self.assertEqual(self.language(), "")
         # Bazarr would forget an empty answer before a grace that ends over 12 hours away.
@@ -287,6 +301,7 @@ class DetectionTests(GatewayCase):
                 now,
                 now + detections.PROVIDER_MEMORY_SECONDS + 60,
                 fresh=True,
+                video="v",
             )
         self.assertEqual(self.language(), "")
         self.assertEqual(self.excerpts, [])
