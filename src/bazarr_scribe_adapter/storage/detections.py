@@ -6,10 +6,11 @@
   Re-arming the path funds another. The permit stays available for the transcription.
 - In automatic mode the worker grants one path at a time. The check consumes the grant
   and its excerpts count against the daily and monthly limits.
-- In automatic mode the worker also marks untagged audio it would transcribe. Once grace
-  has under 12 hours left, Bazarr's next upload of a marked path is checked at once.
-  Bazarr remembers an empty answer for up to 12 hours, so the answer it holds when grace
-  ends is the real one. Once grace has ended the mark acts as a grant.
+- In automatic mode the worker also marks untagged audio whose language could lead to a
+  transcription or translation. Once grace has under 12 hours left, Bazarr's next upload
+  of a marked path is checked at once. Bazarr remembers an empty answer for up to 12
+  hours, so the answer it holds when grace ends is the real one. Once grace has ended the
+  mark acts as a grant.
 - One check sends at most ``MAX_ATTEMPTS`` excerpts. Each is recorded before it is sent.
 - Each path maps to the audio Bazarr last uploaded for it. The worker reads answers through
   that mapping, so a rename keeps its answer and a replaced file is checked again.
