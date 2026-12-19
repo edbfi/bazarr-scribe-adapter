@@ -291,16 +291,26 @@ class DetectionTests(GatewayCase):
         jobs.arm(VIDEO, 2)
         with closing(jobs.connect()) as conn, conn:
             detections.want(conn, VIDEO, time.time(), time.time(), fresh=True, video="v")
-            self.assertTrue(detections.authorize(conn, VIDEO, time.time()))
         self.answers = [Detection("tur", 0.99)]
         self.assertEqual(self.language(), "tr")
         with closing(jobs.connect()) as conn:
             self.assertTrue(detections.granted(conn, VIDEO))
             self.assertFalse(detections.marked(conn, VIDEO))
-            # A grant left by the worker's timed-out request no longer holds its slot.
-            self.assertFalse(detections.active(conn, time.time()))
             # The permit paid, so the automatic budget is untouched.
             self.assertTrue(budget.fits(conn, time.time(), limits, 900 * 16_000))
+
+    def test_permit_check_spends_a_waiting_worker_grant(self) -> None:
+        limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)
+        config = Settings(mode="automatic", limits=limits)
+        _ = self.enterContext(patch.object(settings, "load_settings", return_value=config))
+        jobs.arm(VIDEO, 2)
+        # The worker's request timed out, so its grant was not revoked.
+        with closing(jobs.connect()) as conn, conn:
+            self.assertTrue(detections.authorize(conn, VIDEO, time.time()))
+        self.answers = [Detection("tur", 0.99)]
+        self.assertEqual(self.language(), "tr")
+        with closing(jobs.connect()) as conn:
+            self.assertFalse(detections.active(conn, time.time()))
 
     def test_armed_permit_takes_over_a_worker_mark(self) -> None:
         limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)

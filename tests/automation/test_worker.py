@@ -628,6 +628,17 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         await self.scan("automatic", 90_060, 60)
         self.assertEqual(self.claims, [202])
 
+    def test_queue_sees_another_episode_waiting_on_the_same_file(self) -> None:
+        first = Item(Ref("episode", 7, 3), VIDEO, (), ("tr",), (), untagged=True)
+        second = replace(first, ref=Ref("episode", 8, 3))
+        with closing(jobs.connect()) as db:
+            queue.initialize(db)
+            waiting = queue.Queue(db, "main")
+            _ = waiting.remember(first, "source", worker.UNKNOWN_AUDIO, 1060)
+            self.assertTrue(waiting.remember(second, "source", worker.UNKNOWN_AUDIO, 2060))
+            self.assertTrue(waiting.shared(second, worker.UNKNOWN_AUDIO))
+            self.assertFalse(waiting.shared(replace(first, path="/library/other.mkv"), "und"))
+
     def test_renamed_item_drops_the_old_paths_mark(self) -> None:
         old = Item(Ref("episode", 7, 3), VIDEO, (), ("tr",), (), untagged=True)
         with closing(jobs.connect()) as db:

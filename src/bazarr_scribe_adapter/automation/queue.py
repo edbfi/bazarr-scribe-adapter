@@ -92,6 +92,19 @@ class Queue:
                     indexed.append(language)
         return indexed
 
+    def shared(self, item: Item, language: str) -> bool:
+        """Whether another item waits on a search in this language for the same file."""
+        return (
+            self.db.execute(
+                """
+                SELECT 1 FROM automation WHERE video=? AND action='source' AND language=?
+                AND NOT (instance=? AND kind=? AND media_id=?) LIMIT 1
+                """,
+                (_identity(item), language, self.instance, item.ref.kind, item.ref.id),
+            ).fetchone()
+            is not None
+        )
+
     def ready(self, ref: Ref, language: str) -> float | None:
         """Return when a search may next run, if one is waiting."""
         row = cast(

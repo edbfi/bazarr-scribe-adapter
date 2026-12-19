@@ -516,7 +516,9 @@ class Worker:
             self.planned["detect", "audio language"] += 1
             return 0
 
-        fresh = self.queue.remember(item, "source", UNKNOWN_AUDIO, now + self.config.grace_seconds)
+        fresh = self.queue.remember(
+            item, "source", UNKNOWN_AUDIO, now + self.config.grace_seconds
+        ) and not self.queue.shared(item, UNKNOWN_AUDIO)
         ready = self.queue.ready(ref, UNKNOWN_AUDIO)
         if ready is not None:
             # Bazarr remembers an empty answer until its providers renew, within 12 hours.
