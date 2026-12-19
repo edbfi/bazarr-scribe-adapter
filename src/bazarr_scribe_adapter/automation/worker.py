@@ -247,20 +247,20 @@ class Worker:
         if self.config.mode != "dry-run":
             self.reconcile(item)
         item = self.resolved(item)
+        live = self.config.mode != "dry-run"
+        known = bool(item.audio) or not item.untagged
+        targets = self.targets(item)
+        if live and not known and not targets:
+            # Nothing left to fill, so Bazarr's next upload should not be checked.
+            _ = self.forget_check(item)
         if remaining <= 0:
             return 0
         deadline = None
-        live = self.config.mode != "dry-run"
-        known = bool(item.audio) or not item.untagged
         if live and known:
             # No check is needed. A waiting one would only skew the queue order, but
             # its grace deadline still holds for the transcription.
             deadline = self.forget_check(item)
-        targets = self.targets(item)
         if not targets:
-            if live and not known:
-                # Nothing left to fill, so Bazarr's next upload should not be checked.
-                _ = self.forget_check(item)
             return 0
         source = source_for(item, self.sources())
         if source:
