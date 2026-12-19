@@ -658,6 +658,18 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         await self.scan("automatic", 1060, 60)
         self.assertEqual(self.claims, [202])
 
+    async def test_no_check_when_the_heard_language_only_feeds_itself(self) -> None:
+        self.audio = ()
+        self.limits = CHECK_LIMITS
+        # A Turkish subtitle is indexed, as one for the hearing impaired, and Turkish is the
+        # only target. Hearing Turkish would make it the source for nothing to translate.
+        self.targets = ("tr",)
+        self.missing = ("tr",)
+        self.indexed = ("tr",)
+        await self.scan("automatic", 1000, 60)
+        self.assertEqual(self.check_as_bazarr(1010), "")
+        self.assertEqual(self.checks, 0)
+
     async def test_scan_during_a_check_keeps_the_grace_deadline(self) -> None:
         self.audio = ()
         self.limits = CHECK_LIMITS

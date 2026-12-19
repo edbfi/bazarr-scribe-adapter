@@ -1,6 +1,7 @@
 import json
 import time
 from contextlib import closing
+from dataclasses import replace
 from typing import TYPE_CHECKING, cast, final, override
 from unittest.mock import patch
 
@@ -263,6 +264,25 @@ class DetectionTests(GatewayCase):
             self.assertTrue(detections.attempted(conn, VIDEO))
             self.assertFalse(detections.marked(conn, VIDEO))
         self.assertEqual(self.excerpts, [])
+
+    def test_grant_reuses_an_uncertain_answer_without_budget_room(self) -> None:
+        limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)
+        config = Settings(mode="automatic", limits=limits)
+        load = self.enterContext(patch.object(settings, "load_settings", return_value=config))
+        jobs.arm(VIDEO, 120)
+        self.answers = [Detection("tur", 0.4), Detection("tur", 0.5)]
+        self.assertEqual(self.language(LONG_PCM), "und")
+        load.return_value = Settings(
+            mode="automatic", limits=replace(limits, daily_seconds=31, monthly_seconds=31)
+        )
+        with closing(jobs.connect()) as conn, conn:
+            self.assertTrue(detections.authorize(conn, VIDEO, time.time()))
+        with self.assertNoLogs(detection.logger, "WARNING"):
+            self.assertEqual(self.language(LONG_PCM), "und")
+        with closing(jobs.connect()) as conn:
+            # The grant is spent on the free reuse rather than holding the worker's slot.
+            self.assertFalse(detections.active(conn, time.time()))
+        self.assertEqual(len(self.excerpts), 2)
 
     def test_permit_check_after_grace_ends_grace(self) -> None:
         limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)

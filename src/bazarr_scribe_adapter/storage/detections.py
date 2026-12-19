@@ -331,8 +331,13 @@ def fund(
     # spend it. The first excerpt is the whole audio when that is shorter. Audio over the
     # per-file limit costs nothing to decline.
     fits = 0 < duration <= limits.max_seconds
-    if fits and not budget.fits(
-        conn, now, limits, min(FIRST_SAMPLES, round(duration * pcm.SAMPLE_RATE))
+    # Audio checked before reuses its earlier answer for free.
+    if (
+        fits
+        and not attempted(conn, path)
+        and not budget.fits(
+            conn, now, limits, min(FIRST_SAMPLES, round(duration * pcm.SAMPLE_RATE))
+        )
     ):
         return None
     if _use_grant(conn, path, now):

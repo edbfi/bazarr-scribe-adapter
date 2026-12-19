@@ -255,11 +255,16 @@ class Worker:
     def checkable(self, item: Item) -> bool:
         """Whether learning the audio language could lead to a transcription or translation."""
         scope = self.sources()
-        return any(
-            source_for(heard, scope) or self.useful(heard, language)
-            for language in configured_languages()
-            for heard in (replace(item, audio=(language,)),)
-        )
+        for language in configured_languages():
+            heard = replace(item, audio=(language,))
+            source = source_for(heard, scope)
+            if source is not None:
+                # The worker then translates from that source and never transcribes.
+                if any(target != source.language for target in self.targets(heard)):
+                    return True
+            elif self.useful(heard, language):
+                return True
+        return False
 
     def reconcile(self, item: Item) -> None:
         for language in self.queue.reconcile(item):
