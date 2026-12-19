@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
 from bazarr_scribe_adapter.automation.models import Ref, digest
+from bazarr_scribe_adapter.storage import detections
 
 if TYPE_CHECKING:
     import sqlite3
@@ -134,19 +135,25 @@ class Queue:
         # must not consume the entire search allowance on every scan.
         # Queue rows are written by remember() with integer media IDs and a numeric deadline.
         rows = cast(
-            "list[tuple[int, int | None, float]]",
+            "list[tuple[int, int | None, float, str]]",
             self.db.execute(
                 """
-                SELECT media_id,series_id,ready_at FROM automation
+                SELECT media_id,series_id,ready_at,video FROM automation
                 WHERE instance=? AND kind=? AND action='source'
                 """,
                 (self.instance, kind),
             ).fetchall(),
         )
-        due = {Ref(kind, mid, series): ready for mid, series, ready in rows}
+        due = {Ref(kind, mid, series): ready for mid, series, ready, _ in rows}
+        gone = due.keys() - set(wanted)
         with self.db:
             _ = self.db.executemany(
                 "DELETE FROM automation WHERE instance=? AND kind=? AND media_id=? AND action='source'",
-                ((self.instance, kind, ref.id) for ref in due.keys() - set(wanted)),
+                ((self.instance, kind, ref.id) for ref in gone),
+            )
+            # Bazarr may still upload an item that left Wanted. Its check no longer waits.
+            detections.drop_videos(
+                self.db,
+                {video for mid, series, _, video in rows if Ref(kind, mid, series) in gone},
             )
         wanted.sort(key=lambda ref: due.get(ref, 0))

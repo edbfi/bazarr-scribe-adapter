@@ -67,9 +67,11 @@ def initialize(conn: sqlite3.Connection) -> None:
     """)
     _ = conn.execute("""
         CREATE TABLE IF NOT EXISTS detection_wants (
-            path_hash TEXT PRIMARY KEY, expires REAL NOT NULL, ready REAL NOT NULL
+            path_hash TEXT PRIMARY KEY, expires REAL NOT NULL, ready REAL NOT NULL,
+            video TEXT NOT NULL
         )
     """)
+    _ = conn.execute("CREATE INDEX IF NOT EXISTS detection_wants_video ON detection_wants(video)")
 
 
 def path_key(path: str) -> str:
@@ -226,7 +228,7 @@ def _use_want(conn: sqlite3.Connection, path: str, now: float) -> bool:
 
 def _settle_want(conn: sqlite3.Connection, path: str, now: float) -> None:
     """Drop the mark of a path checked some other way. After grace, that ends grace too."""
-    ready = unwant(conn, path)
+    ready = unwant(conn, path, now)
     if ready is not None and ready <= now:
         _ = conn.execute("UPDATE path_audio SET granted = 1 WHERE path_hash = ?", (path_key(path),))
 
@@ -298,7 +300,7 @@ def fund(
         return None
     key = path_key(path)
     if _use_grant(conn, path, now):
-        _ = unwant(conn, path)
+        _ = unwant(conn, path, now)
         name = f"grant:{key}:{now!r}"
     elif _use_want(conn, path, now):
         # During grace a mark does not end grace for the transcription.
@@ -420,13 +422,23 @@ def want(
     # Renew a mark only when half its margin is used, so a pass does not rewrite every mark.
     _ = conn.execute(
         """
-        INSERT INTO detection_wants VALUES (?, ?, ?)
+        INSERT INTO detection_wants VALUES (?, ?, ?, ?)
         ON CONFLICT(path_hash) DO UPDATE
         SET expires = excluded.expires, ready = MIN(ready, excluded.ready)
         WHERE excluded.expires > expires + ? OR excluded.ready < ready
         """,
-        (key, max(ready, now) + margin, ready, margin / 2),
+        (key, max(ready, now) + margin, ready, video(path), margin / 2),
     )
+
+
+def video(path: str) -> str:
+    """The automation queue's digest of a path, so pruning its waiting check drops its mark."""
+    return hashlib.sha256(path.encode()).hexdigest()
+
+
+def drop_videos(conn: sqlite3.Connection, videos: Iterable[str]) -> None:
+    """Drop the marks of paths whose waiting checks the automation queue pruned."""
+    _ = conn.executemany("DELETE FROM detection_wants WHERE video = ?", ((v,) for v in videos))
 
 
 def marked(conn: sqlite3.Connection, path: str) -> bool:
@@ -439,12 +451,13 @@ def marked(conn: sqlite3.Connection, path: str) -> bool:
     )
 
 
-def unwant(conn: sqlite3.Connection, path: str) -> float | None:
-    """Drop the path's mark and return when its grace ends, if it had one."""
+def unwant(conn: sqlite3.Connection, path: str, now: float) -> float | None:
+    """Drop the path's mark and return when its grace ends, if it had not lapsed."""
     mark = cast(
-        "tuple[float] | None",
+        "tuple[float, float] | None",
         conn.execute(
-            "DELETE FROM detection_wants WHERE path_hash = ? RETURNING ready", (path_key(path),)
+            "DELETE FROM detection_wants WHERE path_hash = ? RETURNING ready, expires",
+            (path_key(path),),
         ).fetchone(),
     )
-    return None if mark is None else mark[0]
+    return None if mark is None or mark[1] <= now else mark[0]

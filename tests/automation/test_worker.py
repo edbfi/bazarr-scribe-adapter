@@ -605,7 +605,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         await self.scan("automatic", 90_060, 60)
         self.assertEqual(self.claims, [202])
 
-    async def test_mark_lapses_soon_after_grace_once_the_item_leaves_wanted(self) -> None:
+    async def test_mark_is_dropped_once_the_item_leaves_wanted(self) -> None:
         self.audio = ()
         self.limits = CHECK_LIMITS
         await self.scan("automatic", 1000, 60)
@@ -613,7 +613,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         await self.scan("automatic", 1010, 60)
         # Bazarr uploads it before the worker sees it back in Wanted.
         self.missing = ("tr", "da")
-        self.assertEqual(self.check_as_bazarr(1060 + 3600), "")
+        self.assertEqual(self.check_as_bazarr(1070), "")
         self.assertEqual(self.checks, 0)
 
     async def test_scan_during_a_check_keeps_the_grace_deadline(self) -> None:

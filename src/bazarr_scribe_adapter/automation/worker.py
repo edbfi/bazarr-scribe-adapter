@@ -238,10 +238,13 @@ class Worker:
             return None
         # Drop the mark first, so a failure leaves the queue row for a later retry.
         with self.db:
-            mark = detections.unwant(self.db, item.path)
+            mark = detections.unwant(self.db, item.path, time.time())
         waiting = self.queue.discard(item.ref, UNKNOWN_AUDIO)
+        if waiting is None:
+            # Only a waiting check's own mark holds its grace deadline.
+            return None
         # A retry moves the queue row past grace. The mark keeps when grace ends.
-        return min((t for t in (mark, waiting) if t is not None), default=None)
+        return waiting if mark is None else min(mark, waiting)
 
     def checkable(self, item: Item) -> bool:
         """Whether learning the audio language could lead to a transcription or translation."""

@@ -215,8 +215,19 @@ class DetectionTests(GatewayCase):
         self.assertEqual(self.language(), "tr")
         with closing(jobs.connect()) as conn:
             self.assertTrue(detections.granted(conn, VIDEO))
-            self.assertIsNone(detections.unwant(conn, VIDEO))
+            self.assertFalse(detections.marked(conn, VIDEO))
         self.assertEqual(len(self.excerpts), 1)
+
+    def test_lapsed_mark_does_not_end_grace(self) -> None:
+        jobs.arm(VIDEO, 2)
+        self.answers = [Detection("tur", 0.99)]
+        self.assertEqual(self.language(), "tr")
+        with closing(jobs.connect()) as conn, conn:
+            now = time.time()
+            detections.want(conn, VIDEO, now - 7200, now - 7200, fresh=True, margin=3600)
+        self.assertEqual(self.language(), "tr")
+        with closing(jobs.connect()) as conn:
+            self.assertFalse(detections.granted(conn, VIDEO))
 
     def test_permit_check_after_grace_ends_grace(self) -> None:
         limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)
