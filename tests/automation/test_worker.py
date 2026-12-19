@@ -4,6 +4,7 @@ import itertools
 import json
 import math
 import os
+import sqlite3
 import tempfile
 import unittest
 from collections import Counter
@@ -21,7 +22,7 @@ from bazarr_scribe_adapter import cli, settings
 from bazarr_scribe_adapter.automation import lifecycle, queue, service, worker
 from bazarr_scribe_adapter.automation.client import Bazarr
 from bazarr_scribe_adapter.automation.lingarr import Lingarr
-from bazarr_scribe_adapter.automation.models import Item, Kind, Ref, Subtitle
+from bazarr_scribe_adapter.automation.models import Item, Kind, Ref, Subtitle, digest
 from bazarr_scribe_adapter.gateway import detection
 from bazarr_scribe_adapter.profiles import DEFAULT_LEGACY_PROFILE, Profile
 from bazarr_scribe_adapter.scribe.detect import Detection
@@ -29,7 +30,6 @@ from bazarr_scribe_adapter.settings import Instance, Settings, Sources
 from bazarr_scribe_adapter.storage import budget, detections, jobs
 
 if TYPE_CHECKING:
-    import sqlite3
     from collections.abc import Callable
 
 VIDEO = "/library/episode.mkv"
@@ -626,6 +626,36 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         await self.scan("automatic", 90_000, 60)
         self.assertEqual(self.claims, [])
         await self.scan("automatic", 90_060, 60)
+        self.assertEqual(self.claims, [202])
+
+    def test_renamed_item_drops_the_old_paths_mark(self) -> None:
+        old = Item(Ref("episode", 7, 3), VIDEO, (), ("tr",), (), untagged=True)
+        with closing(jobs.connect()) as db:
+            queue.initialize(db)
+            waiting = queue.Queue(db, "main")
+            _ = waiting.remember(old, "source", worker.UNKNOWN_AUDIO, 1060)
+            with db:
+                detections.want(db, VIDEO, 1000, 1060, fresh=True, video=digest(VIDEO))
+            _ = waiting.reconcile(replace(old, path="/library/renamed.mkv"))
+            self.assertFalse(detections.marked(db, VIDEO))
+
+    async def test_failed_save_keeps_the_grace_deadline(self) -> None:
+        self.audio = ()
+        self.limits = CHECK_LIMITS
+        await self.scan("automatic", 1000, 60)
+        self.answers = [Detection("tur", 0.97)]
+        self.assertEqual(self.check_as_bazarr(1010), "tr")
+        remember = queue.Queue.remember
+
+        def fail(self: queue.Queue, item: Item, action: str, language: str, ready: float) -> bool:
+            if language == "tr":
+                raise sqlite3.OperationalError("database is locked")
+            return remember(self, item, action, language, ready)
+
+        # The pass logs the failure and moves on.
+        with patch.object(queue.Queue, "remember", fail):
+            await self.scan("automatic", 1011, 60)
+        await self.scan("automatic", 1060, 60)
         self.assertEqual(self.claims, [202])
 
     async def test_scan_during_a_check_keeps_the_grace_deadline(self) -> None:

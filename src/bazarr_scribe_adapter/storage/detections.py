@@ -440,6 +440,18 @@ def drop_videos(conn: sqlite3.Connection, videos: Iterable[str]) -> None:
     _ = conn.executemany("DELETE FROM detection_wants WHERE video = ?", ((v,) for v in videos))
 
 
+def deadline(conn: sqlite3.Connection, path: str, now: float) -> float | None:
+    """Return when grace ends for the path's mark, if it has not lapsed."""
+    mark = cast(
+        "tuple[float] | None",
+        conn.execute(
+            "SELECT ready FROM detection_wants WHERE path_hash = ? AND expires > ?",
+            (path_key(path), now),
+        ).fetchone(),
+    )
+    return None if mark is None else mark[0]
+
+
 def marked(conn: sqlite3.Connection, path: str) -> bool:
     """Whether the path has a mark, lapsed or not."""
     return (

@@ -77,10 +77,16 @@ class Queue:
         key = (self.instance, item.ref.kind, item.ref.id)
         indexed: list[str] = []
         with self.db:
-            _ = self.db.execute(
-                "DELETE FROM automation WHERE instance=? AND kind=? AND media_id=? AND video<>?",
-                (*key, _identity(item)),
+            stale = cast(
+                "list[tuple[str]]",
+                self.db.execute(
+                    """DELETE FROM automation WHERE instance=? AND kind=? AND media_id=?
+                    AND video<>? RETURNING video""",
+                    (*key, _identity(item)),
+                ).fetchall(),
             )
+            # Another file may take over the old path. Its checks no longer wait.
+            detections.drop_videos(self.db, {video for (video,) in stale})
             for language in sorted({sub.language for sub in item.subtitles if not sub.forced}):
                 done = self.db.execute(
                     """DELETE FROM automation WHERE instance=? AND kind=? AND media_id=?

@@ -230,22 +230,27 @@ class Worker:
         self.held |= busy
         return busy
 
-    def forget_check(self, item: Item) -> float | None:
-        """Drop a waiting language check and return when its grace ends."""
-        # Skip the writes when nothing waits. Audio Bazarr has since tagged may still have both.
-        if self.queue.ready(item.ref, UNKNOWN_AUDIO) is None and not detections.marked(
-            self.db, item.path
-        ):
-            return None
-        # Drop the mark first, so a failure leaves the queue row for a later retry.
-        with self.db:
-            mark = detections.unwant(self.db, item.path, time.time())
-        waiting = self.queue.discard(item.ref, UNKNOWN_AUDIO)
+    def check_deadline(self, item: Item) -> float | None:
+        """Return when grace ends for a waiting language check."""
+        waiting = self.queue.ready(item.ref, UNKNOWN_AUDIO)
         if waiting is None:
             # Only a waiting check's own mark holds its grace deadline.
             return None
         # A retry moves the queue row past grace. The mark keeps when grace ends.
+        mark = detections.deadline(self.db, item.path, time.time())
         return waiting if mark is None else min(mark, waiting)
+
+    def forget_check(self, item: Item) -> None:
+        """Drop a waiting language check and its mark."""
+        # Skip the writes when nothing waits. Audio Bazarr has since tagged may still have both.
+        if self.queue.ready(item.ref, UNKNOWN_AUDIO) is None and not detections.marked(
+            self.db, item.path
+        ):
+            return
+        # Drop the mark first, so a failure leaves the queue row for a later retry.
+        with self.db:
+            _ = detections.unwant(self.db, item.path, time.time())
+        _ = self.queue.discard(item.ref, UNKNOWN_AUDIO)
 
     def checkable(self, item: Item) -> bool:
         """Whether learning the audio language could lead to a transcription or translation."""
@@ -272,23 +277,25 @@ class Worker:
         if not known and not (targets and self.checkable(item)):
             if live:
                 # No check is useful, so Bazarr's next upload should not be checked.
-                _ = self.forget_check(item)
+                self.forget_check(item)
             return 0
         if remaining <= 0:
             return 0
-        deadline = None
-        if live and known:
-            # No check is needed. A waiting one would only skew the queue order, but
-            # its grace deadline still holds for the transcription.
-            deadline = self.forget_check(item)
-        if not targets:
-            return 0
-        source = source_for(item, self.sources())
+        # No check is needed. A waiting one would only skew the queue order, but its grace
+        # deadline still holds for the transcription.
+        settle = live and known
+        deadline = self.check_deadline(item) if settle else None
+        outcome = 0
+        source = source_for(item, self.sources()) if targets else None
         if source:
-            return await self._translate(item, source, targets, remaining)
-        if self.config.mode == "translate":
-            return 0
-        return await self._transcribe(item, deadline)
+            outcome = await self._translate(item, source, targets, remaining)
+        elif targets and self.config.mode != "translate":
+            outcome = await self._transcribe(item, deadline)
+        if settle:
+            # The transcription has saved the deadline, so the check can go. After an
+            # error it stays for the next pass.
+            self.forget_check(item)
+        return outcome
 
     async def _translate(
         self, item: Item, source: Subtitle, targets: list[str], remaining: int
@@ -496,7 +503,7 @@ class Worker:
                 with detections.idle() as idle:
                     if idle and not self.resolved(item).audio:
                         logger.debug("%s · audio language unknown after a language check", label)
-                        _ = self.forget_check(item)
+                        self.forget_check(item)
             return 0
         if self.config.mode == "dry-run":
             logger.debug("%s · would check audio language after grace", label)
@@ -565,7 +572,7 @@ class Worker:
             logger.info("%s · Bazarr sent no language check · retrying later", label)
             return 1
         logger.info("%s · audio language not enabled or uncertain", label)
-        _ = self.forget_check(item)
+        self.forget_check(item)
         return 1
 
     async def _search(
