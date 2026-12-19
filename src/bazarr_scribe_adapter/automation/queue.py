@@ -20,7 +20,9 @@ def initialize(db: sqlite3.Connection) -> None:
             PRIMARY KEY(instance, kind, media_id, action, language)
         )
     """)
-    _ = db.execute("CREATE INDEX IF NOT EXISTS automation_video ON automation(video)")
+    _ = db.execute(
+        "CREATE INDEX IF NOT EXISTS automation_video ON automation(video, action, language)"
+    )
 
 
 def _identity(item: Item) -> str:
@@ -60,13 +62,15 @@ class Queue:
             )
             return bool(row.rowcount)
 
-    def discard(self, ref: Ref, language: str) -> None:
+    def forget_check(self, item: Item) -> None:
+        """Drop an item's waiting language check and fit its file's mark to those left."""
         with self.db:
             _ = self.db.execute(
                 """DELETE FROM automation WHERE instance=? AND kind=? AND media_id=?
                 AND action='source' AND language=?""",
-                (self.instance, ref.kind, ref.id, language),
+                (self.instance, item.ref.kind, item.ref.id, UNKNOWN_AUDIO),
             )
+            self._settle_marks({_identity(item)})
 
     def reconcile(self, item: Item) -> list[str]:
         """Drop stale paths and return source languages Bazarr has since indexed."""

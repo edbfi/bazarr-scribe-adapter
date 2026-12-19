@@ -657,6 +657,15 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(detections.deadline(db, VIDEO, 1000), 2060)
             waiting.schedule("episode", [other.ref])
             self.assertFalse(detections.marked(db, VIDEO))
+            # Forgetting the check of an episode that shares a file fits the mark the same way.
+            for item, ready in ((first, 1060), (second, 2060)):
+                _ = waiting.start(item, UNKNOWN_AUDIO, ready)
+            with db:
+                detections.want(db, VIDEO, 1000, 1060, fresh=True, video=digest(VIDEO))
+            waiting.forget_check(first)
+            self.assertEqual(detections.deadline(db, VIDEO, 1000), 2060)
+            waiting.forget_check(second)
+            self.assertFalse(detections.marked(db, VIDEO))
 
     def test_renamed_item_drops_the_old_paths_mark(self) -> None:
         old = Item(Ref("episode", 7, 3), VIDEO, (), ("tr",), (), untagged=True)

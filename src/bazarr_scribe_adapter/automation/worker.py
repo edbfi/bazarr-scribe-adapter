@@ -252,11 +252,8 @@ class Worker:
             shared or not detections.marked(self.db, item.path)
         ):
             return
-        # Drop the mark first, so a failure leaves the queue row for a later retry.
-        if not shared:
-            with self.db:
-                _ = detections.unwant(self.db, item.path, time.time())
-        self.queue.discard(item.ref, UNKNOWN_AUDIO)
+        # Another episode still waiting keeps the mark, with its own grace.
+        self.queue.forget_check(item)
 
     def checkable(self, item: Item) -> bool:
         """Whether learning the audio language could lead to a transcription or translation."""
