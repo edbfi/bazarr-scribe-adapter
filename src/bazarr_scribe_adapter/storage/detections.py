@@ -6,10 +6,10 @@
   Re-arming the path funds another. The permit stays available for the transcription.
 - In automatic mode the worker grants one path at a time. The check consumes the grant
   and its excerpts count against the daily and monthly limits.
-- In automatic mode the worker also marks untagged audio it would transcribe, once grace
-  has under 12 hours left. Bazarr remembers an empty answer for up to 12 hours, so the
-  answer it holds when grace ends should be the real one. Bazarr's next upload of a marked
-  path is checked at once, even during grace. Once grace has ended the mark acts as a grant.
+- In automatic mode the worker also marks untagged audio it would transcribe. Once grace
+  has under 12 hours left, Bazarr's next upload of a marked path is checked at once.
+  Bazarr remembers an empty answer for up to 12 hours, so the answer it holds when grace
+  ends is the real one. Once grace has ended the mark acts as a grant.
 - One check sends at most ``MAX_ATTEMPTS`` excerpts. Each is recorded before it is sent.
 - Each path maps to the audio Bazarr last uploaded for it. The worker reads answers through
   that mapping, so a rename keeps its answer and a replaced file is checked again.
@@ -213,8 +213,12 @@ def _use_want(conn: sqlite3.Connection, path: str, now: float) -> bool:
     mark = cast(
         "tuple[float] | None",
         conn.execute(
-            "DELETE FROM detection_wants WHERE path_hash = ? AND expires > ? RETURNING ready",
-            (key, now),
+            """
+            DELETE FROM detection_wants WHERE path_hash = ? AND expires > ? AND ready <= ?
+            RETURNING ready
+            """,
+            # An empty answer Bazarr got before this window is gone by the end of grace.
+            (key, now, now + PROVIDER_MEMORY_SECONDS),
         ).fetchone(),
     )
     if mark is not None and mark[0] <= now:
@@ -228,7 +232,7 @@ def answered(conn: sqlite3.Connection, path: str, now: float) -> None:
     with conn:
         if not _use_grant(conn, path, now):
             _ = _use_want(conn, path, now)
-        unwant(conn, path)
+        _ = unwant(conn, path)
 
 
 @dataclass(frozen=True)
@@ -283,7 +287,7 @@ def fund(
         name = f"permit:{key}:{row[0]!r}"
         if not _spent(conn, name):
             # The permit pays for the check the mark was waiting for.
-            unwant(conn, path)
+            _ = unwant(conn, path)
             return Funding(name, metered=False)
     config = settings.load_settings()
     limits = config.limits
@@ -291,7 +295,7 @@ def fund(
         return None
     key = path_key(path)
     if _use_grant(conn, path, now):
-        unwant(conn, path)
+        _ = unwant(conn, path)
         name = f"grant:{key}:{now!r}"
     elif _use_want(conn, path, now):
         # During grace a mark does not end grace for the transcription.
@@ -411,5 +415,12 @@ def want(conn: sqlite3.Connection, path: str, now: float, ready: float) -> None:
     )
 
 
-def unwant(conn: sqlite3.Connection, path: str) -> None:
-    _ = conn.execute("DELETE FROM detection_wants WHERE path_hash = ?", (path_key(path),))
+def unwant(conn: sqlite3.Connection, path: str) -> float | None:
+    """Drop the path's mark and return when its grace ends, if it had one."""
+    mark = cast(
+        "tuple[float] | None",
+        conn.execute(
+            "DELETE FROM detection_wants WHERE path_hash = ? RETURNING ready", (path_key(path),)
+        ).fetchone(),
+    )
+    return None if mark is None else mark[0]

@@ -538,9 +538,9 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         await self.scan("automatic", 1000, grace)
         # Bazarr forgets an empty answer this early before grace ends.
         self.assertEqual(self.check_as_bazarr(1010), "")
-        await self.scan("automatic", 1000 + grace - 43_200, grace)
+        # Uploads from 12 hours before grace ends are checked, even before the next scan.
         self.answers = [Detection("tur", 0.97)]
-        self.assertEqual(self.check_as_bazarr(1001 + grace - 43_200), "tr")
+        self.assertEqual(self.check_as_bazarr(1000 + grace - 43_200), "tr")
         self.assertEqual(self.checks, 1)
 
     async def test_upload_after_grace_transcribes_at_once(self) -> None:
@@ -557,6 +557,18 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.check_as_bazarr(1100), "tr")
         await self.scan("automatic", 1101, 60)
         self.assertEqual((self.searches, self.checks, self.claims), (2, 1, [202]))
+
+    async def test_tag_after_grace_transcribes_at_once(self) -> None:
+        self.audio = ()
+        self.limits = CHECK_LIMITS
+        self.bazarr_asks = False
+        await self.scan("automatic", 1000, 60)
+        await self.scan("automatic", 1060, 60)
+        self.assertEqual((self.searches, self.checks), (1, 0))
+        # Bazarr reads a tag before the worker's check comes round again.
+        self.audio = ("tr",)
+        await self.scan("automatic", 1100, 60)
+        self.assertEqual((self.searches, self.claims), (2, [202]))
 
     async def test_scan_during_a_check_keeps_the_grace_deadline(self) -> None:
         self.audio = ()

@@ -147,11 +147,11 @@ A check needs funding:
 - `--arm PATH SECONDS`, for any enabled language, funds one check. The permit still pays
   for a transcription if the check finds its language. Arming the path again funds
   another check.
-- In automatic mode, the worker marks each untagged item it would transcribe once its
-  grace period has less than 12 hours left. Bazarr remembers an empty answer for up to
-  12 hours, so the adapter checks the next upload of a marked item at once. When grace
-  ends Bazarr holds the real language. If Bazarr has not uploaded it by then, the worker
-  asks Bazarr to. Either way each item is checked once, the excerpts count against the
+- In automatic mode, the worker marks each untagged item it would transcribe. Once its
+  grace period has less than 12 hours left, the adapter checks Bazarr's next upload of a
+  marked item at once. Bazarr remembers an empty answer for up to 12 hours, so when grace
+  ends it holds the real language. If Bazarr has not uploaded it by then, the worker asks
+  Bazarr to. Either way each item is checked once, the excerpts count against the
   budget, and the transcription still waits for grace to end. A cached answer also
   covers a renamed file.
   The worker sees untagged audio only if Bazarr reads the tags from the file itself. In

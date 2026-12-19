@@ -201,16 +201,22 @@ class DetectionTests(GatewayCase):
         self.assertEqual(self.language(bytes(64_000)), "")
         self.assertEqual(len(self.excerpts), 1)
 
-    def test_worker_mark_after_grace_ends_grace(self) -> None:
+    def test_cache_hit_spends_a_worker_mark_after_grace(self) -> None:
         limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)
         config = Settings(mode="automatic", limits=limits)
         _ = self.enterContext(patch.object(settings, "load_settings", return_value=config))
-        with closing(jobs.connect()) as conn, conn:
-            detections.want(conn, VIDEO, time.time(), time.time())
+        jobs.arm(VIDEO, 2)
         self.answers = [Detection("tur", 0.99)]
         self.assertEqual(self.language(), "tr")
         with closing(jobs.connect()) as conn:
+            self.assertFalse(detections.granted(conn, VIDEO))
+            with conn:
+                detections.want(conn, VIDEO, time.time(), time.time())
+        self.assertEqual(self.language(), "tr")
+        with closing(jobs.connect()) as conn:
             self.assertTrue(detections.granted(conn, VIDEO))
+            self.assertIsNone(detections.unwant(conn, VIDEO))
+        self.assertEqual(len(self.excerpts), 1)
 
     def test_armed_permit_takes_over_a_worker_mark(self) -> None:
         limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)
@@ -234,6 +240,10 @@ class DetectionTests(GatewayCase):
         with closing(jobs.connect()) as conn, conn:
             now = time.time()
             detections.want(conn, VIDEO, now - detections.WANT_SECONDS, now)
+        self.assertEqual(self.language(), "")
+        # Bazarr would forget an empty answer before a grace that ends over 12 hours away.
+        with closing(jobs.connect()) as conn, conn:
+            detections.want(conn, VIDEO, now, now + detections.PROVIDER_MEMORY_SECONDS + 60)
         self.assertEqual(self.language(), "")
         self.assertEqual(self.excerpts, [])
 

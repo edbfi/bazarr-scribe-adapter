@@ -231,11 +231,15 @@ class Worker:
 
     def forget_check(self, item: Item) -> float | None:
         """Drop a waiting language check and return when its grace ends."""
-        if item.untagged:
+        mark = None
+        # Audio Bazarr has since tagged still has its mark.
+        if item.untagged or self.queue.ready(item.ref, UNKNOWN_AUDIO) is not None:
             # Drop the mark first, so a failure leaves the queue row for a later retry.
             with self.db:
-                detections.unwant(self.db, item.path)
-        return self.queue.discard(item.ref, UNKNOWN_AUDIO)
+                mark = detections.unwant(self.db, item.path)
+        waiting = self.queue.discard(item.ref, UNKNOWN_AUDIO)
+        # A retry moves the queue row past grace. The mark keeps when grace ends.
+        return min((t for t in (mark, waiting) if t is not None), default=None)
 
     def checkable(self, item: Item) -> bool:
         """Whether learning the audio language could lead to a transcription or translation."""
@@ -495,9 +499,10 @@ class Worker:
 
         _ = self.queue.remember(item, "source", UNKNOWN_AUDIO, now + self.config.grace_seconds)
         ready = self.queue.ready(ref, UNKNOWN_AUDIO)
-        if ready is not None and now >= ready - detections.PROVIDER_MEMORY_SECONDS:
+        if ready is not None:
             # Bazarr remembers an empty answer until its providers renew, within 12 hours.
-            # Check its next upload at once, so the answer it holds when grace ends is real.
+            # Its uploads in grace's last 12 hours are checked at once, so the answer it
+            # holds when grace ends is real.
             with self.db:
                 detections.want(self.db, item.path, now, ready)
         limits = self.config.limits
