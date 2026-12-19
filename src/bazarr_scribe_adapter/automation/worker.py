@@ -45,7 +45,6 @@ OFFERS: dict[tuple[str, str], float] = {}
 # None of their scans sends another before the next pass.
 THROTTLED: set[str] = set()
 UNSENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.UnsupportedProtocol)
-# Queue key for an item whose audio language must be checked first.
 # Bazarr selects among several audio tracks by the ISO 639-2/B tag and otherwise
 # falls back to the first track. Files may tag these languages with the T code.
 AMBIGUOUS_TAGS = frozenset(
@@ -244,7 +243,7 @@ class Worker:
         return waiting if mark is None else min(mark, waiting)
 
     def forget_check(self, item: Item) -> None:
-        """Drop a waiting language check and its mark."""
+        """Drop a waiting language check and fit its file's mark to the checks left."""
         # Another episode of the file may still wait on its mark.
         shared = self.queue.shared(item, UNKNOWN_AUDIO)
         # Skip the writes when nothing waits. Audio Bazarr has since tagged may still have both.

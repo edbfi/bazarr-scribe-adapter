@@ -45,7 +45,7 @@ class Item:
     untagged: bool = False
 
 
-# The queue's language for a waiting check of untagged audio.
+# Queue key for an item whose audio language must be checked first.
 UNKNOWN_AUDIO = "und"
 
 
