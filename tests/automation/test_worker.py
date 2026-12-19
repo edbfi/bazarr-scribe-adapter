@@ -537,17 +537,18 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.audio = ()
         self.limits = CHECK_LIMITS
         await self.scan("automatic", 1000, 60)
-        # Bazarr's upload is being checked when the next pass runs.
+        # The next pass runs between the two excerpts of a check of Bazarr's upload.
         fingerprint = hashlib.sha256(PCM).hexdigest()
         funding = detections.Funding("permit:test", metered=False)
-        with closing(jobs.connect()) as db:
+        with closing(jobs.connect()) as db, detections.exclusive():
             detections.seen(db, VIDEO, fingerprint, ())
-            with db:
-                sequence = detections.begin(db, fingerprint, VIDEO, funding, 1, 1049)
-            assert sequence is not None
-        await self.scan("automatic", 1050, 60)
-        with closing(jobs.connect()) as db:
-            detections.finish(db, fingerprint, sequence, "done", Detection("tur", 0.97))
+            for answer in (Detection("tur", 0.4), Detection("tur", 0.97)):
+                with db:
+                    sequence = detections.begin(db, fingerprint, VIDEO, funding, 1, 1049)
+                assert sequence is not None
+                detections.finish(db, fingerprint, sequence, "done", answer)
+                if not answer.confident:
+                    await self.scan("automatic", 1050, 60)
         await self.scan("automatic", 1059, 60)
         self.assertEqual(self.claims, [])
         await self.scan("automatic", 1060, 60)

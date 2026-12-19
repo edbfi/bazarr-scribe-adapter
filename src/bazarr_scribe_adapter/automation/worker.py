@@ -468,10 +468,13 @@ class Worker:
         label = self.label(ref)
         now = time.time()
         if detections.attempted(self.db, item.path):
-            # Keep the grace deadline until a check Bazarr's upload started has ended.
-            if self.config.mode != "dry-run" and not detections.checking(self.db, item.path):
-                logger.debug("%s · audio language unknown after a language check", label)
-                _ = self.forget_check(item)
+            if self.config.mode != "dry-run":
+                # A check may still be running or may just have found the language. The
+                # next pass then carries the grace deadline over to the transcription.
+                with detections.idle() as idle:
+                    if idle and not self.resolved(item).audio:
+                        logger.debug("%s · audio language unknown after a language check", label)
+                        _ = self.forget_check(item)
             return 0
         # Check only if an enabled language would lead to a transcription or translation.
         scope = self.sources()

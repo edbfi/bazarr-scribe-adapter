@@ -85,6 +85,19 @@ def exclusive() -> Generator[None]:
         yield
 
 
+@contextmanager
+def idle() -> Generator[bool]:
+    """Take the check lock only if no check holds it now."""
+    settings.STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with (settings.STATE_DIR / "detect.lock").open("a+b") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+
+
 def _answer(conn: sqlite3.Connection, column: str, value: str) -> Detection | None:
     """Return the newest confident answer, else the newest completed one."""
     # Completed rows always carry a language (possibly empty) and a probability.
@@ -170,19 +183,6 @@ def attempted(conn: sqlite3.Connection, path: str) -> bool:
         latest is not None
         and conn.execute(
             "SELECT 1 FROM detections WHERE fingerprint = ? AND status != 'unsent' LIMIT 1",
-            (latest[0],),
-        ).fetchone()
-        is not None
-    )
-
-
-def checking(conn: sqlite3.Connection, path: str) -> bool:
-    """Whether an excerpt of the path's current audio is being sent now."""
-    latest = _latest(conn, path)
-    return (
-        latest is not None
-        and conn.execute(
-            "SELECT 1 FROM detections WHERE fingerprint = ? AND status = 'sending' LIMIT 1",
             (latest[0],),
         ).fetchone()
         is not None
