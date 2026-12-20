@@ -6,13 +6,14 @@ from typing import TYPE_CHECKING
 
 from litestar import Response
 
+from bazarr_scribe_adapter.automation import queue
 from bazarr_scribe_adapter.profiles import format_subtitle
 from bazarr_scribe_adapter.scribe.errors import NotSubmitted, ScribeError
 from bazarr_scribe_adapter.scribe.provider import load_response, transcribe
 from bazarr_scribe_adapter.scribe.rendering import render_srt
 from bazarr_scribe_adapter.scribe.repair import repair
 from bazarr_scribe_adapter.scribe.validation import validate_srt
-from bazarr_scribe_adapter.storage import repairs
+from bazarr_scribe_adapter.storage import detections, repairs
 from bazarr_scribe_adapter.storage.jobs import (
     claim,
     clear_unbilled,
@@ -61,6 +62,27 @@ def process_audio(
     duration = size / PCM_BYTES_PER_SECOND
 
     with closing(connect()) as conn:
+        # Bazarr may send replaced audio here first, as when it still remembers the old
+        # audio's language. Record it, revoke the grants meant for the old audio and
+        # restart the file's searches before claiming, so no grant chosen for the old
+        # audio can pay for the new. Under the check lock where it can, so neither a
+        # language check nor the worker's mark sees the change half made. This request
+        # holds job.lock, which a check holding the check lock may wait for, so it waits
+        # only briefly and otherwise goes ahead: the change is one transaction. When the
+        # claim is then quickly refused or served from the cache, the check still gets
+        # job.lock in time; a transcription keeps it, as it always has. A
+        # path with no recorded audio is tagged, or untagged and never granted a
+        # transcription, so a first language upload cannot race a claim that matters.
+        if detections.replaced(conn, video_file, fingerprint):
+            with detections.soon():
+                if detections.replaced(conn, video_file, fingerprint):
+                    queue.audio_changed(conn, video_file, fingerprint)
+        elif detections.changed(conn, video_file, fingerprint):
+            # The recorded audio's check found no language, so it chose nothing to revoke.
+            # Record the audio Bazarr now sends, so the worker reads its transcripts and
+            # checks it afresh.
+            with conn:
+                _ = detections.record(conn, video_file, fingerprint)
         claimed = claim(conn, fingerprint, video_file, duration, profile)
         if claimed.srt is not None:
             logger.info("Audio %s · %s · cache hit", fingerprint[:12], profile.language)

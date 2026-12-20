@@ -45,6 +45,10 @@ class Item:
     untagged: bool = False
 
 
+# Queue key for an item whose audio language must be checked first.
+UNKNOWN_AUDIO = "und"
+
+
 def digest(path: str) -> str:
     # Paths stay out of the state database. Rows keep only this digest.
     return hashlib.sha256(path.encode()).hexdigest()

@@ -114,7 +114,9 @@ def arm(path: str, max_seconds: float, profile: Profile = DEFAULT_LEGACY_PROFILE
         if not permit.rowcount:
             raise ValueError("permit already used")
         budget.revoke(conn, key)
+        # The permit, not the automatic budget, pays for the path's next check.
         detections.revoke(conn, path)
+        detections.unwant(conn, path)
 
 
 @dataclass(frozen=True)
@@ -165,7 +167,14 @@ def claim(
             )
             if (status == "failed" or marked) and job_path == permit_key:
                 funding = repairs.authorize(
-                    conn, fingerprint, profile, permit_key, duration, time.time()
+                    conn,
+                    fingerprint,
+                    profile,
+                    permit_key,
+                    duration,
+                    time.time(),
+                    # The worker's grant is for the path's current audio only.
+                    automatic=not detections.replaced(conn, video_file, fingerprint),
                 )
             if funding is not None:
                 _ = conn.execute(
@@ -199,7 +208,8 @@ def claim(
             if config.mode != "automatic" or config.limits is None:
                 return Claim(403)
             if detections.replaced(conn, video_file, fingerprint):
-                # The worker chose this language for audio that has since been replaced.
+                # Bazarr has since sent other audio for the path. The worker chose this
+                # transcription for audio no longer current, so its grant goes too.
                 budget.revoke(conn, permit_key)
                 return Claim(403)
             if not budget.consume(conn, permit_key, duration, config.limits, time.time()):
@@ -242,6 +252,23 @@ def restore(conn: sqlite3.Connection, fingerprint: str, profile: Profile) -> Non
         (fingerprint, profile.revision),
     )
     repairs.block(conn, fingerprint, profile, "recheck")
+
+
+def delivered(conn: sqlite3.Connection, fingerprint: str, profile: Profile) -> bool:
+    """Whether a subtitle of this audio in this profile is cached.
+
+    As for a replay, a claimed job that keeps its subtitle is an interrupted recheck retry.
+    """
+    return (
+        conn.execute(
+            """
+            SELECT 1 FROM jobs WHERE fingerprint = ? AND revision = ?
+              AND (status = 'success' OR (status = 'claimed' AND srt IS NOT NULL))
+            """,
+            (fingerprint, profile.revision),
+        ).fetchone()
+        is not None
+    )
 
 
 def keep_delivered(conn: sqlite3.Connection, fingerprint: str, profile: Profile) -> None:

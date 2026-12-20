@@ -15,6 +15,7 @@ from bazarr_scribe_adapter.automation.lifecycle import (
     Observation,
     due,
 )
+from bazarr_scribe_adapter.automation.models import UNKNOWN_AUDIO, digest
 from bazarr_scribe_adapter.automation.queue import Queue
 from bazarr_scribe_adapter.profiles import (
     configured_languages,
@@ -22,6 +23,7 @@ from bazarr_scribe_adapter.profiles import (
     enabled_language,
     profile_for,
 )
+from bazarr_scribe_adapter.scribe.pcm import SAMPLE_RATE
 from bazarr_scribe_adapter.scribe.speech import FIRST_SAMPLES
 from bazarr_scribe_adapter.storage import budget, detections, jobs
 
@@ -43,8 +45,6 @@ OFFERS: dict[tuple[str, str], float] = {}
 # None of their scans sends another before the next pass.
 THROTTLED: set[str] = set()
 UNSENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.UnsupportedProtocol)
-# Queue key for an item whose audio language must be checked first.
-UNKNOWN_AUDIO = "und"
 # Bazarr selects among several audio tracks by the ISO 639-2/B tag and otherwise
 # falls back to the first track. Files may tag these languages with the T code.
 AMBIGUOUS_TAGS = frozenset(
@@ -229,6 +229,88 @@ class Worker:
         self.held |= busy
         return busy
 
+    def check_deadline(self, item: Item) -> float | None:
+        """Return when grace ends for a waiting language check."""
+        return self.queue.grace(item.ref, UNKNOWN_AUDIO)
+
+    def forget_check(self, item: Item, grace: float | None = None) -> None:
+        """Drop a waiting language check and fit its file's mark to the checks left.
+
+        With ``grace``, only a check whose grace is still that one.
+        """
+        if self.nothing_waits(item):
+            return
+        # Another episode still waiting keeps the mark, with its own grace.
+        self.queue.forget_check(item, grace)
+
+    def nothing_waits(self, item: Item) -> bool:
+        """Whether the item has no check or mark of its own to drop, so writes can be skipped.
+
+        Audio Bazarr has since tagged may still have both. Another episode of the file may
+        still wait on its mark.
+        """
+        return self.queue.grace(item.ref, UNKNOWN_AUDIO) is None and (
+            self.queue.shared(item, UNKNOWN_AUDIO) or not detections.marked(self.db, item.path)
+        )
+
+    def settle_unknown(self, item: Item) -> None:
+        """Stop paying to check audio whose language a check left unknown.
+
+        The check's row stays while the item is wanted, so its grace still holds if
+        Bazarr tags the audio or an operator check finds the language. Having been
+        attempted, the audio is not checked automatically again.
+        """
+        # The path's current audio must be the one checked. Replaced audio keeps its mark,
+        # so check and drop in one write transaction.
+        if not detections.marked(self.db, item.path):
+            return
+        with self.db:
+            _ = self.db.execute("BEGIN IMMEDIATE")
+            if detections.attempted(self.db, item.path):
+                detections.unwant(self.db, item.path)
+
+    def plan_check(self, item: Item) -> None:
+        """Queue an untagged item's language check and mark its file."""
+        if detections.attempted(self.db, item.path):
+            return
+        now = time.time()
+        # Grace starts on first sight, whatever else is running. Searches queued while
+        # the audio needed no check, as when the file was tagged, would skip it.
+        new = self.queue.start_check(item, now + self.config.grace_seconds)
+        # A check in flight may have spent the mark without recording an excerpt yet. A
+        # mark written now would outlive it, so wait until no check holds the lock. New
+        # audio may also have restarted the file's grace meanwhile.
+        # Reading the grace and writing the mark in one write transaction keeps a restart
+        # recorded without the lock from landing in between.
+        with detections.idle() as free:
+            if not free:
+                return
+            with self.db:
+                _ = self.db.execute("BEGIN IMMEDIATE")
+                ready = self.queue.file_grace(item)
+                if ready is None or detections.attempted(self.db, item.path):
+                    return
+                # Bazarr remembers an empty answer until its providers renew, within 12
+                # hours. Its uploads in grace's last 12 hours are checked at once, so the
+                # answer it holds when grace ends is real. The file's mark follows the
+                # earliest grace of the checks waiting on it, so one left by an earlier grace
+                # is replaced.
+                detections.want(self.db, item.path, now, ready, sweep=new, video=digest(item.path))
+
+    def checkable(self, item: Item) -> bool:
+        """Whether learning the audio language could lead to a transcription or translation."""
+        scope = self.sources()
+        for language in configured_languages():
+            heard = replace(item, audio=(language,))
+            source = source_for(heard, scope)
+            if source is not None:
+                # The worker then translates from that source and never transcribes.
+                if any(target != source.language for target in self.targets(heard)):
+                    return True
+            elif self.useful(heard, language):
+                return True
+        return False
+
     def reconcile(self, item: Item) -> None:
         for language in self.queue.reconcile(item):
             logger.info("%s · indexed %s", self.label(item.ref), language)
@@ -238,19 +320,43 @@ class Worker:
     async def process(self, item: Item, remaining: int) -> int:
         if self.config.mode != "dry-run":
             self.reconcile(item)
+        # The audio this pass decides for. Writes that depend on its language check it is
+        # still current, so new audio arriving meanwhile starts afresh.
+        version = detections.current(self.db, item.path)
+        waiting = self.check_deadline(item)
         item = self.resolved(item)
-        if self.config.mode != "dry-run" and (item.audio or not item.untagged):
-            # No check is needed. A waiting one would only skew the queue order.
-            self.queue.discard(item.ref, UNKNOWN_AUDIO)
+        live = self.config.mode != "dry-run"
+        known = bool(item.audio) or not item.untagged
         targets = self.targets(item)
-        if not targets or remaining <= 0:
+        if not known and not (targets and self.checkable(item)):
+            if live:
+                # No check is useful, so Bazarr's next upload should not be checked.
+                self.forget_check(item)
             return 0
-        source = source_for(item, self.sources())
+        if live and not known and self.config.mode != "translate":
+            # Even without allowance left this pass, so Bazarr's next upload is checked.
+            self.plan_check(item)
+        if remaining <= 0:
+            return 0
+        # No check is needed. A waiting one would only skew the queue order, but its grace
+        # deadline still holds for the transcription.
+        settle = live and known
+        deadline = waiting if settle else None
+        outcome = 0
+        source = source_for(item, self.sources()) if targets else None
         if source:
-            return await self._translate(item, source, targets, remaining)
-        if self.config.mode == "translate":
-            return 0
-        return await self._transcribe(item)
+            outcome = await self._translate(item, source, targets, remaining)
+        elif targets and self.config.mode != "translate":
+            outcome = await self._transcribe(item, deadline, version=version)
+        if settle and not self.nothing_waits(item):
+            # The transcription has saved the deadline, so the check can go. After an
+            # error it stays for the next pass. New audio may have restarted it, so check
+            # and drop it in one write transaction.
+            with self.db:
+                _ = self.db.execute("BEGIN IMMEDIATE")
+                if detections.current(self.db, item.path) == version:
+                    self.forget_check(item, deadline)
+        return outcome
 
     async def _translate(
         self, item: Item, source: Subtitle, targets: list[str], remaining: int
@@ -392,7 +498,9 @@ class Worker:
             return False
         return True
 
-    async def _transcribe(self, item: Item) -> int:
+    async def _transcribe(
+        self, item: Item, deadline: float | None, *, version: tuple[str, int] | None
+    ) -> int:
         if not item.audio:
             return await self._detect(item) if item.untagged else 0
         ref = item.ref
@@ -414,16 +522,30 @@ class Worker:
             return 0
 
         # Give normal Bazarr provider searches a head start. Never hold a transaction
-        # while waiting on Bazarr or while it calls back into /asr. The worker grants a
-        # language check only after grace, so an item it checked may search at once.
-        checked = detections.granted(self.db, item.path)
-        ready = now if checked else now + self.config.grace_seconds
-        _ = self.queue.remember(item, "source", language, ready)
+        # while waiting on Bazarr or while it calls back into /asr. A transcript the
+        # adapter delivered before is served from its cache for free.
+        profile = profile_for(language, default_captions())
+        permit = profile.permit_key(item.path)
+        # The cache serves a transcript of this very audio only, not of audio it replaced.
+        replay = budget.replayable(self.db, permit, now) and (
+            version is None or jobs.delivered(self.db, version[0], profile)
+        )
+        # A check after grace ended passes that on through its row's deadline below, which
+        # a later return to Wanted replaces with a fresh one.
+        ready = now if replay else now + self.config.grace_seconds
+        if deadline is not None:
+            # Grace began when the worker first saw the untagged audio.
+            ready = min(ready, deadline)
+        with self.db:
+            _ = self.db.execute("BEGIN IMMEDIATE")
+            if detections.current(self.db, item.path) != version:
+                # New audio since this pass read the language.
+                return 0
+            _ = self.queue.remember(item, "source", language, ready)
         due = self.queue.due(ref, language, now)
         if due is None or self.busy(now):
             return 0
         limits = self.config.limits
-        permit = profile_for(language, default_captions()).permit_key(item.path)
         if limits is None or not budget.eligible(self.db, permit, limits, now):
             logger.debug("%s · no automatic headroom or path unavailable", label)
             return 0
@@ -435,7 +557,7 @@ class Worker:
                 return 0
 
         try:
-            return await self._search(item, language, due[0], permit, limits)
+            return await self._search(item, language, due[0], permit, limits, version=version)
         except httpx.HTTPError, ValueError:
             self.queue.defer(ref, language, time.time())
             raise
@@ -446,28 +568,26 @@ class Worker:
         label = self.label(ref)
         now = time.time()
         if detections.attempted(self.db, item.path):
-            logger.debug("%s · audio language unknown after a language check", label)
             if self.config.mode != "dry-run":
-                self.queue.discard(ref, UNKNOWN_AUDIO)
-            return 0
-        # Check only if an enabled language would lead to a transcription or translation.
-        scope = self.sources()
-        if not any(
-            source_for(heard, scope) or self.useful(heard, language)
-            for language in configured_languages()
-            for heard in (replace(item, audio=(language,)),)
-        ):
+                # A check may still be running or may just have found the language. The
+                # next pass then carries the grace deadline over to the transcription.
+                with detections.idle() as idle:
+                    if idle and not self.resolved(item).audio:
+                        logger.debug("%s · audio language unknown after a language check", label)
+                        self.settle_unknown(item)
             return 0
         if self.config.mode == "dry-run":
             logger.debug("%s · would check audio language after grace", label)
             self.planned["detect", "audio language"] += 1
             return 0
 
-        _ = self.queue.remember(item, "source", UNKNOWN_AUDIO, now + self.config.grace_seconds)
         limits = self.config.limits
         if self.queue.due(ref, UNKNOWN_AUDIO, now) is None or self.busy(now):
             return 0
-        if limits is None or not budget.fits(self.db, now, limits, FIRST_SAMPLES):
+        # No check of audio within the per-file limit sends more than that limit.
+        if limits is None or not budget.fits(
+            self.db, now, limits, min(FIRST_SAMPLES, round(limits.max_seconds * SAMPLE_RATE))
+        ):
             logger.debug("%s · no automatic headroom for a language check", label)
             return 0
         if not await self.whisper_ready():
@@ -476,11 +596,24 @@ class Worker:
             if not idle:
                 self.held = True
                 return 0
-        self.queue.defer(ref, UNKNOWN_AUDIO, now)
-        with self.db:
-            _ = self.db.execute("BEGIN IMMEDIATE")
-            if not detections.authorize(self.db, item.path, now):
-                return 1
+        with detections.idle() as free:
+            # A check of Bazarr's own upload may have run while the worker waited. Its
+            # answer, or one still coming, needs no grant and keeps the item's place.
+            if not free:
+                # Another check holds the lock. This queue still wants the grant.
+                self.held = True
+                return 0
+            with self.db:
+                _ = self.db.execute("BEGIN IMMEDIATE")
+                # New audio may also have restarted the file's grace. Checking, deferring
+                # and granting in one transaction leaves no gap for that.
+                if detections.attempted(self.db, item.path) or (
+                    self.queue.due(ref, UNKNOWN_AUDIO, now) is None
+                ):
+                    return 0
+                self.queue.postpone(ref, UNKNOWN_AUDIO, now)
+                if not detections.authorize(self.db, item.path, now):
+                    return 1
         granted, self.granted = self.granted, True
         logger.info("%s · checking audio language via Bazarr", label)
         # Bazarr's provider search uploads untagged audio to /detect-language. Encoding a
@@ -506,16 +639,30 @@ class Worker:
         found = self.resolved(item)
         if found.audio:
             logger.info("%s · audio language %s", label, found.audio[0])
-        elif not detections.attempted(self.db, item.path):
+            # The next pass carries the row's grace over to the transcription, even when
+            # an operator permit rather than the grant paid for the check. The gateway put
+            # the item first once its grace had ended, unless new audio restarted it.
+            return 1
+        if not detections.attempted(self.db, item.path):
+            # Bazarr reused an earlier empty answer. It forgets it within 12 hours.
             logger.info("%s · Bazarr sent no language check · retrying later", label)
             return 1
-        else:
-            logger.info("%s · audio language not enabled or uncertain", label)
-        self.queue.discard(ref, UNKNOWN_AUDIO)
+        logger.info("%s · audio language not enabled or uncertain", label)
+        # Another check of the path, as one an operator permit pays for, may still run.
+        with detections.idle() as idle:
+            if idle and not self.resolved(item).audio:
+                self.settle_unknown(item)
         return 1
 
     async def _search(
-        self, item: Item, language: str, prior_score: int | None, permit: str, limits: budget.Limits
+        self,
+        item: Item,
+        language: str,
+        prior_score: int | None,
+        permit: str,
+        limits: budget.Limits,
+        *,
+        version: tuple[str, int] | None,
     ) -> int:
         ref = item.ref
         label = self.label(ref)
@@ -539,12 +686,18 @@ class Worker:
             if not idle:
                 self.held = True
                 return 1
+            # New audio at the path may have dropped the search while Bazarr looked.
+            if self.queue.due(ref, language, time.time()) is None:
+                return 1
             self.queue.defer(ref, language, time.time())
             with self.db:
                 _ = self.db.execute("BEGIN IMMEDIATE")
                 now = time.time()
                 if (
-                    budget.active(self.db, now)
+                    self.queue.grace(ref, language) is None
+                    # New audio at the path since the worker chose this language.
+                    or detections.current(self.db, item.path) != version
+                    or budget.active(self.db, now)
                     or detections.active(self.db, now)
                     or not budget.eligible(self.db, permit, limits, now)
                     or not budget.authorize(self.db, permit, now)

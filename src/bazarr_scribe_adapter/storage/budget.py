@@ -125,6 +125,11 @@ def fits(conn: sqlite3.Connection, now: float, limits: Limits, samples: int) -> 
     )
 
 
+def replayable(conn: sqlite3.Connection, key: str, now: float) -> bool:
+    """Whether the path's permit was spent on a transcript the cache can serve again."""
+    return _state(conn, key, now) == "replay"
+
+
 def eligible(conn: sqlite3.Connection, key: str, limits: Limits, now: float) -> bool:
     """Check for a known replay, or room for the shortest valid PCM upload (0.1s)."""
     state = _state(conn, key, now)

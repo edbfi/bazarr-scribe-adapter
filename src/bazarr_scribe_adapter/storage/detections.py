@@ -6,6 +6,11 @@
   Re-arming the path funds another. The permit stays available for the transcription.
 - In automatic mode the worker grants one path at a time. The check consumes the grant
   and its excerpts count against the daily and monthly limits.
+- In automatic mode the worker also marks untagged audio whose language could lead to a
+  transcription or translation. Once grace has under 12 hours left, Bazarr's next upload
+  of a marked path is checked at once. Bazarr remembers an empty answer for up to 12
+  hours, so the answer it holds when grace ends is the real one. A check after grace
+  starts the transcription at once through its row's passed deadline.
 - One check sends at most ``MAX_ATTEMPTS`` excerpts. Each is recorded before it is sent.
 - Each path maps to the audio Bazarr last uploaded for it. The worker reads answers through
   that mapping, so a rename keeps its answer and a replaced file is checked again.
@@ -14,13 +19,16 @@
 import fcntl
 import hashlib
 import logging
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, cast
 
 from bazarr_scribe_adapter import settings
+from bazarr_scribe_adapter.scribe import pcm
 from bazarr_scribe_adapter.scribe.detect import Detection
+from bazarr_scribe_adapter.scribe.speech import FIRST_SAMPLES
 from bazarr_scribe_adapter.storage import budget
 
 if TYPE_CHECKING:
@@ -31,6 +39,11 @@ if TYPE_CHECKING:
 
 MAX_ATTEMPTS = 2
 GRANT_SECONDS = 600
+# The worker renews a waiting check's mark, and drops it when the item leaves Wanted.
+# A mark the worker no longer tends, as after a switch out of automatic mode, lapses.
+WANT_SECONDS = 7 * 86_400
+# Bazarr's provider pool renews its providers, and the answers they remember, this often.
+PROVIDER_MEMORY_SECONDS = 12 * 3600
 logger = logging.getLogger(__name__)
 
 
@@ -51,7 +64,8 @@ def initialize(conn: sqlite3.Connection) -> None:
     _ = conn.execute("CREATE INDEX IF NOT EXISTS detections_day ON detections(day)")
     _ = conn.execute("""
         CREATE TABLE IF NOT EXISTS path_audio (
-            path_hash TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, granted INTEGER NOT NULL
+            path_hash TEXT PRIMARY KEY, fingerprint TEXT NOT NULL,
+            generation INTEGER NOT NULL DEFAULT 0
         )
     """)
     _ = conn.execute("""
@@ -59,6 +73,13 @@ def initialize(conn: sqlite3.Connection) -> None:
             path_hash TEXT PRIMARY KEY, expires REAL NOT NULL
         )
     """)
+    _ = conn.execute("""
+        CREATE TABLE IF NOT EXISTS detection_wants (
+            path_hash TEXT PRIMARY KEY, expires REAL NOT NULL, ready REAL NOT NULL,
+            video TEXT NOT NULL
+        )
+    """)
+    _ = conn.execute("CREATE INDEX IF NOT EXISTS detection_wants_video ON detection_wants(video)")
 
 
 def path_key(path: str) -> str:
@@ -72,6 +93,36 @@ def exclusive() -> Generator[None]:
     with (settings.STATE_DIR / "detect.lock").open("a+b") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
+
+
+@contextmanager
+def idle() -> Generator[bool]:
+    """Take the check lock only if no check holds it now."""
+    settings.STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with (settings.STATE_DIR / "detect.lock").open("a+b") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+
+
+@contextmanager
+def soon(tries: int = 5, wait: float = 0.1) -> Generator[bool]:
+    """Take the check lock if it frees up within a few short waits."""
+    settings.STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with (settings.STATE_DIR / "detect.lock").open("a+b") as lock:
+        for attempt in range(tries):
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if attempt + 1 < tries:
+                    time.sleep(wait)
+            else:
+                yield True
+                return
+        yield False
 
 
 def _answer(conn: sqlite3.Connection, column: str, value: str) -> Detection | None:
@@ -95,61 +146,80 @@ def cached(conn: sqlite3.Connection, fingerprint: str) -> Detection | None:
     return _answer(conn, "fingerprint", fingerprint)
 
 
-def seen(conn: sqlite3.Connection, path: str, fingerprint: str, permit_keys: Iterable[str]) -> None:
-    """Remember the audio Bazarr last sent for this path, such as after a rename.
+def seen(conn: sqlite3.Connection, path: str, fingerprint: str) -> None:
+    """Remember the audio Bazarr first sent for this path, such as after a rename.
 
-    If the audio changed, pending automatic transcriptions of the path are revoked: the
-    worker chose their language for the old audio.
+    The automation queue's ``audio_changed`` handles later, different audio.
     """
     with conn:
-        _ = conn.execute("BEGIN IMMEDIATE")
-        latest = _latest(conn, path)
         _ = conn.execute(
-            """
-            INSERT INTO path_audio VALUES (?, ?, 0) ON CONFLICT(path_hash) DO UPDATE SET
-                fingerprint = excluded.fingerprint, granted = 0
-            WHERE fingerprint != excluded.fingerprint
-            """,
+            """INSERT INTO path_audio (path_hash, fingerprint) VALUES (?, ?)
+            ON CONFLICT(path_hash) DO NOTHING""",
             (path_key(path), fingerprint),
         )
-        if latest is not None and latest[0] != fingerprint:
-            for key in permit_keys:
-                budget.revoke(conn, key)
 
 
-def replaced(conn: sqlite3.Connection, path: str, fingerprint: str) -> bool:
-    """Record new audio uploaded for a path that was checked. The caller owns the transaction.
+def current(conn: sqlite3.Connection, path: str) -> tuple[str, int] | None:
+    """Return the audio Bazarr last sent for this path, and how often it changed.
 
-    Returns True if the replaced audio had a confident answer, which may have chosen the
-    transcription language. The worker then checks the new audio.
+    The count tells audio that came back, as A to B to A, from audio that never left.
     """
-    latest = _latest(conn, path)
-    if latest is None or latest[0] == fingerprint:
-        return False
-    _ = conn.execute(
-        "UPDATE path_audio SET fingerprint = ?, granted = 0 WHERE path_hash = ?",
-        (fingerprint, path_key(path)),
-    )
-    previous = cached(conn, latest[0])
-    if previous is None or not previous.confident:
-        return False
-    logger.warning("Automatic transcription declined · audio changed since its language check")
-    return True
-
-
-def _latest(conn: sqlite3.Connection, path: str) -> tuple[str, int] | None:
     return cast(
         "tuple[str, int] | None",
         conn.execute(
-            "SELECT fingerprint, granted FROM path_audio WHERE path_hash = ?", (path_key(path),)
+            "SELECT fingerprint, generation FROM path_audio WHERE path_hash = ?",
+            (path_key(path),),
         ).fetchone(),
     )
+
+
+def replaced(conn: sqlite3.Connection, path: str, fingerprint: str) -> bool:
+    """Whether this audio differs from the recorded audio whose answer chose a language.
+
+    Only a confident answer can have chosen the worker's transcription. A record whose
+    check found no language, as an unfunded check before the file gained language tags,
+    chose nothing, so other audio at /asr against it replaces nothing.
+    """
+    latest = _latest(conn, path)
+    if latest is None or latest == fingerprint:
+        return False
+    previous = cached(conn, latest)
+    return previous is not None and previous.confident
+
+
+def changed(conn: sqlite3.Connection, path: str, fingerprint: str) -> bool:
+    """Whether Bazarr last sent other audio for this path."""
+    latest = _latest(conn, path)
+    return latest is not None and latest != fingerprint
+
+
+def record(conn: sqlite3.Connection, path: str, fingerprint: str) -> bool:
+    """Map the path to new audio Bazarr sent for it, and say whether it changed.
+
+    The caller owns the transaction.
+    """
+    done = conn.execute(
+        """UPDATE path_audio SET fingerprint = ?, generation = generation + 1
+        WHERE path_hash = ? AND fingerprint != ?""",
+        (fingerprint, path_key(path), fingerprint),
+    )
+    return bool(done.rowcount)
+
+
+def _latest(conn: sqlite3.Connection, path: str) -> str | None:
+    row = cast(
+        "tuple[str] | None",
+        conn.execute(
+            "SELECT fingerprint FROM path_audio WHERE path_hash = ?", (path_key(path),)
+        ).fetchone(),
+    )
+    return None if row is None else row[0]
 
 
 def for_path(conn: sqlite3.Connection, path: str) -> Detection | None:
     """Return the answer for the audio Bazarr last sent with this path."""
     latest = _latest(conn, path)
-    return None if latest is None else cached(conn, latest[0])
+    return None if latest is None else cached(conn, latest)
 
 
 def attempted(conn: sqlite3.Connection, path: str) -> bool:
@@ -159,16 +229,10 @@ def attempted(conn: sqlite3.Connection, path: str) -> bool:
         latest is not None
         and conn.execute(
             "SELECT 1 FROM detections WHERE fingerprint = ? AND status != 'unsent' LIMIT 1",
-            (latest[0],),
+            (latest,),
         ).fetchone()
         is not None
     )
-
-
-def granted(conn: sqlite3.Connection, path: str) -> bool:
-    """Whether a worker grant was used for the path's current audio, so grace has passed."""
-    latest = _latest(conn, path)
-    return latest is not None and bool(latest[1])
 
 
 def _use_grant(conn: sqlite3.Connection, path: str, now: float) -> bool:
@@ -176,15 +240,51 @@ def _use_grant(conn: sqlite3.Connection, path: str, now: float) -> bool:
     grant = conn.execute(
         "DELETE FROM detection_grants WHERE path_hash = ? AND expires > ?", (key, now)
     )
-    if grant.rowcount:
-        _ = conn.execute("UPDATE path_audio SET granted = 1 WHERE path_hash = ?", (key,))
     return bool(grant.rowcount)
 
 
-def answered(conn: sqlite3.Connection, path: str, now: float) -> None:
-    """Spend a worker grant on an answer the cache already holds."""
+def _use_want(conn: sqlite3.Connection, path: str, now: float) -> bool:
+    mark = conn.execute(
+        "DELETE FROM detection_wants WHERE path_hash = ? AND expires > ? AND ready <= ?",
+        # An empty answer Bazarr got before this window is gone by the end of grace.
+        (path_key(path), now, now + PROVIDER_MEMORY_SECONDS),
+    )
+    return bool(mark.rowcount)
+
+
+def pending(conn: sqlite3.Connection, path: str, now: float) -> bool:
+    """Whether a grant or a mark would fund a check of the path now."""
+    key = path_key(path)
+    return (
+        conn.execute(
+            """
+            SELECT 1 FROM detection_grants WHERE path_hash = ? AND expires > ?
+            UNION ALL
+            SELECT 1 FROM detection_wants WHERE path_hash = ? AND expires > ? AND ready <= ?
+            """,
+            (key, now, key, now, now + PROVIDER_MEMORY_SECONDS),
+        ).fetchone()
+        is not None
+    )
+
+
+def starved(conn: sqlite3.Connection, path: str, now: float) -> bool:
+    """Whether a grant or mark would fund a check of the path now but for the budget."""
+    return settings.load_settings().mode == "automatic" and pending(conn, path, now)
+
+
+def answered(conn: sqlite3.Connection, path: str, fingerprint: str, now: float) -> None:
+    """Spend a worker grant or mark on an answer the cache already holds.
+
+    Not if other audio was recorded for the path meanwhile: its grant and mark are
+    its own.
+    """
     with conn:
+        _ = conn.execute("BEGIN IMMEDIATE")
+        if changed(conn, path, fingerprint):
+            return
         _ = _use_grant(conn, path, now)
+        unwant(conn, path)
 
 
 @dataclass(frozen=True)
@@ -238,16 +338,39 @@ def fund(
         # Arming sets a new expiry, so each arm funds its own check.
         name = f"permit:{key}:{row[0]!r}"
         if not _spent(conn, name):
+            # The permit pays for the check a worker grant or mark was waiting for.
+            _ = _use_grant(conn, path, now)
+            unwant(conn, path)
             return Funding(name, metered=False)
     config = settings.load_settings()
     limits = config.limits
     if config.mode != "automatic" or limits is None:
         return None
     key = path_key(path)
-    if not _use_grant(conn, path, now):
+    if not pending(conn, path, now):
         return None
-    name = f"grant:{key}:{now!r}"
-    if not 0 < duration <= limits.max_seconds:
+    # A grant or mark waits for room in the budget, so a check it cannot pay for does not
+    # spend it. The first excerpt is the whole audio when that is shorter. Audio over the
+    # per-file limit costs nothing to decline.
+    fits = 0 < duration <= limits.max_seconds
+    # Audio checked before reuses its earlier answer for free.
+    if (
+        fits
+        and not attempted(conn, path)
+        and not budget.fits(
+            conn, now, limits, min(FIRST_SAMPLES, round(duration * pcm.SAMPLE_RATE))
+        )
+    ):
+        return None
+    if _use_grant(conn, path, now):
+        unwant(conn, path)
+        name = f"grant:{key}:{now!r}"
+    elif _use_want(conn, path, now):
+        # A mark only pays for the check. The transcription's deadline is its item's row.
+        name = f"want:{key}:{now!r}"
+    else:
+        return None
+    if not fits:
         logger.warning("Automatic language check declined · exceeds per-file duration limit")
         # A free final row stops the worker from asking Bazarr for this audio again.
         _ = conn.execute(
@@ -342,3 +465,55 @@ def authorize(conn: sqlite3.Connection, path: str, now: float) -> bool:
 
 def revoke(conn: sqlite3.Connection, path: str) -> None:
     _ = conn.execute("DELETE FROM detection_grants WHERE path_hash = ?", (path_key(path),))
+
+
+def want(
+    conn: sqlite3.Connection, path: str, now: float, ready: float, *, sweep: bool, video: str
+) -> None:
+    """Let Bazarr's next upload of this path spend from the automatic budget, even in grace.
+
+    ``ready`` is when grace ends for the earliest check waiting on the file. ``video`` is
+    the automation queue's digest of the path, so pruning its waiting checks refits or
+    drops the mark. ``sweep`` also drops marks that have lapsed.
+    """
+    if sweep:
+        _ = conn.execute("DELETE FROM detection_wants WHERE expires <= ?", (now,))
+    # A mark lasts a week past its last renewal or the opening of its funding window, so a
+    # long grace keeps it however busy the worker is. Renew it only when half its lifetime
+    # is used, so a pass does not rewrite every mark.
+    expires = max(now, ready - PROVIDER_MEMORY_SECONDS) + WANT_SECONDS
+    _ = conn.execute(
+        """
+        INSERT INTO detection_wants VALUES (?, ?, ?, ?)
+        ON CONFLICT(path_hash) DO UPDATE SET expires = excluded.expires, ready = excluded.ready
+        WHERE excluded.expires > expires + ? OR excluded.ready != ready
+        """,
+        (path_key(path), expires, ready, video, WANT_SECONDS / 2),
+    )
+
+
+def settle_video(conn: sqlite3.Connection, video: str, ready: float | None) -> None:
+    """Fit a file's mark to the earliest check still waiting on it, or drop it if none."""
+    if ready is None:
+        _ = conn.execute("DELETE FROM detection_wants WHERE video = ?", (video,))
+    else:
+        # A later funding window keeps the mark alive past it, as want would.
+        _ = conn.execute(
+            "UPDATE detection_wants SET ready = ?, expires = MAX(expires, ?) WHERE video = ?",
+            (ready, ready - PROVIDER_MEMORY_SECONDS + WANT_SECONDS, video),
+        )
+
+
+def marked(conn: sqlite3.Connection, path: str) -> bool:
+    """Whether the path has a mark, lapsed or not."""
+    return (
+        conn.execute(
+            "SELECT 1 FROM detection_wants WHERE path_hash = ?", (path_key(path),)
+        ).fetchone()
+        is not None
+    )
+
+
+def unwant(conn: sqlite3.Connection, path: str) -> None:
+    """Drop the path's mark."""
+    _ = conn.execute("DELETE FROM detection_wants WHERE path_hash = ?", (path_key(path),))

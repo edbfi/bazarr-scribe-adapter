@@ -17,6 +17,8 @@ from typing import TYPE_CHECKING
 
 from litestar import MediaType, Response
 
+from bazarr_scribe_adapter import settings
+from bazarr_scribe_adapter.automation import queue
 from bazarr_scribe_adapter.profiles import (
     configured_languages,
     default_captions,
@@ -66,13 +68,16 @@ def detect_audio(audio: BinaryIO, size: int, digest: bytes, video_file: str) -> 
     profiles = [profile_for(language, captions) for language in configured_languages()]
 
     with detections.exclusive(), closing(connect()) as conn:
-        detections.seen(
-            conn, video_file, fingerprint, [profile.permit_key(video_file) for profile in profiles]
-        )
+        if detections.changed(conn, video_file, fingerprint):
+            # New audio waits for its own grace, not the one the old audio began. The
+            # change, its grant revocations and the restart commit together.
+            queue.audio_changed(conn, video_file, fingerprint)
+        detections.seen(conn, video_file, fingerprint)
         found = detections.cached(conn, fingerprint)
         if found is not None and found.confident:
             logger.info("%s · language %s · cache hit", label, found.language)
-            detections.answered(conn, video_file, time.time())
+            detections.answered(conn, video_file, fingerprint, time.time())
+            _promote(conn, video_file, fingerprint, found)
             return language_response(_code(found))
         # Paid checks share job.lock with /asr, so they never meet on an account while a
         # request is in flight. A transcription may run for hours, so do not wait for it.
@@ -83,7 +88,26 @@ def detect_audio(audio: BinaryIO, size: int, digest: bytes, video_file: str) -> 
                 found = _check(conn, audio, fingerprint, video_file, duration, profiles, found)
             else:
                 logger.info("%s · language check deferred · a transcription is pending", label)
+        _promote(conn, video_file, fingerprint, found)
     return language_response(_code(found))
+
+
+def _promote(
+    conn: sqlite3.Connection, video_file: str, fingerprint: str, found: Detection | None
+) -> None:
+    """Let the worker reach the file's items first, even after its own request timed out.
+
+    Only for a language Bazarr can use. Bazarr gets no language for another one.
+    """
+    if _code(found) in (UNCHECKED, UNSUPPORTED) or settings.load_settings().mode != "automatic":
+        return
+    # The answer is for this audio. Other audio recorded for the path meanwhile waits, so
+    # check and promote in one write transaction.
+    queue.initialize(conn)
+    with conn:
+        _ = conn.execute("BEGIN IMMEDIATE")
+        if not detections.changed(conn, video_file, fingerprint):
+            queue.promote_file(conn, video_file, time.time())
 
 
 @contextmanager
@@ -111,9 +135,25 @@ def _check(
     label = f"Audio {fingerprint[:12]}"
     with conn:
         _ = conn.execute("BEGIN IMMEDIATE")
-        funding = detections.fund(conn, fingerprint, video_file, duration, profiles, time.time())
+        if detections.changed(conn, video_file, fingerprint):
+            # Other audio was recorded for the path while this check waited. Its grants,
+            # marks and answers are its own.
+            logger.info("%s · language check skipped · the path has newer audio", label)
+            return found
+        now = time.time()
+        funding = detections.fund(conn, fingerprint, video_file, duration, profiles, now)
+        # Read in the same transaction, so a mark added or spent meanwhile cannot skew it.
+        starved = funding is None and detections.starved(conn, video_file, now)
     if funding is None:
-        logger.info("%s · %.1fs · language check declined · no permit or grant", label, duration)
+        if starved:
+            # A grant or mark waits for room in the budget.
+            logger.warning(
+                "%s · %.1fs · language check declined · budget exceeded", label, duration
+            )
+        else:
+            logger.info(
+                "%s · %.1fs · language check declined · no permit or grant", label, duration
+            )
         return found
     if funding.metered and detections.attempted(conn, video_file):
         # Only an operator permit pays to check the same audio again.
