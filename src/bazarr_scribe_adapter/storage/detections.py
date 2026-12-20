@@ -63,7 +63,8 @@ def initialize(conn: sqlite3.Connection) -> None:
     _ = conn.execute("CREATE INDEX IF NOT EXISTS detections_day ON detections(day)")
     _ = conn.execute("""
         CREATE TABLE IF NOT EXISTS path_audio (
-            path_hash TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, granted INTEGER NOT NULL
+            path_hash TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, granted INTEGER NOT NULL,
+            generation INTEGER NOT NULL DEFAULT 0
         )
     """)
     _ = conn.execute("""
@@ -134,15 +135,24 @@ def seen(conn: sqlite3.Connection, path: str, fingerprint: str) -> None:
     """
     with conn:
         _ = conn.execute(
-            "INSERT INTO path_audio VALUES (?, ?, 0) ON CONFLICT(path_hash) DO NOTHING",
+            """INSERT INTO path_audio (path_hash, fingerprint, granted) VALUES (?, ?, 0)
+            ON CONFLICT(path_hash) DO NOTHING""",
             (path_key(path), fingerprint),
         )
 
 
-def current(conn: sqlite3.Connection, path: str) -> str | None:
-    """Return the fingerprint of the audio Bazarr last sent for this path."""
-    latest = _latest(conn, path)
-    return None if latest is None else latest[0]
+def current(conn: sqlite3.Connection, path: str) -> tuple[str, int] | None:
+    """Return the audio Bazarr last sent for this path, and how often it changed.
+
+    The count tells audio that came back, as A to B to A, from audio that never left.
+    """
+    return cast(
+        "tuple[str, int] | None",
+        conn.execute(
+            "SELECT fingerprint, generation FROM path_audio WHERE path_hash = ?",
+            (path_key(path),),
+        ).fetchone(),
+    )
 
 
 def changed(conn: sqlite3.Connection, path: str, fingerprint: str) -> bool:
@@ -157,7 +167,8 @@ def record(conn: sqlite3.Connection, path: str, fingerprint: str) -> bool:
     The caller owns the transaction.
     """
     done = conn.execute(
-        "UPDATE path_audio SET fingerprint = ?, granted = 0 WHERE path_hash = ? AND fingerprint != ?",
+        """UPDATE path_audio SET fingerprint = ?, granted = 0, generation = generation + 1
+        WHERE path_hash = ? AND fingerprint != ?""",
         (fingerprint, path_key(path), fingerprint),
     )
     return bool(done.rowcount)

@@ -487,7 +487,9 @@ class Worker:
             return False
         return True
 
-    async def _transcribe(self, item: Item, deadline: float | None, *, version: str | None) -> int:
+    async def _transcribe(
+        self, item: Item, deadline: float | None, *, version: tuple[str, int] | None
+    ) -> int:
         if not item.audio:
             return await self._detect(item) if item.untagged else 0
         ref = item.ref
@@ -516,7 +518,7 @@ class Worker:
         permit = profile.permit_key(item.path)
         # The cache serves a transcript of this very audio only, not of audio it replaced.
         replay = budget.replayable(self.db, permit, now) and (
-            version is None or jobs.delivered(self.db, version, profile)
+            version is None or jobs.delivered(self.db, version[0], profile)
         )
         skip_grace = detections.granted(self.db, item.path) or replay
         ready = now if skip_grace else now + self.config.grace_seconds
@@ -649,7 +651,7 @@ class Worker:
         permit: str,
         limits: budget.Limits,
         *,
-        version: str | None,
+        version: tuple[str, int] | None,
     ) -> int:
         ref = item.ref
         label = self.label(ref)

@@ -701,6 +701,28 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         # The cached transcript is of the old audio. The new audio waits for its grace.
         self.assertEqual(self.searches, searches)
 
+    async def test_audio_that_comes_back_during_a_pass_waits_for_its_new_grace(self) -> None:
+        self.audio = ()
+        self.limits = CHECK_LIMITS
+        await self.scan("automatic", 1000, 60)
+        self.answers = [Detection("tur", 0.97)]
+        self.assertEqual(self.check_as_bazarr(1010), "tr")
+        first = hashlib.sha256(PCM).hexdigest()
+        other = hashlib.sha256(b"\x07\x00" * 32_000).hexdigest()
+        resolve = worker.Worker.resolved
+        changes = [first, other]
+
+        def replaced(scanner: worker.Worker, item: Item) -> Item:
+            # The file is replaced and then restored while the pass reads the item.
+            while changes:
+                with closing(jobs.connect()) as db:
+                    queue.audio_changed(db, VIDEO, changes.pop())
+            return resolve(scanner, item)
+
+        with patch.object(worker.Worker, "resolved", replaced):
+            await self.scan("automatic", 1060, 60)
+        self.assertEqual(self.claims, [])
+
     async def test_upload_after_grace_transcribes_at_once(self) -> None:
         self.audio = ()
         self.limits = CHECK_LIMITS
