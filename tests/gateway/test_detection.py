@@ -373,7 +373,7 @@ class DetectionTests(GatewayCase):
         with closing(jobs.connect()) as conn:
             queue.initialize(conn)
             _ = queue.Queue(conn, "main").remember(item, "source", UNKNOWN_AUDIO, 1000)
-        # The old audio's check spent its mark, so its upload finds none.
+        # No mark exists for the old audio, as after a check spent it.
         self.assertEqual(self.language(), "")
         # The new audio's first upload is checked, since its grace ends within 12 hours.
         self.answers = [Detection("tur", 0.99)]

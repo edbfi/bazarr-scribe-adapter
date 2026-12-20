@@ -331,7 +331,7 @@ class Worker:
         if source:
             outcome = await self._translate(item, source, targets, remaining)
         elif targets and self.config.mode != "translate":
-            outcome = await self._transcribe(item, deadline, version)
+            outcome = await self._transcribe(item, deadline, version=version)
         if settle and detections.current(self.db, item.path) == version:
             # The transcription has saved the deadline, so the check can go. After an
             # error it stays for the next pass, and new audio may have restarted it.
@@ -478,9 +478,7 @@ class Worker:
             return False
         return True
 
-    async def _transcribe(
-        self, item: Item, deadline: float | None = None, version: str | None = None
-    ) -> int:
+    async def _transcribe(self, item: Item, deadline: float | None, *, version: str | None) -> int:
         if not item.audio:
             return await self._detect(item) if item.untagged else 0
         ref = item.ref
@@ -534,7 +532,7 @@ class Worker:
                 return 0
 
         try:
-            return await self._search(item, language, due[0], permit, limits, version)
+            return await self._search(item, language, due[0], permit, limits, version=version)
         except httpx.HTTPError, ValueError:
             self.queue.defer(ref, language, time.time())
             raise
@@ -638,7 +636,8 @@ class Worker:
         prior_score: int | None,
         permit: str,
         limits: budget.Limits,
-        version: str | None = None,
+        *,
+        version: str | None,
     ) -> int:
         ref = item.ref
         label = self.label(ref)
