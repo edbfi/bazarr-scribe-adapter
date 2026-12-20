@@ -625,7 +625,10 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             await self.scan("automatic", 1060, 60)
         self.assertEqual(self.claims, [])
         with closing(jobs.connect()) as db:
-            grace = queue.Queue(db, "main").grace(Ref("episode", 7, 3), UNKNOWN_AUDIO)
+            waiting = queue.Queue(db, "main")
+            grace = waiting.grace(Ref("episode", 7, 3), UNKNOWN_AUDIO)
+            # No search chosen for the old audio remains.
+            self.assertIsNone(waiting.grace(Ref("episode", 7, 3), "tr"))
         self.assertEqual(grace, 1060 + 60)
 
     async def test_replacement_with_known_audio_waits_for_its_own_grace(self) -> None:

@@ -331,7 +331,7 @@ class Worker:
             outcome = await self._translate(item, source, targets, remaining)
         elif targets and self.config.mode != "translate":
             outcome = await self._transcribe(item, deadline, version)
-        if settle:
+        if settle and detections.current(self.db, item.path) == version:
             # The transcription has saved the deadline, so the check can go. After an
             # error it stays for the next pass, and new audio may have restarted it.
             self.forget_check(item, deadline)

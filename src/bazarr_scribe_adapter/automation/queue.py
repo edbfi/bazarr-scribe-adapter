@@ -52,11 +52,11 @@ def audio_changed(db: sqlite3.Connection, path: str, fingerprint: str) -> None:
         if not detections.record(db, path, fingerprint):
             return
         # The worker chose its grants and searches for the old audio.
-        logger.info("New audio for a checked path · its grace restarts")
         for key in keys:
             budget.revoke(db, key)
         detections.revoke(db, path)
         if config.mode == "automatic":
+            logger.info("New audio for a checked path · its grace restarts")
             _restart(db, path, time.time() + config.grace_seconds)
 
 
