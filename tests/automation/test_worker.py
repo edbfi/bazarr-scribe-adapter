@@ -783,7 +783,8 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             _ = waiting.remember(
                 Item(Ref("episode", 7, 3), VIDEO, (), ("tr",), ()), "source", "ur", 9000
             )
-            wanted = [older.ref, Ref("episode", 7, 3)]
+            # Nor can an untried item.
+            wanted = [Ref("episode", 9, 3), older.ref, Ref("episode", 7, 3)]
             waiting.schedule("episode", wanted)
             self.assertEqual(wanted[0], Ref("episode", 7, 3))
             self.assertEqual(waiting.grace(Ref("episode", 7, 3), UNKNOWN_AUDIO), 1060)

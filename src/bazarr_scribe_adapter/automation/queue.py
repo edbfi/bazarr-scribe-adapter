@@ -109,6 +109,10 @@ def _file_grace(db: sqlite3.Connection, video: str) -> float | None:
     return row[0]
 
 
+# Below the 0 that untried items sort at, and due at any time.
+PROMOTED = -1.0
+
+
 def promote_file(db: sqlite3.Connection, path: str, now: float) -> None:
     """Put the language checks waiting on a file first, once its language is known.
 
@@ -117,9 +121,9 @@ def promote_file(db: sqlite3.Connection, path: str, now: float) -> None:
     initialize(db)
     with db:
         _ = db.execute(
-            """UPDATE automation SET ready_at=0
+            """UPDATE automation SET ready_at=?
             WHERE video=? AND action='source' AND language=? AND grace_at<=?""",
-            (digest(path), UNKNOWN_AUDIO, now),
+            (PROMOTED, digest(path), UNKNOWN_AUDIO, now),
         )
 
 
@@ -277,11 +281,13 @@ class Queue:
                 (self.instance, kind),
             ).fetchall(),
         )
-        # A promoted language check puts its item first, whatever its other searches.
+        # A promoted language check puts its item first, ahead of untried items too,
+        # whatever its other searches.
         due: dict[Ref, float] = {}
         for mid, series, ready, _, _ in rows:
             ref = Ref(kind, mid, series)
-            due[ref] = 0 if ready == 0 or due.get(ref) == 0 else ready
+            if due.get(ref, 0) >= 0:
+                due[ref] = ready
         gone = due.keys() - set(wanted)
         with self.db:
             # Bazarr may still upload an item that left Wanted. Its language check no longer
