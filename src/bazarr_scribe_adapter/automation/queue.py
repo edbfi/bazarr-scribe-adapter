@@ -208,15 +208,6 @@ class Queue:
             ).fetchone(),
         )
 
-    def promote(self, ref: Ref, language: str) -> None:
-        """Make a waiting search due first, as an untried one is. Its grace stays."""
-        with self.db:
-            _ = self.db.execute(
-                """UPDATE automation SET ready_at=0 WHERE instance=? AND kind=? AND media_id=?
-                AND action='source' AND language=?""",
-                (self.instance, ref.kind, ref.id, language),
-            )
-
     def defer(self, ref: Ref, language: str, now: float, score: int | None = None) -> None:
         with self.db:
             _ = self.db.execute(

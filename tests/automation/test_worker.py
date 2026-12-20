@@ -603,6 +603,21 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         assert grace is not None
         self.assertGreater(grace, 5001)
 
+    async def test_replacement_during_a_provider_search_blocks_the_transcription(self) -> None:
+        await self.scan("automatic", 1000, 60)
+        search = Bazarr.candidates
+
+        async def replaced(api: Bazarr, item: Item, language: str) -> object:
+            found = await search(api, item, language)
+            # The file is replaced in place while Bazarr searches its providers.
+            with closing(jobs.connect()) as db:
+                queue.restart_file(db, VIDEO, 90_000)
+            return found
+
+        with patch.object(Bazarr, "candidates", replaced):
+            await self.scan("automatic", 1060, 60)
+        self.assertEqual(self.claims, [])
+
     async def test_upload_after_grace_transcribes_at_once(self) -> None:
         self.audio = ()
         self.limits = CHECK_LIMITS

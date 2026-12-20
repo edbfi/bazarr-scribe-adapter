@@ -601,9 +601,8 @@ class Worker:
         if found.audio:
             logger.info("%s · audio language %s", label, found.audio[0])
             # The next pass carries the row's grace over to the transcription, even when
-            # an operator permit rather than the grant paid for the check. It goes first,
-            # so a backlog of older checks cannot hold back its transcription.
-            self.queue.promote(ref, UNKNOWN_AUDIO)
+            # an operator permit rather than the grant paid for the check. The gateway put
+            # the item first once its grace had ended, unless new audio restarted it.
             return 1
         if not detections.attempted(self.db, item.path):
             # Bazarr reused an earlier empty answer. It forgets it within 12 hours.
@@ -641,12 +640,16 @@ class Worker:
             if not idle:
                 self.held = True
                 return 1
+            # New audio at the path may have dropped the search while Bazarr looked.
+            if self.queue.due(ref, language, time.time()) is None:
+                return 1
             self.queue.defer(ref, language, time.time())
             with self.db:
                 _ = self.db.execute("BEGIN IMMEDIATE")
                 now = time.time()
                 if (
-                    budget.active(self.db, now)
+                    self.queue.grace(ref, language) is None
+                    or budget.active(self.db, now)
                     or detections.active(self.db, now)
                     or not budget.eligible(self.db, permit, limits, now)
                     or not budget.authorize(self.db, permit, now)
