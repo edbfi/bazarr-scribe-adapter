@@ -586,8 +586,15 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         await self.scan("automatic", 1060, 60)
         self.assertEqual((self.searches, self.checks, self.claims), (1, 1, []))
         with closing(jobs.connect()) as db:
-            # The answered check stays due, so the next pass reaches the item first.
-            self.assertIsNotNone(queue.Queue(db, "main").due(Ref("episode", 7, 3), "und", 1060))
+            waiting = queue.Queue(db, "main")
+            # The next pass reaches the answered item before an older backlog.
+            older = Item(Ref("episode", 8, 3), "/library/older.mkv", (), ("tr",), ())
+            _ = waiting.remember(older, "source", UNKNOWN_AUDIO, 500)
+            wanted = [older.ref, Ref("episode", 7, 3)]
+            waiting.schedule("episode", wanted)
+            self.assertEqual(wanted[0], Ref("episode", 7, 3))
+            self.assertEqual(waiting.grace(Ref("episode", 7, 3), UNKNOWN_AUDIO), 1060)
+            waiting.forget_check(older)
         await self.scan("automatic", 1061, 60)
         # The permit holds the path for the operator, but grace no longer delays it.
         with closing(jobs.connect()) as db:
