@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, cast
 
 from bazarr_scribe_adapter import settings
 from bazarr_scribe_adapter.automation.models import UNKNOWN_AUDIO, Ref, digest
-from bazarr_scribe_adapter.profiles import configured_languages, default_captions, profile_for
+from bazarr_scribe_adapter.profiles import configured_languages, profile_for
 from bazarr_scribe_adapter.storage import budget, detections
 
 if TYPE_CHECKING:
@@ -44,8 +44,12 @@ def audio_changed(db: sqlite3.Connection, path: str, fingerprint: str) -> None:
     restarts the file's waiting searches.
     """
     config = settings.load_settings()
-    captions = default_captions()
-    keys = [profile_for(language, captions).permit_key(path) for language in configured_languages()]
+    # A grant may predate a change to the captions default, so revoke under both.
+    keys = {
+        profile_for(language, captions).permit_key(path)
+        for language in configured_languages()
+        for captions in (False, True)
+    }
     initialize(db)
     with db:
         # Another upload of the same new audio may have handled it already.
