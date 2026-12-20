@@ -259,13 +259,18 @@ class DetectionTests(GatewayCase):
             queue.initialize(conn)
             waiting = queue.Queue(conn, "main")
             _ = waiting.remember(item, "source", UNKNOWN_AUDIO, 1000)
+            # New audio at the same path starts its own grace, which promotion leaves.
+            fresh = Item(Ref("episode", 8, 3), VIDEO, (), ("tr",), (), untagged=True)
+            _ = waiting.remember(fresh, "source", UNKNOWN_AUDIO, time.time() + 3600)
             # The worker's request timed out, so the check waits on its hourly retry.
             waiting.defer(item.ref, UNKNOWN_AUDIO, time.time())
         jobs.arm(VIDEO, 2)
         self.answers = [Detection("tur", 0.99)]
         self.assertEqual(self.language(), "tr")
         with closing(jobs.connect()) as conn:
-            self.assertIsNotNone(queue.Queue(conn, "main").due(item.ref, UNKNOWN_AUDIO, 1))
+            waiting = queue.Queue(conn, "main")
+            self.assertIsNotNone(waiting.due(item.ref, UNKNOWN_AUDIO, 1))
+            self.assertIsNone(waiting.due(fresh.ref, UNKNOWN_AUDIO, 1))
 
     def test_worker_mark_waits_for_budget_room(self) -> None:
         limits = budget.Limits(max_seconds=120, daily_seconds=31, monthly_seconds=900)

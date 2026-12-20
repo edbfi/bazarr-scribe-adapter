@@ -544,11 +544,16 @@ class Worker:
             if not idle:
                 self.held = True
                 return 0
-        self.queue.defer(ref, UNKNOWN_AUDIO, now)
-        with self.db:
-            _ = self.db.execute("BEGIN IMMEDIATE")
-            if not detections.authorize(self.db, item.path, now):
-                return 1
+        with detections.idle() as free:
+            # A check of Bazarr's own upload may have run while the worker waited. Its
+            # answer, or one still coming, needs no grant and keeps the item's place.
+            if not free or detections.attempted(self.db, item.path):
+                return 0
+            self.queue.defer(ref, UNKNOWN_AUDIO, now)
+            with self.db:
+                _ = self.db.execute("BEGIN IMMEDIATE")
+                if not detections.authorize(self.db, item.path, now):
+                    return 1
         granted, self.granted = self.granted, True
         logger.info("%s · checking audio language via Bazarr", label)
         # Bazarr's provider search uploads untagged audio to /detect-language. Encoding a

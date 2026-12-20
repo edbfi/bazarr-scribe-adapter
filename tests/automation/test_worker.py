@@ -550,6 +550,26 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.check_as_bazarr(1000 + grace - 43_200), "tr")
         self.assertEqual(self.checks, 1)
 
+    async def test_upload_checked_while_the_worker_waits_needs_no_grant(self) -> None:
+        self.audio = ()
+        self.limits = CHECK_LIMITS
+        await self.scan("automatic", 1000, 60)
+        self.answers = [Detection("tur", 0.97)]
+
+        async def ready(_: worker.Worker) -> bool:
+            # Bazarr's own search uploads the audio while the worker asks after whisperai.
+            self.assertEqual(self.check_as_bazarr(1060), "tr")
+            return True
+
+        with patch.object(worker.Worker, "whisper_ready", ready):
+            await self.scan("automatic", 1060, 60)
+        self.assertEqual((self.searches, self.checks), (0, 1))
+        with closing(jobs.connect()) as db:
+            self.assertFalse(detections.active(db, 1060))
+            self.assertIsNotNone(
+                queue.Queue(db, "main").due(Ref("episode", 7, 3), UNKNOWN_AUDIO, 1060)
+            )
+
     async def test_upload_after_grace_transcribes_at_once(self) -> None:
         self.audio = ()
         self.limits = CHECK_LIMITS

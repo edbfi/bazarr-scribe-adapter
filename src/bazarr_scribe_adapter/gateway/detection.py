@@ -94,7 +94,7 @@ def detect_audio(audio: BinaryIO, size: int, digest: bytes, video_file: str) -> 
 def _promote(conn: sqlite3.Connection, video_file: str) -> None:
     """Let the worker reach the file's items first, even after its own request timed out."""
     if settings.load_settings().mode == "automatic":
-        queue.promote_file(conn, video_file)
+        queue.promote_file(conn, video_file, time.time())
 
 
 @contextmanager

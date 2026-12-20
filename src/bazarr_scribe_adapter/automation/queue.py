@@ -30,13 +30,17 @@ def _identity(item: Item) -> str:
     return digest(item.path)
 
 
-def promote_file(db: sqlite3.Connection, path: str) -> None:
-    """Put the language checks waiting on a file first, once its language is known."""
+def promote_file(db: sqlite3.Connection, path: str, now: float) -> None:
+    """Put the language checks waiting on a file first, once its language is known.
+
+    Only checks whose grace has ended, so new audio at the path waits for grace.
+    """
     initialize(db)
     with db:
         _ = db.execute(
-            "UPDATE automation SET ready_at=0 WHERE video=? AND action='source' AND language=?",
-            (digest(path), UNKNOWN_AUDIO),
+            """UPDATE automation SET ready_at=0
+            WHERE video=? AND action='source' AND language=? AND grace_at<=?""",
+            (digest(path), UNKNOWN_AUDIO, now),
         )
 
 
