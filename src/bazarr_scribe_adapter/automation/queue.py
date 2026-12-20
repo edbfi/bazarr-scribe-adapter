@@ -40,8 +40,8 @@ def audio_changed(db: sqlite3.Connection, path: str, fingerprint: str) -> None:
     """Give new audio at a path its own grace, however the adapter first saw it.
 
     In one transaction it maps the path to the new audio, so the change is handled
-    once, revokes the worker's grants made for the old audio, and in automatic mode
-    restarts the file's waiting searches.
+    once, revokes the worker's grants made for the old audio, and restarts the file's
+    waiting searches.
     """
     config = settings.load_settings()
     # A grant may predate a change to the captions default, so revoke under both.
@@ -272,10 +272,10 @@ class Queue:
         # must not consume the entire search allowance on every scan.
         # Queue rows are written by remember() with integer media IDs and a numeric deadline.
         rows = cast(
-            "list[tuple[int, int | None, float, str, str]]",
+            "list[tuple[int, int | None, float]]",
             self.db.execute(
                 """
-                SELECT media_id,series_id,ready_at,video,language FROM automation
+                SELECT media_id,series_id,ready_at FROM automation
                 WHERE instance=? AND kind=? AND action='source'
                 """,
                 (self.instance, kind),
@@ -284,7 +284,7 @@ class Queue:
         # A promoted language check puts its item first, ahead of untried items too,
         # whatever its other searches.
         due: dict[Ref, float] = {}
-        for mid, series, ready, _, _ in rows:
+        for mid, series, ready in rows:
             ref = Ref(kind, mid, series)
             if due.get(ref, 0) >= 0:
                 due[ref] = ready

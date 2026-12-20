@@ -270,7 +270,7 @@ def answered(conn: sqlite3.Connection, path: str, fingerprint: str, now: float) 
         if changed(conn, path, fingerprint):
             return
         _ = _use_grant(conn, path, now)
-        _ = unwant(conn, path, now)
+        unwant(conn, path)
 
 
 @dataclass(frozen=True)
@@ -326,7 +326,7 @@ def fund(
         if not _spent(conn, name):
             # The permit pays for the check a worker grant or mark was waiting for.
             _ = _use_grant(conn, path, now)
-            _ = unwant(conn, path, now)
+            unwant(conn, path)
             return Funding(name, metered=False)
     config = settings.load_settings()
     limits = config.limits
@@ -349,7 +349,7 @@ def fund(
     ):
         return None
     if _use_grant(conn, path, now):
-        _ = unwant(conn, path, now)
+        unwant(conn, path)
         name = f"grant:{key}:{now!r}"
     elif _use_want(conn, path, now):
         # A mark only pays for the check. The transcription's deadline is its item's row.
@@ -500,13 +500,6 @@ def marked(conn: sqlite3.Connection, path: str) -> bool:
     )
 
 
-def unwant(conn: sqlite3.Connection, path: str, now: float) -> float | None:
-    """Drop the path's mark and return when its grace ends, if it had not lapsed."""
-    mark = cast(
-        "tuple[float, float] | None",
-        conn.execute(
-            "DELETE FROM detection_wants WHERE path_hash = ? RETURNING ready, expires",
-            (path_key(path),),
-        ).fetchone(),
-    )
-    return None if mark is None or mark[1] <= now else mark[0]
+def unwant(conn: sqlite3.Connection, path: str) -> None:
+    """Drop the path's mark."""
+    _ = conn.execute("DELETE FROM detection_wants WHERE path_hash = ?", (path_key(path),))

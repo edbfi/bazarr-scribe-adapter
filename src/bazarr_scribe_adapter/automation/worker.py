@@ -267,7 +267,7 @@ class Worker:
         with self.db:
             _ = self.db.execute("BEGIN IMMEDIATE")
             if detections.attempted(self.db, item.path):
-                _ = detections.unwant(self.db, item.path, time.time())
+                detections.unwant(self.db, item.path)
 
     def plan_check(self, item: Item) -> None:
         """Queue an untagged item's language check and mark its file."""
