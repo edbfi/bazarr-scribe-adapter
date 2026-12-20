@@ -68,8 +68,9 @@ def process_audio(
         # audio can pay for the new. Under the check lock where it can, so neither a
         # language check nor the worker's mark sees the change half made. This request
         # holds job.lock, which a check holding the check lock may wait for, so it waits
-        # only briefly and otherwise goes ahead: the change is one transaction, and the
-        # check then gets job.lock in time rather than giving Bazarr an empty answer. A
+        # only briefly and otherwise goes ahead: the change is one transaction. When the
+        # claim is then quickly refused or served from the cache, the check still gets
+        # job.lock in time; a transcription keeps it, as it always has. A
         # path with no recorded audio is tagged, or untagged and never granted a
         # transcription, so a first language upload cannot race a claim that matters.
         if detections.changed(conn, video_file, fingerprint):
