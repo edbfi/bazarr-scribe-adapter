@@ -379,6 +379,26 @@ class DetectionTests(GatewayCase):
         self.answers = [Detection("tur", 0.99)]
         self.assertEqual(self.language(bytes(64_000)), "tr")
 
+    def test_new_audio_after_the_check_moved_to_a_transcription_is_checked(self) -> None:
+        limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)
+        config = Settings(mode="automatic", limits=limits, grace_seconds=60)
+        _ = self.enterContext(patch.object(settings, "load_settings", return_value=config))
+        item = Item(Ref("episode", 7, 3), VIDEO, (), ("tr",), (), untagged=True)
+        jobs.arm(VIDEO, 2)
+        self.answers = [Detection("tur", 0.99)]
+        self.assertEqual(self.language(), "tr")
+        # The worker moved the check's grace to the transcription search.
+        with closing(jobs.connect()) as conn:
+            queue.initialize(conn)
+            _ = queue.Queue(conn, "main").remember(item, "source", "tr", 1000)
+        # The file is replaced in place. Its first upload is checked at once.
+        self.answers = [Detection("tur", 0.99)]
+        self.assertEqual(self.language(bytes(64_000)), "tr")
+        with closing(jobs.connect()) as conn:
+            waiting = queue.Queue(conn, "main")
+            self.assertIsNone(waiting.grace(item.ref, "tr"))
+            self.assertIsNotNone(waiting.grace(item.ref, UNKNOWN_AUDIO))
+
     def test_worker_mark_waits_for_budget_room(self) -> None:
         limits = budget.Limits(max_seconds=120, daily_seconds=31, monthly_seconds=900)
         config = Settings(mode="automatic", limits=limits)

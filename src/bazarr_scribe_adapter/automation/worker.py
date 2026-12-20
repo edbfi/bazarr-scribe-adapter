@@ -255,7 +255,8 @@ class Worker:
         Bazarr tags the audio or an operator check finds the language. Having been
         attempted, the audio is not checked automatically again.
         """
-        if detections.marked(self.db, item.path):
+        # The path's current audio must be the one checked. Replaced audio keeps its mark.
+        if detections.attempted(self.db, item.path) and detections.marked(self.db, item.path):
             with self.db:
                 _ = detections.unwant(self.db, item.path, time.time())
 

@@ -62,8 +62,19 @@ def audio_changed(db: sqlite3.Connection, path: str, fingerprint: str) -> None:
 
 def _restart(db: sqlite3.Connection, path: str, ready_at: float) -> None:
     # Transcription searches were chosen for the old audio, which may have been another
-    # language, so they go. The worker queues new ones once it knows the language.
+    # language, so they go. Bazarr only uploads untagged audio for a language check, so
+    # their items wait on a check of the new audio instead.
     video = digest(path)
+    _ = db.execute(
+        """
+        INSERT INTO automation
+        (instance, kind, media_id, series_id, video, action, language, ready_at, grace_at)
+        SELECT DISTINCT instance, kind, media_id, series_id, video, 'source', ?1, ?2, ?2
+        FROM automation WHERE video=?3 AND action='source' AND language<>?1
+        ON CONFLICT(instance,kind,media_id,action,language) DO NOTHING
+        """,
+        (UNKNOWN_AUDIO, ready_at, video),
+    )
     _ = db.execute(
         "DELETE FROM automation WHERE video=? AND action='source' AND language<>?",
         (video, UNKNOWN_AUDIO),
