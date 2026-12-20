@@ -195,7 +195,11 @@ class Queue:
                 (self.instance, kind),
             ).fetchall(),
         )
-        due = {Ref(kind, mid, series): ready for mid, series, ready, _, _ in rows}
+        # An item goes as early as its earliest search, as a promoted language check.
+        due: dict[Ref, float] = {}
+        for mid, series, ready, _, _ in rows:
+            ref = Ref(kind, mid, series)
+            due[ref] = min(ready, due.get(ref, ready))
         gone = due.keys() - set(wanted)
         with self.db:
             _ = self.db.executemany(

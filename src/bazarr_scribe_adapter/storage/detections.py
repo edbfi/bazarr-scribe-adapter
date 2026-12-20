@@ -477,7 +477,11 @@ def settle_video(conn: sqlite3.Connection, video: str, ready: float | None) -> N
     if ready is None:
         _ = conn.execute("DELETE FROM detection_wants WHERE video = ?", (video,))
     else:
-        _ = conn.execute("UPDATE detection_wants SET ready = ? WHERE video = ?", (ready, video))
+        # A later funding window keeps the mark alive past it, as want would.
+        _ = conn.execute(
+            "UPDATE detection_wants SET ready = ?, expires = MAX(expires, ?) WHERE video = ?",
+            (ready, ready - PROVIDER_MEMORY_SECONDS + WANT_SECONDS, video),
+        )
 
 
 def marked(conn: sqlite3.Connection, path: str) -> bool:

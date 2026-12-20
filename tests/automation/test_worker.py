@@ -590,6 +590,10 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             # The next pass reaches the answered item before an older backlog.
             older = Item(Ref("episode", 8, 3), "/library/older.mkv", (), ("tr",), ())
             _ = waiting.remember(older, "source", UNKNOWN_AUDIO, 500)
+            # A later search for the answered item does not hide its first place.
+            _ = waiting.remember(
+                Item(Ref("episode", 7, 3), VIDEO, (), ("tr",), ()), "source", "ur", 9000
+            )
             wanted = [older.ref, Ref("episode", 7, 3)]
             waiting.schedule("episode", wanted)
             self.assertEqual(wanted[0], Ref("episode", 7, 3))
@@ -704,6 +708,18 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             _ = waiting.remember(second, "source", "tr", 2060)
             waiting.schedule("episode", [first.ref])
             self.assertEqual(mark(), 1060)
+            waiting.forget_check(first)
+            # A refit to a later grace keeps the mark alive through its funding window.
+            late = 30 * 86_400
+            check(first, 1060)
+            check(second, late)
+            waiting.forget_check(first)
+            self.assertEqual(mark(), late)
+            expires = cast(
+                "tuple[float]",
+                db.execute("SELECT expires FROM detection_wants").fetchone(),
+            )[0]
+            self.assertGreater(expires, late)
 
     def test_renamed_item_drops_the_old_paths_mark(self) -> None:
         old = Item(Ref("episode", 7, 3), VIDEO, (), ("tr",), (), untagged=True)
