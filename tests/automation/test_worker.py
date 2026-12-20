@@ -570,6 +570,23 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                 queue.Queue(db, "main").due(Ref("episode", 7, 3), UNKNOWN_AUDIO, 1060)
             )
 
+    async def test_uncertain_check_keeps_the_original_grace(self) -> None:
+        self.audio = ()
+        self.limits = CHECK_LIMITS
+        await self.scan("automatic", 1000, 60)
+        self.answers = [Detection("tur", 0.4), Detection("tur", 0.5)]
+        self.assertEqual(self.check_as_bazarr(1010), "und")
+        await self.scan("automatic", 1011, 60)
+        with closing(jobs.connect()) as db:
+            # No more automatic checks, but the grace from first sight still holds.
+            self.assertFalse(detections.marked(db, VIDEO))
+        # Bazarr later reads a tag.
+        self.audio = ("tr",)
+        await self.scan("automatic", 1059, 60)
+        self.assertEqual(self.claims, [])
+        await self.scan("automatic", 1060, 60)
+        self.assertEqual((self.checks, self.claims), (1, [202]))
+
     async def test_upload_after_grace_transcribes_at_once(self) -> None:
         self.audio = ()
         self.limits = CHECK_LIMITS

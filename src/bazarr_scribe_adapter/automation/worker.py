@@ -245,6 +245,16 @@ class Worker:
         # Another episode still waiting keeps the mark, with its own grace.
         self.queue.forget_check(item)
 
+    def settle_unknown(self, item: Item) -> None:
+        """Stop paying to check audio whose language a check left unknown.
+
+        The check's row stays while the item is wanted, so its grace still holds if
+        Bazarr tags the audio or an operator check finds the language. Having been
+        attempted, the audio is not checked automatically again.
+        """
+        with self.db:
+            _ = detections.unwant(self.db, item.path, time.time())
+
     def plan_check(self, item: Item) -> None:
         """Queue an untagged item's language check and mark its file."""
         now = time.time()
@@ -290,14 +300,13 @@ class Worker:
                 # No check is useful, so Bazarr's next upload should not be checked.
                 self.forget_check(item)
             return 0
-        if (
-            live
-            and not known
-            and self.config.mode != "translate"
-            and not detections.attempted(self.db, item.path)
-        ):
+        if live and not known and self.config.mode != "translate":
             # Even without allowance left this pass, so Bazarr's next upload is checked.
-            self.plan_check(item)
+            # A check in flight may have spent the mark without recording an excerpt
+            # yet, so wait until none holds the lock.
+            with detections.idle() as free:
+                if free and not detections.attempted(self.db, item.path):
+                    self.plan_check(item)
         if remaining <= 0:
             return 0
         # No check is needed. A waiting one would only skew the queue order, but its grace
@@ -522,7 +531,7 @@ class Worker:
                 with detections.idle() as idle:
                     if idle and not self.resolved(item).audio:
                         logger.debug("%s · audio language unknown after a language check", label)
-                        self.forget_check(item)
+                        self.settle_unknown(item)
             return 0
         if self.config.mode == "dry-run":
             logger.debug("%s · would check audio language after grace", label)
@@ -596,7 +605,7 @@ class Worker:
         # Another check of the path, as one an operator permit pays for, may still run.
         with detections.idle() as idle:
             if idle and not self.resolved(item).audio:
-                self.forget_check(item)
+                self.settle_unknown(item)
         return 1
 
     async def _search(
