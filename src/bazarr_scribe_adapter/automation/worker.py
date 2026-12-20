@@ -507,10 +507,13 @@ class Worker:
         # while waiting on Bazarr or while it calls back into /asr. The worker grants a
         # language check only after grace, so an item it checked may search at once.
         # A transcript the adapter delivered before is served from its cache for free.
-        permit = profile_for(language, default_captions()).permit_key(item.path)
-        skip_grace = detections.granted(self.db, item.path) or budget.replayable(
-            self.db, permit, now
+        profile = profile_for(language, default_captions())
+        permit = profile.permit_key(item.path)
+        # The cache serves a transcript of this very audio only, not of audio it replaced.
+        replay = budget.replayable(self.db, permit, now) and (
+            version is None or jobs.delivered(self.db, version, profile)
         )
+        skip_grace = detections.granted(self.db, item.path) or replay
         ready = now if skip_grace else now + self.config.grace_seconds
         if deadline is not None:
             # Grace began when the worker first saw the untagged audio.

@@ -242,6 +242,17 @@ def restore(conn: sqlite3.Connection, fingerprint: str, profile: Profile) -> Non
     repairs.block(conn, fingerprint, profile, "recheck")
 
 
+def delivered(conn: sqlite3.Connection, fingerprint: str, profile: Profile) -> bool:
+    """Whether a subtitle of this audio in this profile is cached."""
+    return (
+        conn.execute(
+            "SELECT 1 FROM jobs WHERE fingerprint = ? AND revision = ? AND status = 'success'",
+            (fingerprint, profile.revision),
+        ).fetchone()
+        is not None
+    )
+
+
 def keep_delivered(conn: sqlite3.Connection, fingerprint: str, profile: Profile) -> None:
     """Serve the cached subtitle again after a failed repair, still marked for repair."""
     with conn:

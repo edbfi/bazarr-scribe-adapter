@@ -663,6 +663,44 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             await self.scan("automatic", 1060, 60)
         self.assertEqual(self.claims, [])
 
+    async def test_replacement_does_not_replay_the_old_audios_transcript(self) -> None:
+        self.audio = ()
+        self.limits = CHECK_LIMITS
+        await self.scan("automatic", 1000, 60)
+        self.answers = [Detection("tur", 0.97)]
+        self.assertEqual(self.check_as_bazarr(1010), "tr")
+        await self.scan("automatic", 1060, 60)
+        self.assertEqual(self.claims, [202])
+        with closing(jobs.connect()) as db:
+            jobs.settle(
+                db,
+                hashlib.sha256(PCM).hexdigest(),
+                DEFAULT_LEGACY_PROFILE,
+                "1\n00:00:00,500 --> 00:00:01,500\nMerhaba\n\n",
+            )
+        # The file is replaced in place by audio checked before, as at another path.
+        audio = b"\x07\x00" * 32_000
+        other = hashlib.sha256(audio).hexdigest()
+        elsewhere = "/library/elsewhere.mkv"
+        funding = detections.Funding("permit:test", metered=False)
+        config = Settings(mode="automatic", grace_seconds=60, limits=self.limits)
+        with (
+            closing(jobs.connect()) as db,
+            patch("time.time", return_value=1070),
+            patch.object(settings, "load_settings", return_value=config),
+        ):
+            detections.seen(db, elsewhere, other)
+            with db:
+                sequence = detections.begin(db, other, elsewhere, funding, 1, 1000)
+            assert sequence is not None
+            detections.finish(db, other, sequence, "done", Detection("tur", 0.97))
+            queue.audio_changed(db, VIDEO, other)
+        self.upload = audio
+        searches = self.searches
+        await self.scan("automatic", 1071, 60)
+        # The cached transcript is of the old audio. The new audio waits for its grace.
+        self.assertEqual(self.searches, searches)
+
     async def test_upload_after_grace_transcribes_at_once(self) -> None:
         self.audio = ()
         self.limits = CHECK_LIMITS

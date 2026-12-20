@@ -279,17 +279,18 @@ class Queue:
             due[ref] = 0 if ready == 0 or due.get(ref) == 0 else ready
         gone = due.keys() - set(wanted)
         with self.db:
-            _ = self.db.executemany(
-                "DELETE FROM automation WHERE instance=? AND kind=? AND media_id=? AND action='source'",
-                ((self.instance, kind, ref.id) for ref in gone),
-            )
             # Bazarr may still upload an item that left Wanted. Its language check no longer
-            # waits.
-            self._settle_marks(
-                {
-                    video
-                    for mid, series, _, video, language in rows
-                    if Ref(kind, mid, series) in gone and language == UNKNOWN_AUDIO
-                }
-            )
+            # waits. Refit from the rows deleted, which new audio may have changed since.
+            checks: set[str] = set()
+            for ref in gone:
+                deleted = cast(
+                    "list[tuple[str, str]]",
+                    self.db.execute(
+                        """DELETE FROM automation WHERE instance=? AND kind=? AND media_id=?
+                        AND action='source' RETURNING video, language""",
+                        (self.instance, kind, ref.id),
+                    ).fetchall(),
+                )
+                checks |= {video for video, language in deleted if language == UNKNOWN_AUDIO}
+            self._settle_marks(checks)
         wanted.sort(key=lambda ref: due.get(ref, 0))
