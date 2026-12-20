@@ -522,9 +522,8 @@ class Worker:
             return 0
 
         # Give normal Bazarr provider searches a head start. Never hold a transaction
-        # while waiting on Bazarr or while it calls back into /asr. The worker grants a
-        # language check only after grace, so an item it checked may search at once.
-        # A transcript the adapter delivered before is served from its cache for free.
+        # while waiting on Bazarr or while it calls back into /asr. A transcript the
+        # adapter delivered before is served from its cache for free.
         profile = profile_for(language, default_captions())
         permit = profile.permit_key(item.path)
         # The cache serves a transcript of this very audio only, not of audio it replaced.
