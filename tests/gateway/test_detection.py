@@ -10,7 +10,7 @@ from bazarr_scribe_adapter import settings
 from bazarr_scribe_adapter.automation import queue
 from bazarr_scribe_adapter.automation.models import UNKNOWN_AUDIO, Item, Ref
 from bazarr_scribe_adapter.gateway import detection
-from bazarr_scribe_adapter.profiles import Profile
+from bazarr_scribe_adapter.profiles import DEFAULT_LEGACY_PROFILE, Profile
 from bazarr_scribe_adapter.scribe import provider, speech
 from bazarr_scribe_adapter.scribe.detect import Detection
 from bazarr_scribe_adapter.scribe.errors import NotSubmitted, ScribeError
@@ -414,6 +414,20 @@ class DetectionTests(GatewayCase):
                 self.assertFalse(
                     detections.changed(conn, VIDEO, hashlib.sha256(bytes(64_000)).hexdigest())
                 )
+
+    def test_claim_refuses_audio_no_longer_current_for_the_path(self) -> None:
+        limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)
+        config = Settings(mode="automatic", limits=limits)
+        _ = self.enterContext(patch.object(settings, "load_settings", return_value=config))
+        stale = hashlib.sha256(bytes(64_000)).hexdigest()
+        with closing(jobs.connect()) as conn:
+            # The worker granted a transcription, then Bazarr sent other audio for the path.
+            with conn:
+                self.assertTrue(
+                    budget.authorize(conn, DEFAULT_LEGACY_PROFILE.permit_key(VIDEO), time.time())
+                )
+            detections.seen(conn, VIDEO, hashlib.sha256(PCM).hexdigest())
+            self.assertEqual(jobs.claim(conn, stale, VIDEO, 2.0).status, 403)
 
     def test_worker_mark_waits_for_budget_room(self) -> None:
         limits = budget.Limits(max_seconds=120, daily_seconds=31, monthly_seconds=900)

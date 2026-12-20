@@ -200,6 +200,10 @@ def claim(
             config = settings.load_settings()
             if config.mode != "automatic" or config.limits is None:
                 return Claim(403)
+            if detections.changed(conn, video_file, fingerprint):
+                # Bazarr has since sent other audio for the path. The worker chose this
+                # transcription for audio no longer current.
+                return Claim(403)
             if not budget.consume(conn, permit_key, duration, config.limits, time.time()):
                 return Claim(403)
         _ = conn.execute(
