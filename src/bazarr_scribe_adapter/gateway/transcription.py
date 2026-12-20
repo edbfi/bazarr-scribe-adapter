@@ -63,11 +63,12 @@ def process_audio(
 
     with closing(connect()) as conn:
         # Bazarr may send replaced audio here first, as when it still remembers the old
-        # audio's language.
-        changed = detections.changed(conn, video_file, fingerprint)
-        claimed = claim(conn, fingerprint, video_file, duration, profile)
-        if changed:
+        # audio's language. Record it, revoke the grants meant for the old audio and
+        # restart the file's searches before claiming, so no grant chosen for the old
+        # audio can pay for the new.
+        if detections.changed(conn, video_file, fingerprint):
             queue.audio_changed(conn, video_file, fingerprint)
+        claimed = claim(conn, fingerprint, video_file, duration, profile)
         if claimed.srt is not None:
             logger.info("Audio %s · %s · cache hit", fingerprint[:12], profile.language)
             return subtitle_response(claimed.srt, output)
