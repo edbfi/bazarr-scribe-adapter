@@ -17,6 +17,7 @@ def initialize(db: sqlite3.Connection) -> None:
         CREATE TABLE IF NOT EXISTS automation (
             instance TEXT, kind TEXT, media_id INTEGER, series_id INTEGER,
             video TEXT, action TEXT, language TEXT, ready_at REAL, regular_score INTEGER,
+            grace_at REAL,
             PRIMARY KEY(instance, kind, media_id, action, language)
         )
     """)
@@ -41,12 +42,13 @@ class Queue:
         language: str,
         ready_at: float,
     ) -> bool:
+        """Remember a search that may run from ``ready_at``, when its grace also ends."""
         with self.db:
             row = self.db.execute(
                 """
                 INSERT INTO automation
-                (instance, kind, media_id, series_id, video, action, language, ready_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                (instance, kind, media_id, series_id, video, action, language, ready_at, grace_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?8)
                 ON CONFLICT(instance,kind,media_id,action,language) DO NOTHING
             """,
                 (
@@ -97,14 +99,6 @@ class Queue:
                     indexed.append(language)
         return indexed
 
-    def start(self, item: Item, language: str, ready_at: float) -> bool:
-        """Remember a search and return whether it starts a new grace for its file.
-
-        Another item of the same file, as another episode of a multi-episode file, may
-        already wait on one. Its earlier grace then still holds.
-        """
-        return self.remember(item, "source", language, ready_at) and not self.shared(item, language)
-
     def shared(self, item: Item, language: str) -> bool:
         """Whether another item waits on a search in this language for the same file."""
         return (
@@ -118,29 +112,35 @@ class Queue:
             is not None
         )
 
-    def _settle_marks(self, videos: set[str]) -> None:
-        """Fit the marks of files whose checks were pruned to the checks still waiting.
+    def file_grace(self, item: Item) -> float | None:
+        """Return the earliest grace among the language checks waiting on the item's file.
 
-        Another episode of the same file may still wait. Its mark then takes the earliest
-        grace among those still waiting, not that of the episode that left.
+        Another episode of a multi-episode file may wait on the same file.
         """
-        for video in videos:
-            row = cast(
-                "tuple[float | None]",
-                self.db.execute(
-                    """SELECT MIN(ready_at) FROM automation
-                    WHERE video=? AND action='source' AND language=?""",
-                    (video, UNKNOWN_AUDIO),
-                ).fetchone(),
-            )
-            detections.settle_video(self.db, video, row[0])
+        return self._file_grace(_identity(item))
 
-    def ready(self, ref: Ref, language: str) -> float | None:
-        """Return when a search may next run, if one is waiting."""
+    def _file_grace(self, video: str) -> float | None:
+        row = cast(
+            "tuple[float | None]",
+            self.db.execute(
+                """SELECT MIN(grace_at) FROM automation
+                WHERE video=? AND action='source' AND language=?""",
+                (video, UNKNOWN_AUDIO),
+            ).fetchone(),
+        )
+        return row[0]
+
+    def _settle_marks(self, videos: set[str]) -> None:
+        """Fit the marks of files whose checks were pruned to the checks still waiting."""
+        for video in videos:
+            detections.settle_video(self.db, video, self._file_grace(video))
+
+    def grace(self, ref: Ref, language: str) -> float | None:
+        """Return when a waiting search's grace ends. Retries do not move it."""
         row = cast(
             "tuple[float] | None",
             self.db.execute(
-                """SELECT ready_at FROM automation WHERE instance=? AND kind=? AND media_id=?
+                """SELECT grace_at FROM automation WHERE instance=? AND kind=? AND media_id=?
                 AND action='source' AND language=?""",
                 (self.instance, ref.kind, ref.id, language),
             ).fetchone(),
@@ -161,16 +161,14 @@ class Queue:
             ).fetchone(),
         )
 
-    def defer(
-        self, ref: Ref, language: str, now: float, score: int | None = None, delay: float = 3600
-    ) -> None:
+    def defer(self, ref: Ref, language: str, now: float, score: int | None = None) -> None:
         with self.db:
             _ = self.db.execute(
                 """
                 UPDATE automation SET ready_at=?, regular_score=COALESCE(?,regular_score)
                 WHERE instance=? AND kind=? AND media_id=? AND action='source' AND language=?
                 """,
-                (now + delay, score, self.instance, ref.kind, ref.id, language),
+                (now + 3600, score, self.instance, ref.kind, ref.id, language),
             )
 
     def schedule(self, kind: Kind, wanted: list[Ref]) -> None:

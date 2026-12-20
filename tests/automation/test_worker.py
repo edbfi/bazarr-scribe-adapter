@@ -604,7 +604,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         await self.scan("automatic", 1100, 60)
         # A mark outlived its check, as one left by a worker stopped mid-pass.
         with closing(jobs.connect()) as db, db:
-            detections.want(db, VIDEO, 1100, 1060, fresh=True, video=digest(VIDEO))
+            detections.want(db, VIDEO, 1100, 1060, sweep=True, video=digest(VIDEO))
         # Its subtitle is deleted days later, but well within the mark's lifetime.
         self.missing = ("tr", "da")
         await self.scan("automatic", 90_000, 60)
@@ -638,45 +638,51 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         await self.scan("automatic", 90_060, 60)
         self.assertEqual(self.claims, [202])
 
-    def test_new_check_starts_a_grace_only_for_a_file_no_other_episode_waits_on(self) -> None:
+    def test_a_files_mark_follows_the_earliest_grace_still_waiting(self) -> None:
         first = Item(Ref("episode", 7, 3), VIDEO, (), ("tr",), (), untagged=True)
         second = replace(first, ref=Ref("episode", 8, 3))
+        other = replace(first, ref=Ref("episode", 9, 3), path="/library/other.mkv")
         with closing(jobs.connect()) as db:
             queue.initialize(db)
             waiting = queue.Queue(db, "main")
-            self.assertTrue(waiting.start(first, UNKNOWN_AUDIO, 1060))
-            # A second episode of the same file keeps the first one's grace.
-            self.assertFalse(waiting.start(second, UNKNOWN_AUDIO, 2060))
-            self.assertEqual(waiting.ready(second.ref, UNKNOWN_AUDIO), 2060)
-            # Neither its own repeat nor another file's episode is affected.
-            self.assertFalse(waiting.start(first, UNKNOWN_AUDIO, 3060))
-            other = replace(first, ref=Ref("episode", 9, 3), path="/library/other.mkv")
-            self.assertTrue(waiting.start(other, UNKNOWN_AUDIO, 4060))
-            with db:
-                detections.want(db, VIDEO, 1000, 1060, fresh=True, video=digest(VIDEO))
-            # The first episode leaves Wanted. The second still waits on the file's mark.
+
+            def check(item: Item, grace: float) -> None:
+                _ = waiting.remember(item, "source", UNKNOWN_AUDIO, grace)
+                ready = waiting.file_grace(item)
+                assert ready is not None
+                with db:
+                    detections.want(db, item.path, 1000, ready, sweep=False, video=digest(VIDEO))
+
+            def mark() -> float | None:
+                return detections.deadline(db, VIDEO, 1000)
+
+            # Episodes of one file share its mark, which takes the earliest grace.
+            check(first, 1060)
+            check(second, 2060)
+            self.assertEqual(mark(), 1060)
+            self.assertEqual(waiting.grace(second.ref, UNKNOWN_AUDIO), 2060)
+            _ = waiting.remember(other, "source", UNKNOWN_AUDIO, 4060)
+            # A retry moves when the check runs, not when its grace ends.
+            waiting.defer(first.ref, UNKNOWN_AUDIO, 1060)
+            self.assertEqual(waiting.grace(first.ref, UNKNOWN_AUDIO), 1060)
+            # The first episode leaves Wanted. The second still waits, with its own grace.
             waiting.schedule("episode", [second.ref, other.ref])
-            # Its grace is now the second episode's own, not that of the one that left.
-            self.assertEqual(detections.deadline(db, VIDEO, 1000), 2060)
+            self.assertEqual(mark(), 2060)
             waiting.schedule("episode", [other.ref])
             self.assertFalse(detections.marked(db, VIDEO))
-            # Forgetting the check of an episode that shares a file fits the mark the same way.
-            for item, ready in ((first, 1060), (second, 2060)):
-                _ = waiting.start(item, UNKNOWN_AUDIO, ready)
-            with db:
-                detections.want(db, VIDEO, 1000, 1060, fresh=True, video=digest(VIDEO))
+            # Forgetting one episode's check fits the mark the same way.
+            check(first, 1060)
+            check(second, 2060)
             waiting.forget_check(first)
-            self.assertEqual(detections.deadline(db, VIDEO, 1000), 2060)
+            self.assertEqual(mark(), 2060)
             waiting.forget_check(second)
             self.assertFalse(detections.marked(db, VIDEO))
-            # Pruning only a sibling's transcription search leaves a retried check's grace.
-            _ = waiting.start(first, UNKNOWN_AUDIO, 1060)
+            # A sibling's transcription search leaves a retried check's grace alone.
+            check(first, 1060)
             waiting.defer(first.ref, UNKNOWN_AUDIO, 1060)
             _ = waiting.remember(second, "source", "tr", 2060)
-            with db:
-                detections.want(db, VIDEO, 1000, 1060, fresh=True, video=digest(VIDEO))
             waiting.schedule("episode", [first.ref])
-            self.assertEqual(detections.deadline(db, VIDEO, 1000), 1060)
+            self.assertEqual(mark(), 1060)
 
     def test_renamed_item_drops_the_old_paths_mark(self) -> None:
         old = Item(Ref("episode", 7, 3), VIDEO, (), ("tr",), (), untagged=True)
@@ -685,7 +691,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             waiting = queue.Queue(db, "main")
             _ = waiting.remember(old, "source", UNKNOWN_AUDIO, 1060)
             with db:
-                detections.want(db, VIDEO, 1000, 1060, fresh=True, video=digest(VIDEO))
+                detections.want(db, VIDEO, 1000, 1060, sweep=True, video=digest(VIDEO))
             _ = waiting.reconcile(replace(old, path="/library/renamed.mkv"))
             self.assertFalse(detections.marked(db, VIDEO))
 

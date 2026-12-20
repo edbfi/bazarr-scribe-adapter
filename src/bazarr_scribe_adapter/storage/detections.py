@@ -448,28 +448,24 @@ def revoke(conn: sqlite3.Connection, path: str) -> None:
 
 
 def want(
-    conn: sqlite3.Connection, path: str, now: float, ready: float, *, fresh: bool, video: str
+    conn: sqlite3.Connection, path: str, now: float, ready: float, *, sweep: bool, video: str
 ) -> None:
     """Let Bazarr's next upload of this path spend from the automatic budget, even in grace.
 
-    ``ready`` is when grace ends. The earliest one given for the mark holds, unless
-    ``fresh`` starts a new grace period, which makes an older mark stale. ``video`` is the
-    automation queue's digest of the path, so pruning its waiting check drops the mark.
+    ``ready`` is when grace ends for the earliest check waiting on the file. ``video`` is
+    the automation queue's digest of the path, so pruning its waiting checks refits or
+    drops the mark. ``sweep`` also drops marks that have lapsed.
     """
-    key = path_key(path)
-    if fresh:
-        _ = conn.execute(
-            "DELETE FROM detection_wants WHERE expires <= ? OR path_hash = ?", (now, key)
-        )
+    if sweep:
+        _ = conn.execute("DELETE FROM detection_wants WHERE expires <= ?", (now,))
     # Renew a mark only when half its lifetime is used, so a pass does not rewrite every mark.
     _ = conn.execute(
         """
         INSERT INTO detection_wants VALUES (?, ?, ?, ?)
-        ON CONFLICT(path_hash) DO UPDATE
-        SET expires = excluded.expires, ready = MIN(ready, excluded.ready)
-        WHERE excluded.expires > expires + ? OR excluded.ready < ready
+        ON CONFLICT(path_hash) DO UPDATE SET expires = excluded.expires, ready = excluded.ready
+        WHERE excluded.expires > expires + ? OR excluded.ready != ready
         """,
-        (key, max(ready, now) + WANT_SECONDS, ready, video, WANT_SECONDS / 2),
+        (path_key(path), max(ready, now) + WANT_SECONDS, ready, video, WANT_SECONDS / 2),
     )
 
 

@@ -231,23 +231,14 @@ class Worker:
 
     def check_deadline(self, item: Item) -> float | None:
         """Return when grace ends for a waiting language check."""
-        waiting = self.queue.ready(item.ref, UNKNOWN_AUDIO)
-        if waiting is None:
-            # Only a waiting check's own mark holds its grace deadline.
-            return None
-        if self.queue.shared(item, UNKNOWN_AUDIO):
-            # Another episode of the file may have set the mark's earlier deadline.
-            return waiting
-        # A retry moves the queue row past grace. The mark keeps when grace ends.
-        mark = detections.deadline(self.db, item.path, time.time())
-        return waiting if mark is None else min(mark, waiting)
+        return self.queue.grace(item.ref, UNKNOWN_AUDIO)
 
     def forget_check(self, item: Item) -> None:
         """Drop a waiting language check and fit its file's mark to the checks left."""
         # Another episode of the file may still wait on its mark.
         shared = self.queue.shared(item, UNKNOWN_AUDIO)
         # Skip the writes when nothing waits. Audio Bazarr has since tagged may still have both.
-        if self.queue.ready(item.ref, UNKNOWN_AUDIO) is None and (
+        if self.queue.grace(item.ref, UNKNOWN_AUDIO) is None and (
             shared or not detections.marked(self.db, item.path)
         ):
             return
@@ -517,17 +508,15 @@ class Worker:
             self.planned["detect", "audio language"] += 1
             return 0
 
-        fresh = self.queue.start(item, UNKNOWN_AUDIO, now + self.config.grace_seconds)
-        ready = self.queue.ready(ref, UNKNOWN_AUDIO)
+        new = self.queue.remember(item, "source", UNKNOWN_AUDIO, now + self.config.grace_seconds)
+        ready = self.queue.file_grace(item)
         if ready is not None:
             # Bazarr remembers an empty answer until its providers renew, within 12 hours.
             # Its uploads in grace's last 12 hours are checked at once, so the answer it
-            # holds when grace ends is real. A new grace period replaces an older mark,
-            # left when the item last dropped out of Wanted.
+            # holds when grace ends is real. The file's mark follows the earliest grace of
+            # the checks waiting on it, so one left by an earlier grace is replaced.
             with self.db:
-                detections.want(
-                    self.db, item.path, now, ready, fresh=fresh, video=digest(item.path)
-                )
+                detections.want(self.db, item.path, now, ready, sweep=new, video=digest(item.path))
         limits = self.config.limits
         if self.queue.due(ref, UNKNOWN_AUDIO, now) is None or self.busy(now):
             return 0
@@ -573,9 +562,8 @@ class Worker:
         found = self.resolved(item)
         if found.audio:
             logger.info("%s · audio language %s", label, found.audio[0])
-            # Grace has ended. The next pass carries that over to the transcription, even
-            # when an operator permit rather than the grant paid for the check.
-            self.queue.defer(ref, UNKNOWN_AUDIO, now, delay=0)
+            # The next pass carries the row's grace over to the transcription, even when
+            # an operator permit rather than the grant paid for the check.
             return 1
         if not detections.attempted(self.db, item.path):
             # Bazarr reused an earlier empty answer. It forgets it within 12 hours.
