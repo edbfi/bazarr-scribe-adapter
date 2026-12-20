@@ -9,8 +9,8 @@
 - In automatic mode the worker also marks untagged audio whose language could lead to a
   transcription or translation. Once grace has under 12 hours left, Bazarr's next upload
   of a marked path is checked at once. Bazarr remembers an empty answer for up to 12
-  hours, so the answer it holds when grace ends is the real one. Once grace has ended the
-  mark acts as a grant.
+  hours, so the answer it holds when grace ends is the real one. A check spent after grace starts the
+  transcription at once through its row's passed deadline.
 - One check sends at most ``MAX_ATTEMPTS`` excerpts. Each is recorded before it is sent.
 - Each path maps to the audio Bazarr last uploaded for it. The worker reads answers through
   that mapping, so a rename keeps its answer and a replaced file is checked again.
@@ -64,7 +64,7 @@ def initialize(conn: sqlite3.Connection) -> None:
     _ = conn.execute("CREATE INDEX IF NOT EXISTS detections_day ON detections(day)")
     _ = conn.execute("""
         CREATE TABLE IF NOT EXISTS path_audio (
-            path_hash TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, granted INTEGER NOT NULL,
+            path_hash TEXT PRIMARY KEY, fingerprint TEXT NOT NULL,
             generation INTEGER NOT NULL DEFAULT 0
         )
     """)
@@ -153,7 +153,7 @@ def seen(conn: sqlite3.Connection, path: str, fingerprint: str) -> None:
     """
     with conn:
         _ = conn.execute(
-            """INSERT INTO path_audio (path_hash, fingerprint, granted) VALUES (?, ?, 0)
+            """INSERT INTO path_audio (path_hash, fingerprint) VALUES (?, ?)
             ON CONFLICT(path_hash) DO NOTHING""",
             (path_key(path), fingerprint),
         )
@@ -176,7 +176,7 @@ def current(conn: sqlite3.Connection, path: str) -> tuple[str, int] | None:
 def changed(conn: sqlite3.Connection, path: str, fingerprint: str) -> bool:
     """Whether Bazarr last sent other audio for this path."""
     latest = _latest(conn, path)
-    return latest is not None and latest[0] != fingerprint
+    return latest is not None and latest != fingerprint
 
 
 def record(conn: sqlite3.Connection, path: str, fingerprint: str) -> bool:
@@ -185,26 +185,27 @@ def record(conn: sqlite3.Connection, path: str, fingerprint: str) -> bool:
     The caller owns the transaction.
     """
     done = conn.execute(
-        """UPDATE path_audio SET fingerprint = ?, granted = 0, generation = generation + 1
+        """UPDATE path_audio SET fingerprint = ?, generation = generation + 1
         WHERE path_hash = ? AND fingerprint != ?""",
         (fingerprint, path_key(path), fingerprint),
     )
     return bool(done.rowcount)
 
 
-def _latest(conn: sqlite3.Connection, path: str) -> tuple[str, int] | None:
-    return cast(
-        "tuple[str, int] | None",
+def _latest(conn: sqlite3.Connection, path: str) -> str | None:
+    row = cast(
+        "tuple[str] | None",
         conn.execute(
-            "SELECT fingerprint, granted FROM path_audio WHERE path_hash = ?", (path_key(path),)
+            "SELECT fingerprint FROM path_audio WHERE path_hash = ?", (path_key(path),)
         ).fetchone(),
     )
+    return None if row is None else row[0]
 
 
 def for_path(conn: sqlite3.Connection, path: str) -> Detection | None:
     """Return the answer for the audio Bazarr last sent with this path."""
     latest = _latest(conn, path)
-    return None if latest is None else cached(conn, latest[0])
+    return None if latest is None else cached(conn, latest)
 
 
 def attempted(conn: sqlite3.Connection, path: str) -> bool:
@@ -214,16 +215,10 @@ def attempted(conn: sqlite3.Connection, path: str) -> bool:
         latest is not None
         and conn.execute(
             "SELECT 1 FROM detections WHERE fingerprint = ? AND status != 'unsent' LIMIT 1",
-            (latest[0],),
+            (latest,),
         ).fetchone()
         is not None
     )
-
-
-def granted(conn: sqlite3.Connection, path: str) -> bool:
-    """Whether a grant, or a mark after grace, funded a check of the path's current audio."""
-    latest = _latest(conn, path)
-    return latest is not None and bool(latest[1])
 
 
 def _use_grant(conn: sqlite3.Connection, path: str, now: float) -> bool:
@@ -231,35 +226,16 @@ def _use_grant(conn: sqlite3.Connection, path: str, now: float) -> bool:
     grant = conn.execute(
         "DELETE FROM detection_grants WHERE path_hash = ? AND expires > ?", (key, now)
     )
-    if grant.rowcount:
-        _ = conn.execute("UPDATE path_audio SET granted = 1 WHERE path_hash = ?", (key,))
     return bool(grant.rowcount)
 
 
 def _use_want(conn: sqlite3.Connection, path: str, now: float) -> bool:
-    key = path_key(path)
-    mark = cast(
-        "tuple[float] | None",
-        conn.execute(
-            """
-            DELETE FROM detection_wants WHERE path_hash = ? AND expires > ? AND ready <= ?
-            RETURNING ready
-            """,
-            # An empty answer Bazarr got before this window is gone by the end of grace.
-            (key, now, now + PROVIDER_MEMORY_SECONDS),
-        ).fetchone(),
+    mark = conn.execute(
+        "DELETE FROM detection_wants WHERE path_hash = ? AND expires > ? AND ready <= ?",
+        # An empty answer Bazarr got before this window is gone by the end of grace.
+        (path_key(path), now, now + PROVIDER_MEMORY_SECONDS),
     )
-    if mark is not None and mark[0] <= now:
-        # Grace has ended, so the check ends it for the transcription as a grant would.
-        _ = conn.execute("UPDATE path_audio SET granted = 1 WHERE path_hash = ?", (key,))
-    return mark is not None
-
-
-def _settle_want(conn: sqlite3.Connection, path: str, now: float) -> None:
-    """Drop the mark of a path checked some other way. After grace, that ends grace too."""
-    ready = unwant(conn, path, now)
-    if ready is not None and ready <= now:
-        _ = conn.execute("UPDATE path_audio SET granted = 1 WHERE path_hash = ?", (path_key(path),))
+    return bool(mark.rowcount)
 
 
 def pending(conn: sqlite3.Connection, path: str, now: float) -> bool:
@@ -294,7 +270,7 @@ def answered(conn: sqlite3.Connection, path: str, fingerprint: str, now: float) 
         if changed(conn, path, fingerprint):
             return
         _ = _use_grant(conn, path, now)
-        _settle_want(conn, path, now)
+        _ = unwant(conn, path, now)
 
 
 @dataclass(frozen=True)
@@ -350,7 +326,7 @@ def fund(
         if not _spent(conn, name):
             # The permit pays for the check a worker grant or mark was waiting for.
             _ = _use_grant(conn, path, now)
-            _settle_want(conn, path, now)
+            _ = unwant(conn, path, now)
             return Funding(name, metered=False)
     config = settings.load_settings()
     limits = config.limits

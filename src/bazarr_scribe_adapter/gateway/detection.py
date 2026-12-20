@@ -99,13 +99,15 @@ def _promote(
 
     Only for a language Bazarr can use. Bazarr gets no language for another one.
     """
-    # The answer is for this audio. Other audio recorded for the path meanwhile waits.
-    if (
-        _code(found) not in (UNCHECKED, UNSUPPORTED)
-        and settings.load_settings().mode == "automatic"
-        and not detections.changed(conn, video_file, fingerprint)
-    ):
-        queue.promote_file(conn, video_file, time.time())
+    if _code(found) in (UNCHECKED, UNSUPPORTED) or settings.load_settings().mode != "automatic":
+        return
+    # The answer is for this audio. Other audio recorded for the path meanwhile waits, so
+    # check and promote in one write transaction.
+    queue.initialize(conn)
+    with conn:
+        _ = conn.execute("BEGIN IMMEDIATE")
+        if not detections.changed(conn, video_file, fingerprint):
+            queue.promote_file(conn, video_file, time.time())
 
 
 @contextmanager

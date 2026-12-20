@@ -723,6 +723,22 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             await self.scan("automatic", 1060, 60)
         self.assertEqual(self.claims, [])
 
+    async def test_item_back_in_wanted_after_a_late_check_waits_for_a_new_grace(self) -> None:
+        self.audio = ()
+        self.limits = CHECK_LIMITS
+        await self.scan("automatic", 1000, 60)
+        # The worker's own check after grace finds the language.
+        self.answers = [Detection("tur", 0.97)]
+        await self.scan("automatic", 1060, 60)
+        self.missing = ()
+        await self.scan("automatic", 1100, 60)
+        # The item comes back without a transcript. Its grace starts afresh.
+        self.missing = ("tr", "da")
+        await self.scan("automatic", 90_000, 60)
+        self.assertEqual(self.claims, [])
+        await self.scan("automatic", 90_060, 60)
+        self.assertEqual(self.claims, [202])
+
     async def test_upload_after_grace_transcribes_at_once(self) -> None:
         self.audio = ()
         self.limits = CHECK_LIMITS

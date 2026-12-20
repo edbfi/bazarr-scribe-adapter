@@ -526,8 +526,9 @@ class Worker:
         replay = budget.replayable(self.db, permit, now) and (
             version is None or jobs.delivered(self.db, version[0], profile)
         )
-        skip_grace = detections.granted(self.db, item.path) or replay
-        ready = now if skip_grace else now + self.config.grace_seconds
+        # A check after grace ended passes that on through its row's deadline below, which
+        # a later return to Wanted replaces with a fresh one.
+        ready = now if replay else now + self.config.grace_seconds
         if deadline is not None:
             # Grace began when the worker first saw the untagged audio.
             ready = min(ready, deadline)

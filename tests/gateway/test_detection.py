@@ -189,7 +189,7 @@ class DetectionTests(GatewayCase):
             found = detections.for_path(conn, VIDEO)
         self.assertEqual(found, Detection("tur", 0.99))
 
-    def test_worker_mark_funds_one_metered_check_without_ending_grace(self) -> None:
+    def test_worker_mark_funds_one_metered_check(self) -> None:
         limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)
         config = Settings(mode="automatic", limits=limits)
         _ = self.enterContext(patch.object(settings, "load_settings", return_value=config))
@@ -198,7 +198,6 @@ class DetectionTests(GatewayCase):
         self.answers = [Detection("tur", 0.99)]
         self.assertEqual(self.language(), "tr")
         with closing(jobs.connect()) as conn:
-            self.assertFalse(detections.granted(conn, VIDEO))
             self.assertFalse(detections.active(conn, time.time()))
             # The 2-second check counts against the budget.
             self.assertTrue(budget.fits(conn, time.time(), limits, 898 * 16_000))
@@ -207,40 +206,19 @@ class DetectionTests(GatewayCase):
         self.assertEqual(self.language(bytes(64_000)), "")
         self.assertEqual(len(self.excerpts), 1)
 
-    def test_cache_hit_spends_a_worker_mark_after_grace(self) -> None:
+    def test_cache_hit_spends_a_worker_mark(self) -> None:
         limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)
         config = Settings(mode="automatic", limits=limits)
         _ = self.enterContext(patch.object(settings, "load_settings", return_value=config))
         jobs.arm(VIDEO, 2)
         self.answers = [Detection("tur", 0.99)]
         self.assertEqual(self.language(), "tr")
-        with closing(jobs.connect()) as conn:
-            self.assertFalse(detections.granted(conn, VIDEO))
-            with conn:
-                detections.want(conn, VIDEO, time.time(), time.time(), sweep=True, video="v")
+        with closing(jobs.connect()) as conn, conn:
+            detections.want(conn, VIDEO, time.time(), time.time(), sweep=True, video="v")
         self.assertEqual(self.language(), "tr")
         with closing(jobs.connect()) as conn:
-            self.assertTrue(detections.granted(conn, VIDEO))
             self.assertFalse(detections.marked(conn, VIDEO))
         self.assertEqual(len(self.excerpts), 1)
-
-    def test_lapsed_mark_does_not_end_grace(self) -> None:
-        jobs.arm(VIDEO, 2)
-        self.answers = [Detection("tur", 0.99)]
-        self.assertEqual(self.language(), "tr")
-        with closing(jobs.connect()) as conn, conn:
-            now = time.time()
-            detections.want(
-                conn,
-                VIDEO,
-                now - detections.WANT_SECONDS,
-                now - detections.WANT_SECONDS,
-                sweep=True,
-                video="v",
-            )
-        self.assertEqual(self.language(), "tr")
-        with closing(jobs.connect()) as conn:
-            self.assertFalse(detections.granted(conn, VIDEO))
 
     def test_worker_mark_outlives_a_long_grace_the_worker_rarely_reaches(self) -> None:
         limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)
@@ -310,7 +288,6 @@ class DetectionTests(GatewayCase):
         self.assertEqual(self.language(bytes(64_000)), "")
         with closing(jobs.connect()) as conn:
             self.assertFalse(detections.active(conn, time.time()))
-            self.assertFalse(detections.granted(conn, VIDEO))
             # The transcription search was for the old audio.
             self.assertIsNone(queue.Queue(conn, "main").grace(item.ref, "tr"))
 
@@ -453,6 +430,20 @@ class DetectionTests(GatewayCase):
             self.assertEqual(self.language(), "")
         self.assertEqual(self.excerpts, [])
 
+    def test_new_audio_outside_automatic_mode_drops_the_old_audios_searches(self) -> None:
+        limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)
+        config = Settings(mode="translate", limits=limits)
+        _ = self.enterContext(patch.object(settings, "load_settings", return_value=config))
+        item = Item(Ref("episode", 7, 3), VIDEO, (), ("tr",), (), untagged=True)
+        self.assertEqual(self.language(), "")
+        with closing(jobs.connect()) as conn:
+            queue.initialize(conn)
+            _ = queue.Queue(conn, "main").remember(item, "source", "tr", 1000)
+        self.assertEqual(self.language(bytes(64_000)), "")
+        with closing(jobs.connect()) as conn:
+            # A switch back to automatic mode finds no deadline chosen for the old audio.
+            self.assertIsNone(queue.Queue(conn, "main").grace(item.ref, "tr"))
+
     def test_worker_mark_waits_for_budget_room(self) -> None:
         limits = budget.Limits(max_seconds=120, daily_seconds=31, monthly_seconds=900)
         config = Settings(mode="automatic", limits=limits)
@@ -462,7 +453,6 @@ class DetectionTests(GatewayCase):
         self.assertEqual(self.language(LONG_PCM), "")
         with closing(jobs.connect()) as conn:
             self.assertTrue(detections.marked(conn, VIDEO))
-            self.assertFalse(detections.granted(conn, VIDEO))
         self.assertEqual(self.excerpts, [])
         # Audio shorter than a full excerpt needs only room for itself.
         self.answers = [Detection("tur", 0.99)]
@@ -500,7 +490,7 @@ class DetectionTests(GatewayCase):
             self.assertFalse(detections.active(conn, time.time()))
         self.assertEqual(len(self.excerpts), 2)
 
-    def test_permit_check_after_grace_ends_grace(self) -> None:
+    def test_permit_check_spends_the_worker_mark(self) -> None:
         limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)
         config = Settings(mode="automatic", limits=limits)
         _ = self.enterContext(patch.object(settings, "load_settings", return_value=config))
@@ -510,7 +500,6 @@ class DetectionTests(GatewayCase):
         self.answers = [Detection("tur", 0.99)]
         self.assertEqual(self.language(), "tr")
         with closing(jobs.connect()) as conn:
-            self.assertTrue(detections.granted(conn, VIDEO))
             self.assertFalse(detections.marked(conn, VIDEO))
             # The permit paid, so the automatic budget is untouched.
             self.assertTrue(budget.fits(conn, time.time(), limits, 900 * 16_000))
@@ -574,7 +563,6 @@ class DetectionTests(GatewayCase):
         # The grant waits for room rather than being spent on no check.
         with closing(jobs.connect()) as conn:
             self.assertTrue(detections.active(conn, time.time()))
-            self.assertFalse(detections.granted(conn, VIDEO))
 
     def test_automatic_grant_never_pays_again_for_answered_audio(self) -> None:
         limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)
