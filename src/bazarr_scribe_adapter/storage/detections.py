@@ -357,8 +357,7 @@ def fund(
     if config.mode != "automatic" or limits is None:
         return None
     key = path_key(path)
-    # New audio recorded for the path meanwhile has its own grant or mark.
-    if changed(conn, path, fingerprint) or not pending(conn, path, now):
+    if not pending(conn, path, now):
         return None
     # A grant or mark waits for room in the budget, so a check it cannot pay for does not
     # spend it. The first excerpt is the whole audio when that is shorter. Audio over the

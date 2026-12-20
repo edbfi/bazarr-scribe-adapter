@@ -1,7 +1,7 @@
 import hashlib
 import json
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast, final, override
 from unittest.mock import patch
@@ -20,6 +20,8 @@ from bazarr_scribe_adapter.storage import budget, detections, jobs
 from .case import PCM, SRT, GatewayCase
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
+
     from httpx import Response
 
 VIDEO = "/tv/Türkçe/episode.mkv"
@@ -431,20 +433,25 @@ class DetectionTests(GatewayCase):
             # The worker's grant was for that audio, so it no longer holds the job slot.
             self.assertFalse(budget.active(conn, time.time()))
 
-    def test_check_of_audio_no_longer_current_spends_no_mark(self) -> None:
+    def test_check_skips_audio_replaced_while_it_waited(self) -> None:
         limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)
         config = Settings(mode="automatic", limits=limits)
         _ = self.enterContext(patch.object(settings, "load_settings", return_value=config))
-        with closing(jobs.connect()) as conn:
-            # Other audio was recorded for the path while this check waited.
-            detections.seen(conn, VIDEO, "b" * 64)
-            with conn:
-                detections.want(conn, VIDEO, time.time(), time.time(), sweep=True, video="v")
-            with conn:
-                _ = conn.execute("BEGIN IMMEDIATE")
-                funding = detections.fund(conn, "a" * 64, VIDEO, 2.0, [], time.time())
-            self.assertIsNone(funding)
-            self.assertTrue(detections.marked(conn, VIDEO))
+        # An operator permit would pay for this check.
+        jobs.arm(VIDEO, 2)
+        waited = detection._briefly_exclusive  # pyright: ignore[reportPrivateUsage]
+
+        @contextmanager
+        def replaced() -> Generator[bool]:
+            # Bazarr records other audio for the path while this check waits for /asr.
+            with closing(jobs.connect()) as conn:
+                queue.audio_changed(conn, VIDEO, "b" * 64)
+            with waited() as idle:
+                yield idle
+
+        with patch.object(detection, "_briefly_exclusive", replaced):
+            self.assertEqual(self.language(), "")
+        self.assertEqual(self.excerpts, [])
 
     def test_worker_mark_waits_for_budget_room(self) -> None:
         limits = budget.Limits(max_seconds=120, daily_seconds=31, monthly_seconds=900)
