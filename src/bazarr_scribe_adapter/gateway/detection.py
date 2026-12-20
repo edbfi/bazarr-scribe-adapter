@@ -68,11 +68,13 @@ def detect_audio(audio: BinaryIO, size: int, digest: bytes, video_file: str) -> 
     profiles = [profile_for(language, captions) for language in configured_languages()]
 
     with detections.exclusive(), closing(connect()) as conn:
-        if detections.seen(
-            conn, video_file, fingerprint, [profile.permit_key(video_file) for profile in profiles]
-        ):
-            # New audio waits for its own grace, not the one the old audio began.
+        if detections.changed(conn, video_file, fingerprint):
+            # New audio waits for its own grace, not the one the old audio began. The
+            # change, its grant revocations and the restart commit together.
             queue.audio_changed(conn, video_file, fingerprint)
+        _ = detections.seen(
+            conn, video_file, fingerprint, [profile.permit_key(video_file) for profile in profiles]
+        )
         found = detections.cached(conn, fingerprint)
         if found is not None and found.confident:
             logger.info("%s · language %s · cache hit", label, found.language)

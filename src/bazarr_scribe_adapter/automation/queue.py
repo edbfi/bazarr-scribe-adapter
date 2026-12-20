@@ -137,15 +137,20 @@ class Queue:
             )
             return bool(row.rowcount)
 
-    def forget_check(self, item: Item) -> None:
-        """Drop an item's waiting language check and fit its file's mark to those left."""
+    def forget_check(self, item: Item, grace: float | None = None) -> None:
+        """Drop an item's waiting language check and fit its file's mark to those left.
+
+        With ``grace``, only a check whose grace is still that one. New audio may have
+        restarted it since.
+        """
         with self.db:
-            _ = self.db.execute(
-                """DELETE FROM automation WHERE instance=? AND kind=? AND media_id=?
-                AND action='source' AND language=?""",
-                (self.instance, item.ref.kind, item.ref.id, UNKNOWN_AUDIO),
+            done = self.db.execute(
+                """DELETE FROM automation WHERE instance=?1 AND kind=?2 AND media_id=?3
+                AND action='source' AND language=?4 AND (?5 IS NULL OR grace_at=?5)""",
+                (self.instance, item.ref.kind, item.ref.id, UNKNOWN_AUDIO, grace),
             )
-            self._settle_marks({_identity(item)})
+            if grace is None or done.rowcount:
+                self._settle_marks({_identity(item)})
 
     def reconcile(self, item: Item) -> list[str]:
         """Drop stale paths and return source languages Bazarr has since indexed."""
@@ -225,13 +230,17 @@ class Queue:
 
     def defer(self, ref: Ref, language: str, now: float, score: int | None = None) -> None:
         with self.db:
-            _ = self.db.execute(
-                """
-                UPDATE automation SET ready_at=?, regular_score=COALESCE(?,regular_score)
-                WHERE instance=? AND kind=? AND media_id=? AND action='source' AND language=?
-                """,
-                (now + 3600, score, self.instance, ref.kind, ref.id, language),
-            )
+            self.postpone(ref, language, now, score)
+
+    def postpone(self, ref: Ref, language: str, now: float, score: int | None = None) -> None:
+        """Defer a search an hour. The caller owns the transaction."""
+        _ = self.db.execute(
+            """
+            UPDATE automation SET ready_at=?, regular_score=COALESCE(?,regular_score)
+            WHERE instance=? AND kind=? AND media_id=? AND action='source' AND language=?
+            """,
+            (now + 3600, score, self.instance, ref.kind, ref.id, language),
+        )
 
     def schedule(self, kind: Kind, wanted: list[Ref]) -> None:
         """Order Wanted by due date and forget searches for items that left it."""

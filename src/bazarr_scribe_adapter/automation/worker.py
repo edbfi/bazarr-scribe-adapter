@@ -233,8 +233,11 @@ class Worker:
         """Return when grace ends for a waiting language check."""
         return self.queue.grace(item.ref, UNKNOWN_AUDIO)
 
-    def forget_check(self, item: Item) -> None:
-        """Drop a waiting language check and fit its file's mark to the checks left."""
+    def forget_check(self, item: Item, grace: float | None = None) -> None:
+        """Drop a waiting language check and fit its file's mark to the checks left.
+
+        With ``grace``, only a check whose grace is still that one.
+        """
         # Another episode of the file may still wait on its mark.
         shared = self.queue.shared(item, UNKNOWN_AUDIO)
         # Skip the writes when nothing waits. Audio Bazarr has since tagged may still have both.
@@ -243,7 +246,7 @@ class Worker:
         ):
             return
         # Another episode still waiting keeps the mark, with its own grace.
-        self.queue.forget_check(item)
+        self.queue.forget_check(item, grace)
 
     def settle_unknown(self, item: Item) -> None:
         """Stop paying to check audio whose language a check left unknown.
@@ -326,8 +329,8 @@ class Worker:
             outcome = await self._transcribe(item, deadline)
         if settle:
             # The transcription has saved the deadline, so the check can go. After an
-            # error it stays for the next pass.
-            self.forget_check(item)
+            # error it stays for the next pass, and new audio may have restarted it.
+            self.forget_check(item, deadline)
         return outcome
 
     async def _translate(
@@ -565,14 +568,15 @@ class Worker:
                 # Another check holds the lock. This queue still wants the grant.
                 self.held = True
                 return 0
-            # New audio may also have restarted the file's grace.
-            if detections.attempted(self.db, item.path) or (
-                self.queue.due(ref, UNKNOWN_AUDIO, now) is None
-            ):
-                return 0
-            self.queue.defer(ref, UNKNOWN_AUDIO, now)
             with self.db:
                 _ = self.db.execute("BEGIN IMMEDIATE")
+                # New audio may also have restarted the file's grace. Checking, deferring
+                # and granting in one transaction leaves no gap for that.
+                if detections.attempted(self.db, item.path) or (
+                    self.queue.due(ref, UNKNOWN_AUDIO, now) is None
+                ):
+                    return 0
+                self.queue.postpone(ref, UNKNOWN_AUDIO, now)
                 if not detections.authorize(self.db, item.path, now):
                     return 1
         granted, self.granted = self.granted, True

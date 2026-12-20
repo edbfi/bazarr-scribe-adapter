@@ -618,6 +618,27 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             await self.scan("automatic", 1060, 60)
         self.assertEqual(self.claims, [])
 
+    async def test_replacement_during_a_search_keeps_the_new_audios_check(self) -> None:
+        self.audio = ()
+        self.limits = CHECK_LIMITS
+        await self.scan("automatic", 1000, 60)
+        self.answers = [Detection("tur", 0.97)]
+        self.assertEqual(self.check_as_bazarr(1010), "tr")
+        search = Bazarr.candidates
+
+        async def replaced(api: Bazarr, item: Item, language: str) -> object:
+            found = await search(api, item, language)
+            with closing(jobs.connect()) as db:
+                queue.restart_file(db, VIDEO, 90_000)
+            return found
+
+        with patch.object(Bazarr, "candidates", replaced):
+            await self.scan("automatic", 1060, 60)
+        self.assertEqual(self.claims, [])
+        with closing(jobs.connect()) as db:
+            grace = queue.Queue(db, "main").grace(Ref("episode", 7, 3), UNKNOWN_AUDIO)
+        self.assertEqual(grace, 90_000)
+
     async def test_upload_after_grace_transcribes_at_once(self) -> None:
         self.audio = ()
         self.limits = CHECK_LIMITS
