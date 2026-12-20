@@ -237,6 +237,17 @@ class DetectionTests(GatewayCase):
         with closing(jobs.connect()) as conn:
             self.assertFalse(detections.granted(conn, VIDEO))
 
+    def test_worker_mark_outlives_a_long_grace_the_worker_rarely_reaches(self) -> None:
+        limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)
+        config = Settings(mode="automatic", limits=limits)
+        _ = self.enterContext(patch.object(settings, "load_settings", return_value=config))
+        # Renewed 8 days ago, with grace ending in 6 hours.
+        with closing(jobs.connect()) as conn, conn:
+            now = time.time()
+            detections.want(conn, VIDEO, now - 8 * 86_400, now + 6 * 3600, sweep=True, video="v")
+        self.answers = [Detection("tur", 0.99)]
+        self.assertEqual(self.language(), "tr")
+
     def test_worker_mark_waits_for_budget_room(self) -> None:
         limits = budget.Limits(max_seconds=120, daily_seconds=31, monthly_seconds=900)
         config = Settings(mode="automatic", limits=limits)
@@ -342,11 +353,6 @@ class DetectionTests(GatewayCase):
                 sweep=True,
                 video="v",
             )
-        self.assertEqual(self.language(), "")
-        # A mark the worker has not renewed for a week lapses, even with grace ending now.
-        with closing(jobs.connect()) as conn, conn:
-            now = time.time()
-            detections.want(conn, VIDEO, now - 8 * 86_400, now, sweep=True, video="v")
         self.assertEqual(self.language(), "")
         self.assertEqual(self.excerpts, [])
 

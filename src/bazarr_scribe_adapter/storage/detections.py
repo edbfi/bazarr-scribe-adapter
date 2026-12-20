@@ -458,14 +458,17 @@ def want(
     """
     if sweep:
         _ = conn.execute("DELETE FROM detection_wants WHERE expires <= ?", (now,))
-    # Renew a mark only when half its lifetime is used, so a pass does not rewrite every mark.
+    # A mark lasts a week past its last renewal or the opening of its funding window, so a
+    # long grace keeps it however busy the worker is. Renew it only when half its lifetime
+    # is used, so a pass does not rewrite every mark.
+    expires = max(now, ready - PROVIDER_MEMORY_SECONDS) + WANT_SECONDS
     _ = conn.execute(
         """
         INSERT INTO detection_wants VALUES (?, ?, ?, ?)
         ON CONFLICT(path_hash) DO UPDATE SET expires = excluded.expires, ready = excluded.ready
         WHERE excluded.expires > expires + ? OR excluded.ready != ready
         """,
-        (path_key(path), now + WANT_SECONDS, ready, video, WANT_SECONDS / 2),
+        (path_key(path), expires, ready, video, WANT_SECONDS / 2),
     )
 
 
