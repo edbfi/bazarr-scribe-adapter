@@ -281,16 +281,20 @@ class Worker:
         # audio may also have restarted the file's grace meanwhile.
         # Reading the grace and writing the mark in one write transaction keeps a restart
         # recorded without the lock from landing in between.
-        with detections.idle() as free, self.db:
-            _ = self.db.execute("BEGIN IMMEDIATE")
-            ready = self.queue.file_grace(item) if free else None
-            if ready is None or detections.attempted(self.db, item.path):
+        with detections.idle() as free:
+            if not free:
                 return
-            # Bazarr remembers an empty answer until its providers renew, within 12 hours.
-            # Its uploads in grace's last 12 hours are checked at once, so the answer it
-            # holds when grace ends is real. The file's mark follows the earliest grace of
-            # the checks waiting on it, so one left by an earlier grace is replaced.
-            detections.want(self.db, item.path, now, ready, sweep=new, video=digest(item.path))
+            with self.db:
+                _ = self.db.execute("BEGIN IMMEDIATE")
+                ready = self.queue.file_grace(item)
+                if ready is None or detections.attempted(self.db, item.path):
+                    return
+                # Bazarr remembers an empty answer until its providers renew, within 12
+                # hours. Its uploads in grace's last 12 hours are checked at once, so the
+                # answer it holds when grace ends is real. The file's mark follows the
+                # earliest grace of the checks waiting on it, so one left by an earlier grace
+                # is replaced.
+                detections.want(self.db, item.path, now, ready, sweep=new, video=digest(item.path))
 
     def checkable(self, item: Item) -> bool:
         """Whether learning the audio language could lead to a transcription or translation."""
