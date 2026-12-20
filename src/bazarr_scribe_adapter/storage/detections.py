@@ -465,7 +465,7 @@ def want(
         ON CONFLICT(path_hash) DO UPDATE SET expires = excluded.expires, ready = excluded.ready
         WHERE excluded.expires > expires + ? OR excluded.ready != ready
         """,
-        (path_key(path), max(ready, now) + WANT_SECONDS, ready, video, WANT_SECONDS / 2),
+        (path_key(path), now + WANT_SECONDS, ready, video, WANT_SECONDS / 2),
     )
 
 
@@ -475,18 +475,6 @@ def settle_video(conn: sqlite3.Connection, video: str, ready: float | None) -> N
         _ = conn.execute("DELETE FROM detection_wants WHERE video = ?", (video,))
     else:
         _ = conn.execute("UPDATE detection_wants SET ready = ? WHERE video = ?", (ready, video))
-
-
-def deadline(conn: sqlite3.Connection, path: str, now: float) -> float | None:
-    """Return when grace ends for the path's mark, if it has not lapsed."""
-    mark = cast(
-        "tuple[float] | None",
-        conn.execute(
-            "SELECT ready FROM detection_wants WHERE path_hash = ? AND expires > ?",
-            (path_key(path), now),
-        ).fetchone(),
-    )
-    return None if mark is None else mark[0]
 
 
 def marked(conn: sqlite3.Connection, path: str) -> bool:

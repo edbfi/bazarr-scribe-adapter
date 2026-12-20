@@ -585,6 +585,9 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.answers = [Detection("tur", 0.97)]
         await self.scan("automatic", 1060, 60)
         self.assertEqual((self.searches, self.checks, self.claims), (1, 1, []))
+        with closing(jobs.connect()) as db:
+            # The answered check stays due, so the next pass reaches the item first.
+            self.assertIsNotNone(queue.Queue(db, "main").due(Ref("episode", 7, 3), "und", 1060))
         await self.scan("automatic", 1061, 60)
         # The permit holds the path for the operator, but grace no longer delays it.
         with closing(jobs.connect()) as db:
@@ -656,7 +659,13 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                     detections.want(db, item.path, 1000, ready, sweep=False, video=digest(VIDEO))
 
             def mark() -> float | None:
-                return detections.deadline(db, VIDEO, 1000)
+                row = cast(
+                    "tuple[float] | None",
+                    db.execute(
+                        "SELECT ready FROM detection_wants WHERE video = ?", (digest(VIDEO),)
+                    ).fetchone(),
+                )
+                return None if row is None else row[0]
 
             # Episodes of one file share its mark, which takes the earliest grace.
             check(first, 1060)

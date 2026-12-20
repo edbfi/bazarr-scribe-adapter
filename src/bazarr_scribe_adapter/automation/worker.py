@@ -563,7 +563,9 @@ class Worker:
         if found.audio:
             logger.info("%s · audio language %s", label, found.audio[0])
             # The next pass carries the row's grace over to the transcription, even when
-            # an operator permit rather than the grant paid for the check.
+            # an operator permit rather than the grant paid for the check. Its retry delay
+            # would only sort it behind other items.
+            self.queue.defer(ref, UNKNOWN_AUDIO, now, delay=0)
             return 1
         if not detections.attempted(self.db, item.path):
             # Bazarr reused an earlier empty answer. It forgets it within 12 hours.

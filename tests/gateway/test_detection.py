@@ -343,6 +343,11 @@ class DetectionTests(GatewayCase):
                 video="v",
             )
         self.assertEqual(self.language(), "")
+        # A mark the worker has not renewed for a week lapses, even with grace ending now.
+        with closing(jobs.connect()) as conn, conn:
+            now = time.time()
+            detections.want(conn, VIDEO, now - 8 * 86_400, now, sweep=True, video="v")
+        self.assertEqual(self.language(), "")
         self.assertEqual(self.excerpts, [])
 
     def test_automatic_grant_respects_budget(self) -> None:
