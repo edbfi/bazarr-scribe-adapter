@@ -72,7 +72,7 @@ def detect_audio(audio: BinaryIO, size: int, digest: bytes, video_file: str) -> 
             conn, video_file, fingerprint, [profile.permit_key(video_file) for profile in profiles]
         ):
             # New audio waits for its own grace, not the one the old audio began.
-            queue.audio_changed(conn, video_file)
+            queue.audio_changed(conn, video_file, fingerprint)
         found = detections.cached(conn, fingerprint)
         if found is not None and found.confident:
             logger.info("%s · language %s · cache hit", label, found.language)

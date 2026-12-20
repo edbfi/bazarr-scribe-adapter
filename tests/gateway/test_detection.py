@@ -322,14 +322,48 @@ class DetectionTests(GatewayCase):
         self.assertEqual(self.language(), "tr")
         with closing(jobs.connect()) as conn:
             queue.initialize(conn)
-            _ = queue.Queue(conn, "main").remember(item, "source", "tr", 1000)
+            waiting = queue.Queue(conn, "main")
+            _ = waiting.remember(item, "source", "tr", 1000)
+            other = Item(Ref("episode", 8, 3), VIDEO, (), ("tr",), (), untagged=True)
+            _ = waiting.remember(other, "source", UNKNOWN_AUDIO, 1000)
             with conn:
                 self.assertTrue(detections.authorize(conn, VIDEO, time.time()))
         # Bazarr still remembers Turkish for the path and sends the new audio to /asr.
         self.assertEqual(self.asr(bytes(64_000)).status_code, 403)
         with closing(jobs.connect()) as conn:
-            self.assertIsNone(queue.Queue(conn, "main").grace(item.ref, "tr"))
+            waiting = queue.Queue(conn, "main")
+            self.assertIsNone(waiting.grace(item.ref, "tr"))
             self.assertFalse(detections.active(conn, time.time()))
+            grace = waiting.grace(other.ref, UNKNOWN_AUDIO)
+        assert grace is not None
+        self.assertGreater(grace, time.time())
+        # The change is handled once, so a repeat upload does not restart grace again.
+        _ = self.asr(bytes(64_000))
+        with closing(jobs.connect()) as conn:
+            self.assertEqual(queue.Queue(conn, "main").grace(other.ref, UNKNOWN_AUDIO), grace)
+
+    def test_new_audio_through_a_permit_restarts_grace_once(self) -> None:
+        limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)
+        config = Settings(mode="automatic", limits=limits)
+        _ = self.enterContext(patch.object(settings, "load_settings", return_value=config))
+        item = Item(Ref("episode", 8, 3), VIDEO, (), ("tr",), (), untagged=True)
+        with closing(jobs.connect()) as conn, conn:
+            detections.want(conn, VIDEO, time.time(), time.time(), sweep=True, video="v")
+        self.answers = [Detection("tur", 0.99)]
+        self.assertEqual(self.language(), "tr")
+        with closing(jobs.connect()) as conn:
+            queue.initialize(conn)
+            _ = queue.Queue(conn, "main").remember(item, "source", UNKNOWN_AUDIO, 1000)
+        # An operator permit pays for the new audio's transcription, sent to /asr first.
+        jobs.arm(VIDEO, 2)
+        _ = self.asr(bytes(64_000))
+        with closing(jobs.connect()) as conn:
+            grace = queue.Queue(conn, "main").grace(item.ref, UNKNOWN_AUDIO)
+        assert grace is not None
+        self.assertGreater(grace, time.time())
+        _ = self.asr(bytes(64_000))
+        with closing(jobs.connect()) as conn:
+            self.assertEqual(queue.Queue(conn, "main").grace(item.ref, UNKNOWN_AUDIO), grace)
 
     def test_worker_mark_waits_for_budget_room(self) -> None:
         limits = budget.Limits(max_seconds=120, daily_seconds=31, monthly_seconds=900)

@@ -159,6 +159,14 @@ def changed(conn: sqlite3.Connection, path: str, fingerprint: str) -> bool:
     return latest is not None and latest[0] != fingerprint
 
 
+def record(conn: sqlite3.Connection, path: str, fingerprint: str) -> None:
+    """Map the path to new audio Bazarr sent for it. The caller owns the transaction."""
+    _ = conn.execute(
+        "UPDATE path_audio SET fingerprint = ?, granted = 0 WHERE path_hash = ? AND fingerprint != ?",
+        (fingerprint, path_key(path), fingerprint),
+    )
+
+
 def replaced(conn: sqlite3.Connection, path: str, fingerprint: str) -> bool:
     """Record new audio uploaded for a path that was checked. The caller owns the transaction.
 

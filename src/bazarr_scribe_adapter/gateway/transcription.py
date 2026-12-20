@@ -67,7 +67,7 @@ def process_audio(
         changed = detections.changed(conn, video_file, fingerprint)
         claimed = claim(conn, fingerprint, video_file, duration, profile)
         if changed:
-            queue.audio_changed(conn, video_file)
+            queue.audio_changed(conn, video_file, fingerprint)
         if claimed.srt is not None:
             logger.info("Audio %s · %s · cache hit", fingerprint[:12], profile.language)
             return subtitle_response(claimed.srt, output)
