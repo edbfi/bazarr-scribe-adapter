@@ -311,6 +311,26 @@ class DetectionTests(GatewayCase):
             # The transcription search was for the old audio.
             self.assertIsNone(queue.Queue(conn, "main").grace(item.ref, "tr"))
 
+    def test_new_audio_sent_to_transcribe_first_still_restarts_grace(self) -> None:
+        limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)
+        config = Settings(mode="automatic", limits=limits)
+        _ = self.enterContext(patch.object(settings, "load_settings", return_value=config))
+        item = Item(Ref("episode", 7, 3), VIDEO, (), ("tr",), (), untagged=True)
+        with closing(jobs.connect()) as conn, conn:
+            detections.want(conn, VIDEO, time.time(), time.time(), sweep=True, video="v")
+        self.answers = [Detection("tur", 0.99)]
+        self.assertEqual(self.language(), "tr")
+        with closing(jobs.connect()) as conn:
+            queue.initialize(conn)
+            _ = queue.Queue(conn, "main").remember(item, "source", "tr", 1000)
+            with conn:
+                self.assertTrue(detections.authorize(conn, VIDEO, time.time()))
+        # Bazarr still remembers Turkish for the path and sends the new audio to /asr.
+        self.assertEqual(self.asr(bytes(64_000)).status_code, 403)
+        with closing(jobs.connect()) as conn:
+            self.assertIsNone(queue.Queue(conn, "main").grace(item.ref, "tr"))
+            self.assertFalse(detections.active(conn, time.time()))
+
     def test_worker_mark_waits_for_budget_room(self) -> None:
         limits = budget.Limits(max_seconds=120, daily_seconds=31, monthly_seconds=900)
         config = Settings(mode="automatic", limits=limits)

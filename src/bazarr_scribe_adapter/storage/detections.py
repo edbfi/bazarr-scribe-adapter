@@ -153,6 +153,12 @@ def seen(conn: sqlite3.Connection, path: str, fingerprint: str, permit_keys: Ite
     return changed
 
 
+def changed(conn: sqlite3.Connection, path: str, fingerprint: str) -> bool:
+    """Whether Bazarr last sent other audio for this path."""
+    latest = _latest(conn, path)
+    return latest is not None and latest[0] != fingerprint
+
+
 def replaced(conn: sqlite3.Connection, path: str, fingerprint: str) -> bool:
     """Record new audio uploaded for a path that was checked. The caller owns the transaction.
 

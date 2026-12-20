@@ -6,13 +6,14 @@ from typing import TYPE_CHECKING
 
 from litestar import Response
 
+from bazarr_scribe_adapter.automation import queue
 from bazarr_scribe_adapter.profiles import format_subtitle
 from bazarr_scribe_adapter.scribe.errors import NotSubmitted, ScribeError
 from bazarr_scribe_adapter.scribe.provider import load_response, transcribe
 from bazarr_scribe_adapter.scribe.rendering import render_srt
 from bazarr_scribe_adapter.scribe.repair import repair
 from bazarr_scribe_adapter.scribe.validation import validate_srt
-from bazarr_scribe_adapter.storage import repairs
+from bazarr_scribe_adapter.storage import detections, repairs
 from bazarr_scribe_adapter.storage.jobs import (
     claim,
     clear_unbilled,
@@ -61,7 +62,12 @@ def process_audio(
     duration = size / PCM_BYTES_PER_SECOND
 
     with closing(connect()) as conn:
+        # Bazarr may send replaced audio here first, as when it still remembers the old
+        # audio's language.
+        changed = detections.changed(conn, video_file, fingerprint)
         claimed = claim(conn, fingerprint, video_file, duration, profile)
+        if changed:
+            queue.audio_changed(conn, video_file)
         if claimed.srt is not None:
             logger.info("Audio %s · %s · cache hit", fingerprint[:12], profile.language)
             return subtitle_response(claimed.srt, output)

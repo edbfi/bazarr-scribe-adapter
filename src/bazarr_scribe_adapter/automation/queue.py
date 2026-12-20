@@ -1,8 +1,10 @@
 """Persistent source search scheduling for each Bazarr instance."""
 
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
+from bazarr_scribe_adapter import settings
 from bazarr_scribe_adapter.automation.models import UNKNOWN_AUDIO, Ref, digest
 from bazarr_scribe_adapter.storage import detections
 
@@ -30,6 +32,13 @@ def _identity(item: Item) -> str:
     return digest(item.path)
 
 
+def audio_changed(db: sqlite3.Connection, path: str) -> None:
+    """Give new audio at a path its own grace, however the adapter first saw it."""
+    config = settings.load_settings()
+    if config.mode == "automatic":
+        restart_file(db, path, time.time() + config.grace_seconds)
+
+
 def restart_file(db: sqlite3.Connection, path: str, ready_at: float) -> None:
     """Start a new grace for the language checks waiting on a file whose audio changed.
 
@@ -48,6 +57,8 @@ def restart_file(db: sqlite3.Connection, path: str, ready_at: float) -> None:
             WHERE video=?2 AND action='source' AND language=?3""",
             (ready_at, video, UNKNOWN_AUDIO),
         )
+        # A worker grant was meant for the old audio, once its grace had ended.
+        detections.revoke(db, path)
         detections.settle_video(db, video, _file_grace(db, video))
 
 
