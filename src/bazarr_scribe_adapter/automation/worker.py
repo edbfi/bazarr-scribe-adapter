@@ -547,7 +547,11 @@ class Worker:
         with detections.idle() as free:
             # A check of Bazarr's own upload may have run while the worker waited. Its
             # answer, or one still coming, needs no grant and keeps the item's place.
-            if not free or detections.attempted(self.db, item.path):
+            if not free:
+                # Another check holds the lock. This queue still wants the grant.
+                self.held = True
+                return 0
+            if detections.attempted(self.db, item.path):
                 return 0
             self.queue.defer(ref, UNKNOWN_AUDIO, now)
             with self.db:
