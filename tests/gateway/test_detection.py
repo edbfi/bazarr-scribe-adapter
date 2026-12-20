@@ -399,16 +399,34 @@ class DetectionTests(GatewayCase):
         config = Settings(mode="automatic", limits=limits)
         _ = self.enterContext(patch.object(settings, "load_settings", return_value=config))
         stale = hashlib.sha256(bytes(64_000)).hexdigest()
+        # A check found the path's language, the worker granted a transcription, and then
+        # Bazarr sent the old audio again.
+        jobs.arm(VIDEO, 2, Profile("en", "eng"))
+        self.answers = [Detection("tur", 0.99)]
+        self.assertEqual(self.language(), "tr")
         with closing(jobs.connect()) as conn:
-            # The worker granted a transcription, then Bazarr sent other audio for the path.
             with conn:
                 self.assertTrue(
                     budget.authorize(conn, DEFAULT_LEGACY_PROFILE.permit_key(VIDEO), time.time())
                 )
-            detections.seen(conn, VIDEO, hashlib.sha256(PCM).hexdigest())
             self.assertEqual(jobs.claim(conn, stale, VIDEO, 2.0).status, 403)
             # The worker's grant was for that audio, so it no longer holds the job slot.
             self.assertFalse(budget.active(conn, time.time()))
+
+    def test_claim_spends_a_grant_on_another_stream_of_unchecked_audio(self) -> None:
+        limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)
+        config = Settings(mode="automatic", limits=limits)
+        _ = self.enterContext(patch.object(settings, "load_settings", return_value=config))
+        # An unfunded check recorded the first stream before the file gained language tags.
+        self.assertEqual(self.language(), "")
+        other = hashlib.sha256(bytes(64_000)).hexdigest()
+        with closing(jobs.connect()) as conn:
+            with conn:
+                self.assertTrue(
+                    budget.authorize(conn, DEFAULT_LEGACY_PROFILE.permit_key(VIDEO), time.time())
+                )
+            # Bazarr transcribes the tagged language's stream, which no answer chose.
+            self.assertEqual(jobs.claim(conn, other, VIDEO, 2.0).status, 202)
 
     def test_check_skips_audio_replaced_while_it_waited(self) -> None:
         limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)

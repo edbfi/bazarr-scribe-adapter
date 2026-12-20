@@ -174,7 +174,7 @@ def claim(
                     duration,
                     time.time(),
                     # The worker's grant is for the path's current audio only.
-                    automatic=not detections.changed(conn, video_file, fingerprint),
+                    automatic=not detections.replaced(conn, video_file, fingerprint),
                 )
             if funding is not None:
                 _ = conn.execute(
@@ -207,7 +207,7 @@ def claim(
             config = settings.load_settings()
             if config.mode != "automatic" or config.limits is None:
                 return Claim(403)
-            if detections.changed(conn, video_file, fingerprint):
+            if detections.replaced(conn, video_file, fingerprint):
                 # Bazarr has since sent other audio for the path. The worker chose this
                 # transcription for audio no longer current, so its grant goes too.
                 budget.revoke(conn, permit_key)

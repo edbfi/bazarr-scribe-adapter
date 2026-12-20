@@ -173,6 +173,20 @@ def current(conn: sqlite3.Connection, path: str) -> tuple[str, int] | None:
     )
 
 
+def replaced(conn: sqlite3.Connection, path: str, fingerprint: str) -> bool:
+    """Whether this audio differs from the recorded audio whose answer chose a language.
+
+    Only a confident answer can have chosen the worker's transcription. Bazarr checks
+    the first audio stream but transcribes a tagged file's language stream, so other
+    audio at /asr against an unanswered record is no sign of a replacement.
+    """
+    latest = _latest(conn, path)
+    if latest is None or latest == fingerprint:
+        return False
+    previous = cached(conn, latest)
+    return previous is not None and previous.confident
+
+
 def changed(conn: sqlite3.Connection, path: str, fingerprint: str) -> bool:
     """Whether Bazarr last sent other audio for this path."""
     latest = _latest(conn, path)

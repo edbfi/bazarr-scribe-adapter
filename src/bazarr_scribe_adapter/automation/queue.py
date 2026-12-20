@@ -44,25 +44,29 @@ def audio_changed(db: sqlite3.Connection, path: str, fingerprint: str) -> None:
     waiting searches.
     """
     config = settings.load_settings()
-    # A grant may predate a change to the captions default, so revoke under both.
-    keys = {
-        profile_for(language, captions).permit_key(path)
-        for language in configured_languages()
-        for captions in (False, True)
-    }
     initialize(db)
     with db:
         # Another upload of the same new audio may have handled it already.
         if not detections.record(db, path, fingerprint):
             return
         # The worker chose its grants and searches for the old audio.
-        for key in keys:
-            budget.revoke(db, key)
-        detections.revoke(db, path)
+        revoke_grants(db, path)
         if config.mode == "automatic":
             logger.info("New audio for a checked path · its grace restarts")
         # In any mode, so a switch back to automatic mode finds no old audio's deadline.
         _restart(db, path, time.time() + config.grace_seconds)
+
+
+def revoke_grants(db: sqlite3.Connection, path: str) -> None:
+    """Revoke the worker's grants for a path. The caller owns the transaction."""
+    # A grant may predate a change to the captions default, so revoke under both.
+    for key in {
+        profile_for(language, captions).permit_key(path)
+        for language in configured_languages()
+        for captions in (False, True)
+    }:
+        budget.revoke(db, key)
+    detections.revoke(db, path)
 
 
 def _restart(db: sqlite3.Connection, path: str, ready_at: float) -> None:
@@ -160,6 +164,21 @@ class Queue:
                 ),
             )
             return bool(row.rowcount)
+
+    def retire_searches(self, item: Item) -> None:
+        """Drop an item's transcription searches and grants, chosen without a check.
+
+        For an item whose audio newly needs a language check, as a tagged file
+        replaced by an untagged one.
+        """
+        with self.db:
+            done = self.db.execute(
+                """DELETE FROM automation WHERE instance=? AND kind=? AND media_id=?
+                AND action='source' AND language<>?""",
+                (self.instance, item.ref.kind, item.ref.id, UNKNOWN_AUDIO),
+            )
+            if done.rowcount:
+                revoke_grants(self.db, item.path)
 
     def forget_check(self, item: Item, grace: float | None = None) -> None:
         """Drop an item's waiting language check and fit its file's mark to those left.

@@ -73,9 +73,9 @@ def process_audio(
         # job.lock in time; a transcription keeps it, as it always has. A
         # path with no recorded audio is tagged, or untagged and never granted a
         # transcription, so a first language upload cannot race a claim that matters.
-        if detections.changed(conn, video_file, fingerprint):
+        if detections.replaced(conn, video_file, fingerprint):
             with detections.soon():
-                if detections.changed(conn, video_file, fingerprint):
+                if detections.replaced(conn, video_file, fingerprint):
                     queue.audio_changed(conn, video_file, fingerprint)
         claimed = claim(conn, fingerprint, video_file, duration, profile)
         if claimed.srt is not None:

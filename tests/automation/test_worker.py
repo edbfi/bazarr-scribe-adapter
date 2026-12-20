@@ -739,6 +739,20 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         await self.scan("automatic", 90_060, 60)
         self.assertEqual(self.claims, [202])
 
+    async def test_tagged_file_replaced_by_untagged_audio_waits_for_its_check_grace(self) -> None:
+        self.limits = CHECK_LIMITS
+        # A tagged file queues its transcription search.
+        await self.scan("automatic", 1000, 60)
+        # It is replaced by an untagged file, whose check starts its own grace.
+        self.audio = ()
+        await self.scan("automatic", 1030, 60)
+        self.answers = [Detection("tur", 0.97)]
+        self.assertEqual(self.check_as_bazarr(1031), "tr")
+        await self.scan("automatic", 1060, 60)
+        self.assertEqual(self.claims, [])
+        await self.scan("automatic", 1090, 60)
+        self.assertEqual(self.claims, [202])
+
     async def test_upload_after_grace_transcribes_at_once(self) -> None:
         self.audio = ()
         self.limits = CHECK_LIMITS
