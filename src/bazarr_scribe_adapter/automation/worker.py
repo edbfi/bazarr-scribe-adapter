@@ -260,9 +260,13 @@ class Worker:
         Bazarr tags the audio or an operator check finds the language. Having been
         attempted, the audio is not checked automatically again.
         """
-        # The path's current audio must be the one checked. Replaced audio keeps its mark.
-        if detections.attempted(self.db, item.path) and detections.marked(self.db, item.path):
-            with self.db:
+        # The path's current audio must be the one checked. Replaced audio keeps its mark,
+        # so check and drop in one write transaction.
+        if not detections.marked(self.db, item.path):
+            return
+        with self.db:
+            _ = self.db.execute("BEGIN IMMEDIATE")
+            if detections.attempted(self.db, item.path):
                 _ = detections.unwant(self.db, item.path, time.time())
 
     def plan_check(self, item: Item) -> None:
@@ -275,7 +279,10 @@ class Worker:
         # A check in flight may have spent the mark without recording an excerpt yet. A
         # mark written now would outlive it, so wait until no check holds the lock. New
         # audio may also have restarted the file's grace meanwhile.
-        with detections.idle() as free:
+        # Reading the grace and writing the mark in one write transaction keeps a restart
+        # recorded without the lock from landing in between.
+        with detections.idle() as free, self.db:
+            _ = self.db.execute("BEGIN IMMEDIATE")
             ready = self.queue.file_grace(item) if free else None
             if ready is None or detections.attempted(self.db, item.path):
                 return
@@ -283,8 +290,7 @@ class Worker:
             # Its uploads in grace's last 12 hours are checked at once, so the answer it
             # holds when grace ends is real. The file's mark follows the earliest grace of
             # the checks waiting on it, so one left by an earlier grace is replaced.
-            with self.db:
-                detections.want(self.db, item.path, now, ready, sweep=new, video=digest(item.path))
+            detections.want(self.db, item.path, now, ready, sweep=new, video=digest(item.path))
 
     def checkable(self, item: Item) -> bool:
         """Whether learning the audio language could lead to a transcription or translation."""

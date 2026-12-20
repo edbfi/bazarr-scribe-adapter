@@ -429,6 +429,21 @@ class DetectionTests(GatewayCase):
             detections.seen(conn, VIDEO, hashlib.sha256(PCM).hexdigest())
             self.assertEqual(jobs.claim(conn, stale, VIDEO, 2.0).status, 403)
 
+    def test_check_of_audio_no_longer_current_spends_no_mark(self) -> None:
+        limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)
+        config = Settings(mode="automatic", limits=limits)
+        _ = self.enterContext(patch.object(settings, "load_settings", return_value=config))
+        with closing(jobs.connect()) as conn:
+            # Other audio was recorded for the path while this check waited.
+            detections.seen(conn, VIDEO, "b" * 64)
+            with conn:
+                detections.want(conn, VIDEO, time.time(), time.time(), sweep=True, video="v")
+            with conn:
+                _ = conn.execute("BEGIN IMMEDIATE")
+                funding = detections.fund(conn, "a" * 64, VIDEO, 2.0, [], time.time())
+            self.assertIsNone(funding)
+            self.assertTrue(detections.marked(conn, VIDEO))
+
     def test_worker_mark_waits_for_budget_room(self) -> None:
         limits = budget.Limits(max_seconds=120, daily_seconds=31, monthly_seconds=900)
         config = Settings(mode="automatic", limits=limits)

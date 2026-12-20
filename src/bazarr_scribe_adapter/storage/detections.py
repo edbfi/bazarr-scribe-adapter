@@ -283,9 +283,16 @@ def starved(conn: sqlite3.Connection, path: str, now: float) -> bool:
     return settings.load_settings().mode == "automatic" and pending(conn, path, now)
 
 
-def answered(conn: sqlite3.Connection, path: str, now: float) -> None:
-    """Spend a worker grant or mark on an answer the cache already holds."""
+def answered(conn: sqlite3.Connection, path: str, fingerprint: str, now: float) -> None:
+    """Spend a worker grant or mark on an answer the cache already holds.
+
+    Not if other audio was recorded for the path meanwhile: its grant and mark are
+    its own.
+    """
     with conn:
+        _ = conn.execute("BEGIN IMMEDIATE")
+        if changed(conn, path, fingerprint):
+            return
         _ = _use_grant(conn, path, now)
         _settle_want(conn, path, now)
 
@@ -350,7 +357,8 @@ def fund(
     if config.mode != "automatic" or limits is None:
         return None
     key = path_key(path)
-    if not pending(conn, path, now):
+    # New audio recorded for the path meanwhile has its own grant or mark.
+    if changed(conn, path, fingerprint) or not pending(conn, path, now):
         return None
     # A grant or mark waits for room in the budget, so a check it cannot pay for does not
     # spend it. The first excerpt is the whole audio when that is shorter. Audio over the

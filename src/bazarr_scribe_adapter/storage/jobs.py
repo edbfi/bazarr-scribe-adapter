@@ -167,7 +167,14 @@ def claim(
             )
             if (status == "failed" or marked) and job_path == permit_key:
                 funding = repairs.authorize(
-                    conn, fingerprint, profile, permit_key, duration, time.time()
+                    conn,
+                    fingerprint,
+                    profile,
+                    permit_key,
+                    duration,
+                    time.time(),
+                    # The worker's grant is for the path's current audio only.
+                    automatic=not detections.changed(conn, video_file, fingerprint),
                 )
             if funding is not None:
                 _ = conn.execute(

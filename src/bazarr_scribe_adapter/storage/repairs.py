@@ -139,10 +139,13 @@ def authorize(
     permit_key: str,
     duration: float,
     now: float,
+    *,
+    automatic: bool = True,
 ) -> str | None:
     """Spend a fresh authorization on a repair-only retry and name what paid for it.
 
-    The caller holds the write lock. Returns ``"permit"``, ``"grant"`` or None.
+    The caller holds the write lock. Returns ``"permit"``, ``"grant"`` or None. Without
+    ``automatic`` only an operator permit pays.
     """
     if primary_response(profile, fingerprint) is None:
         block(conn, fingerprint, profile, "no saved primary response")
@@ -172,7 +175,8 @@ def authorize(
     )
     config = settings.load_settings()
     if (
-        blocked
+        not automatic
+        or blocked
         or _unresolved(conn, fingerprint, profile)
         or config.mode != "automatic"
         or config.limits is None
