@@ -257,10 +257,17 @@ class Worker:
 
     def plan_check(self, item: Item) -> None:
         """Queue an untagged item's language check and mark its file."""
+        if detections.attempted(self.db, item.path):
+            return
         now = time.time()
+        # Grace starts on first sight, whatever else is running.
         new = self.queue.remember(item, "source", UNKNOWN_AUDIO, now + self.config.grace_seconds)
         ready = self.queue.file_grace(item)
-        if ready is not None:
+        # A check in flight may have spent the mark without recording an excerpt yet. A
+        # mark written now would outlive it, so wait until no check holds the lock.
+        with detections.idle() as free:
+            if not free or ready is None or detections.attempted(self.db, item.path):
+                return
             # Bazarr remembers an empty answer until its providers renew, within 12 hours.
             # Its uploads in grace's last 12 hours are checked at once, so the answer it
             # holds when grace ends is real. The file's mark follows the earliest grace of
@@ -302,11 +309,7 @@ class Worker:
             return 0
         if live and not known and self.config.mode != "translate":
             # Even without allowance left this pass, so Bazarr's next upload is checked.
-            # A check in flight may have spent the mark without recording an excerpt
-            # yet, so wait until none holds the lock.
-            with detections.idle() as free:
-                if free and not detections.attempted(self.db, item.path):
-                    self.plan_check(item)
+            self.plan_check(item)
         if remaining <= 0:
             return 0
         # No check is needed. A waiting one would only skew the queue order, but its grace

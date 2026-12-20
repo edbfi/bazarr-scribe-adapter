@@ -75,7 +75,7 @@ def detect_audio(audio: BinaryIO, size: int, digest: bytes, video_file: str) -> 
         if found is not None and found.confident:
             logger.info("%s · language %s · cache hit", label, found.language)
             detections.answered(conn, video_file, time.time())
-            _promote(conn, video_file)
+            _promote(conn, video_file, found)
             return language_response(_code(found))
         # Paid checks share job.lock with /asr, so they never meet on an account while a
         # request is in flight. A transcription may run for hours, so do not wait for it.
@@ -86,14 +86,19 @@ def detect_audio(audio: BinaryIO, size: int, digest: bytes, video_file: str) -> 
                 found = _check(conn, audio, fingerprint, video_file, duration, profiles, found)
             else:
                 logger.info("%s · language check deferred · a transcription is pending", label)
-        if found is not None and found.confident:
-            _promote(conn, video_file)
+        _promote(conn, video_file, found)
     return language_response(_code(found))
 
 
-def _promote(conn: sqlite3.Connection, video_file: str) -> None:
-    """Let the worker reach the file's items first, even after its own request timed out."""
-    if settings.load_settings().mode == "automatic":
+def _promote(conn: sqlite3.Connection, video_file: str, found: Detection | None) -> None:
+    """Let the worker reach the file's items first, even after its own request timed out.
+
+    Only for a language Bazarr can use. Bazarr gets no language for another one.
+    """
+    if (
+        _code(found) not in (UNCHECKED, UNSUPPORTED)
+        and settings.load_settings().mode == "automatic"
+    ):
         queue.promote_file(conn, video_file, time.time())
 
 

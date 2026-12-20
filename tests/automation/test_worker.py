@@ -708,6 +708,24 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(detections.marked(db, VIDEO))
             self.assertIsNotNone(scanner.check_deadline(item))
 
+    async def test_grace_starts_on_first_sight_while_another_check_runs(self) -> None:
+        config = Settings((INSTANCE,), mode="automatic", grace_seconds=60, limits=CHECK_LIMITS)
+        item = Item(Ref("episode", 7, 3), VIDEO, (), ("tr", "da"), (), untagged=True)
+        with (
+            closing(jobs.connect()) as db,
+            patch.dict(os.environ, SCRIBE_LANGUAGES=self.languages, SCRIBE_CAPTIONS="false"),
+        ):
+            queue.initialize(db)
+            lifecycle.initialize(db)
+            scanner = worker.Worker(config, INSTANCE, self.api, db)
+            with detections.exclusive():
+                _ = await scanner.process(item, 0)
+            self.assertIsNotNone(scanner.check_deadline(item))
+            # The mark waits for the lock, and follows on the next pass.
+            self.assertFalse(detections.marked(db, VIDEO))
+            _ = await scanner.process(item, 0)
+            self.assertTrue(detections.marked(db, VIDEO))
+
     def test_a_files_mark_follows_the_earliest_grace_still_waiting(self) -> None:
         first = Item(Ref("episode", 7, 3), VIDEO, (), ("tr",), (), untagged=True)
         second = replace(first, ref=Ref("episode", 8, 3))

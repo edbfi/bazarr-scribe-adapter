@@ -272,6 +272,22 @@ class DetectionTests(GatewayCase):
             self.assertIsNotNone(waiting.due(item.ref, UNKNOWN_AUDIO, 1))
             self.assertIsNone(waiting.due(fresh.ref, UNKNOWN_AUDIO, 1))
 
+    def test_answer_in_a_disabled_language_promotes_nothing(self) -> None:
+        limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)
+        config = Settings(mode="automatic", limits=limits)
+        _ = self.enterContext(patch.object(settings, "load_settings", return_value=config))
+        item = Item(Ref("episode", 7, 3), VIDEO, (), ("tr",), (), untagged=True)
+        with closing(jobs.connect()) as conn:
+            queue.initialize(conn)
+            waiting = queue.Queue(conn, "main")
+            _ = waiting.remember(item, "source", UNKNOWN_AUDIO, 1000)
+            waiting.defer(item.ref, UNKNOWN_AUDIO, time.time())
+        jobs.arm(VIDEO, 2)
+        self.answers = [Detection("fra", 0.99)]
+        self.assertEqual(self.language(), "und")
+        with closing(jobs.connect()) as conn:
+            self.assertIsNone(queue.Queue(conn, "main").due(item.ref, UNKNOWN_AUDIO, 1))
+
     def test_worker_mark_waits_for_budget_room(self) -> None:
         limits = budget.Limits(max_seconds=120, daily_seconds=31, monthly_seconds=900)
         config = Settings(mode="automatic", limits=limits)
