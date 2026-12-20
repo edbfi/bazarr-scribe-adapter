@@ -65,13 +65,15 @@ def process_audio(
         # Bazarr may send replaced audio here first, as when it still remembers the old
         # audio's language. Record it, revoke the grants meant for the old audio and
         # restart the file's searches before claiming, so no grant chosen for the old
-        # audio can pay for the new. Under the check lock, so neither a language check
-        # nor the worker's mark sees the change half made. Only then: this request holds
-        # job.lock, which a language check may be waiting for. A path with no recorded
-        # audio is tagged, or untagged and never granted a transcription, so a first
-        # language upload cannot race a claim that matters.
+        # audio can pay for the new. Under the check lock where it can, so neither a
+        # language check nor the worker's mark sees the change half made. This request
+        # holds job.lock, which a check holding the check lock may wait for, so it waits
+        # only briefly and otherwise goes ahead: the change is one transaction, and the
+        # check then gets job.lock in time rather than giving Bazarr an empty answer. A
+        # path with no recorded audio is tagged, or untagged and never granted a
+        # transcription, so a first language upload cannot race a claim that matters.
         if detections.changed(conn, video_file, fingerprint):
-            with detections.exclusive():
+            with detections.soon():
                 if detections.changed(conn, video_file, fingerprint):
                     queue.audio_changed(conn, video_file, fingerprint)
         claimed = claim(conn, fingerprint, video_file, duration, profile)

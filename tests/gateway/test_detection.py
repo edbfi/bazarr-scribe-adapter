@@ -1,3 +1,4 @@
+import hashlib
 import json
 import time
 from contextlib import closing
@@ -398,6 +399,21 @@ class DetectionTests(GatewayCase):
             waiting = queue.Queue(conn, "main")
             self.assertIsNone(waiting.grace(item.ref, "tr"))
             self.assertIsNotNone(waiting.grace(item.ref, UNKNOWN_AUDIO))
+
+    def test_new_audio_at_asr_does_not_wait_out_a_running_check(self) -> None:
+        limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)
+        config = Settings(mode="automatic", limits=limits)
+        _ = self.enterContext(patch.object(settings, "load_settings", return_value=config))
+        jobs.arm(VIDEO, 2)
+        self.answers = [Detection("tur", 0.99)]
+        self.assertEqual(self.language(), "tr")
+        # A language check holds the check lock while it waits for the job lock /asr has.
+        with detections.exclusive():
+            _ = self.asr(bytes(64_000))
+            with closing(jobs.connect()) as conn:
+                self.assertFalse(
+                    detections.changed(conn, VIDEO, hashlib.sha256(bytes(64_000)).hexdigest())
+                )
 
     def test_worker_mark_waits_for_budget_room(self) -> None:
         limits = budget.Limits(max_seconds=120, daily_seconds=31, monthly_seconds=900)

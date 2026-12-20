@@ -19,6 +19,7 @@
 import fcntl
 import hashlib
 import logging
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -105,6 +106,23 @@ def idle() -> Generator[bool]:
             yield False
         else:
             yield True
+
+
+@contextmanager
+def soon(tries: int = 5, wait: float = 0.1) -> Generator[bool]:
+    """Take the check lock if it frees up within a few short waits."""
+    settings.STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with (settings.STATE_DIR / "detect.lock").open("a+b") as lock:
+        for attempt in range(tries):
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if attempt + 1 < tries:
+                    time.sleep(wait)
+            else:
+                yield True
+                return
+        yield False
 
 
 def _answer(conn: sqlite3.Connection, column: str, value: str) -> Detection | None:
