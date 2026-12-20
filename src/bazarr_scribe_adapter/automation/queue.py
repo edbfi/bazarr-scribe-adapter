@@ -1,5 +1,6 @@
 """Persistent source search scheduling for each Bazarr instance."""
 
+import logging
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
@@ -13,6 +14,8 @@ if TYPE_CHECKING:
     import sqlite3
 
     from bazarr_scribe_adapter.automation.models import Item, Kind
+
+logger = logging.getLogger(__name__)
 
 
 def initialize(db: sqlite3.Connection) -> None:
@@ -45,20 +48,16 @@ def audio_changed(db: sqlite3.Connection, path: str, fingerprint: str) -> None:
     keys = [profile_for(language, captions).permit_key(path) for language in configured_languages()]
     initialize(db)
     with db:
-        detections.record(db, path, fingerprint)
+        # Another upload of the same new audio may have handled it already.
+        if not detections.record(db, path, fingerprint):
+            return
+        # The worker chose its grants and searches for the old audio.
+        logger.info("New audio for a checked path · its grace restarts")
         for key in keys:
             budget.revoke(db, key)
         detections.revoke(db, path)
         if config.mode == "automatic":
             _restart(db, path, time.time() + config.grace_seconds)
-
-
-def restart_file(db: sqlite3.Connection, path: str, ready_at: float) -> None:
-    """Start a new grace for the searches waiting on a file whose audio changed."""
-    initialize(db)
-    with db:
-        detections.revoke(db, path)
-        _restart(db, path, ready_at)
 
 
 def _restart(db: sqlite3.Connection, path: str, ready_at: float) -> None:

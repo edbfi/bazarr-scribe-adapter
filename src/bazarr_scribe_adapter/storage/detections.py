@@ -127,30 +127,16 @@ def cached(conn: sqlite3.Connection, fingerprint: str) -> Detection | None:
     return _answer(conn, "fingerprint", fingerprint)
 
 
-def seen(conn: sqlite3.Connection, path: str, fingerprint: str, permit_keys: Iterable[str]) -> bool:
-    """Remember the audio Bazarr last sent for this path, such as after a rename.
+def seen(conn: sqlite3.Connection, path: str, fingerprint: str) -> None:
+    """Remember the audio Bazarr first sent for this path, such as after a rename.
 
-    If the audio changed, pending automatic transcriptions of the path are revoked: the
-    worker chose their language for the old audio. Returns whether it changed.
+    The automation queue's ``audio_changed`` handles later, different audio.
     """
     with conn:
-        _ = conn.execute("BEGIN IMMEDIATE")
-        latest = _latest(conn, path)
         _ = conn.execute(
-            """
-            INSERT INTO path_audio VALUES (?, ?, 0) ON CONFLICT(path_hash) DO UPDATE SET
-                fingerprint = excluded.fingerprint, granted = 0
-            WHERE fingerprint != excluded.fingerprint
-            """,
+            "INSERT INTO path_audio VALUES (?, ?, 0) ON CONFLICT(path_hash) DO NOTHING",
             (path_key(path), fingerprint),
         )
-        changed = latest is not None and latest[0] != fingerprint
-        if changed:
-            for key in permit_keys:
-                budget.revoke(conn, key)
-            # A worker grant was meant for the old audio, once its grace had ended.
-            revoke(conn, path)
-    return changed
 
 
 def changed(conn: sqlite3.Connection, path: str, fingerprint: str) -> bool:
@@ -159,32 +145,16 @@ def changed(conn: sqlite3.Connection, path: str, fingerprint: str) -> bool:
     return latest is not None and latest[0] != fingerprint
 
 
-def record(conn: sqlite3.Connection, path: str, fingerprint: str) -> None:
-    """Map the path to new audio Bazarr sent for it. The caller owns the transaction."""
-    _ = conn.execute(
+def record(conn: sqlite3.Connection, path: str, fingerprint: str) -> bool:
+    """Map the path to new audio Bazarr sent for it, and say whether it changed.
+
+    The caller owns the transaction.
+    """
+    done = conn.execute(
         "UPDATE path_audio SET fingerprint = ?, granted = 0 WHERE path_hash = ? AND fingerprint != ?",
         (fingerprint, path_key(path), fingerprint),
     )
-
-
-def replaced(conn: sqlite3.Connection, path: str, fingerprint: str) -> bool:
-    """Record new audio uploaded for a path that was checked. The caller owns the transaction.
-
-    Returns True if the replaced audio had a confident answer, which may have chosen the
-    transcription language. The worker then checks the new audio.
-    """
-    latest = _latest(conn, path)
-    if latest is None or latest[0] == fingerprint:
-        return False
-    _ = conn.execute(
-        "UPDATE path_audio SET fingerprint = ?, granted = 0 WHERE path_hash = ?",
-        (fingerprint, path_key(path)),
-    )
-    previous = cached(conn, latest[0])
-    if previous is None or not previous.confident:
-        return False
-    logger.warning("Automatic transcription declined · audio changed since its language check")
-    return True
+    return bool(done.rowcount)
 
 
 def _latest(conn: sqlite3.Connection, path: str) -> tuple[str, int] | None:

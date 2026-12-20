@@ -603,21 +603,6 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         assert grace is not None
         self.assertGreater(grace, 5001)
 
-    async def test_replacement_during_a_provider_search_blocks_the_transcription(self) -> None:
-        await self.scan("automatic", 1000, 60)
-        search = Bazarr.candidates
-
-        async def replaced(api: Bazarr, item: Item, language: str) -> object:
-            found = await search(api, item, language)
-            # The file is replaced in place while Bazarr searches its providers.
-            with closing(jobs.connect()) as db:
-                queue.restart_file(db, VIDEO, 90_000)
-            return found
-
-        with patch.object(Bazarr, "candidates", replaced):
-            await self.scan("automatic", 1060, 60)
-        self.assertEqual(self.claims, [])
-
     async def test_replacement_during_a_search_keeps_the_new_audios_check(self) -> None:
         self.audio = ()
         self.limits = CHECK_LIMITS
@@ -629,7 +614,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         async def replaced(api: Bazarr, item: Item, language: str) -> object:
             found = await search(api, item, language)
             with closing(jobs.connect()) as db:
-                queue.restart_file(db, VIDEO, 90_000)
+                queue.audio_changed(db, VIDEO, "f" * 64)
             return found
 
         with patch.object(Bazarr, "candidates", replaced):
@@ -637,7 +622,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.claims, [])
         with closing(jobs.connect()) as db:
             grace = queue.Queue(db, "main").grace(Ref("episode", 7, 3), UNKNOWN_AUDIO)
-        self.assertEqual(grace, 90_000)
+        self.assertEqual(grace, 1060 + 60)
 
     async def test_upload_after_grace_transcribes_at_once(self) -> None:
         self.audio = ()
@@ -897,7 +882,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         fingerprint = hashlib.sha256(PCM).hexdigest()
         funding = detections.Funding("permit:test", metered=False)
         with closing(jobs.connect()) as db, detections.exclusive():
-            _ = detections.seen(db, VIDEO, fingerprint, ())
+            detections.seen(db, VIDEO, fingerprint)
             for answer in (Detection("tur", 0.4), Detection("tur", 0.97)):
                 with db:
                     sequence = detections.begin(db, fingerprint, VIDEO, funding, 1, 1049)

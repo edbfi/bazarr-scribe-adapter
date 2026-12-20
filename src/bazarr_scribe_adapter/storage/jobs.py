@@ -200,10 +200,6 @@ def claim(
             config = settings.load_settings()
             if config.mode != "automatic" or config.limits is None:
                 return Claim(403)
-            if detections.replaced(conn, video_file, fingerprint):
-                # The worker chose this language for audio that has since been replaced.
-                budget.revoke(conn, permit_key)
-                return Claim(403)
             if not budget.consume(conn, permit_key, duration, config.limits, time.time()):
                 return Claim(403)
         _ = conn.execute(
