@@ -332,10 +332,14 @@ class Worker:
             outcome = await self._translate(item, source, targets, remaining)
         elif targets and self.config.mode != "translate":
             outcome = await self._transcribe(item, deadline, version=version)
-        if settle and detections.current(self.db, item.path) == version:
+        if settle:
             # The transcription has saved the deadline, so the check can go. After an
-            # error it stays for the next pass, and new audio may have restarted it.
-            self.forget_check(item, deadline)
+            # error it stays for the next pass. New audio may have restarted it, so check
+            # and drop it in one write transaction.
+            with self.db:
+                _ = self.db.execute("BEGIN IMMEDIATE")
+                if detections.current(self.db, item.path) == version:
+                    self.forget_check(item, deadline)
         return outcome
 
     async def _translate(
