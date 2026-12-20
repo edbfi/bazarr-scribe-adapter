@@ -308,9 +308,8 @@ class DetectionTests(GatewayCase):
         with closing(jobs.connect()) as conn:
             self.assertFalse(detections.active(conn, time.time()))
             self.assertFalse(detections.granted(conn, VIDEO))
-            grace = queue.Queue(conn, "main").grace(item.ref, "tr")
-        assert grace is not None
-        self.assertGreater(grace, time.time())
+            # The transcription search was for the old audio.
+            self.assertIsNone(queue.Queue(conn, "main").grace(item.ref, "tr"))
 
     def test_worker_mark_waits_for_budget_room(self) -> None:
         limits = budget.Limits(max_seconds=120, daily_seconds=31, monthly_seconds=900)
