@@ -263,11 +263,12 @@ class Worker:
         now = time.time()
         # Grace starts on first sight, whatever else is running.
         new = self.queue.remember(item, "source", UNKNOWN_AUDIO, now + self.config.grace_seconds)
-        ready = self.queue.file_grace(item)
         # A check in flight may have spent the mark without recording an excerpt yet. A
-        # mark written now would outlive it, so wait until no check holds the lock.
+        # mark written now would outlive it, so wait until no check holds the lock. New
+        # audio may also have restarted the file's grace meanwhile.
         with detections.idle() as free:
-            if not free or ready is None or detections.attempted(self.db, item.path):
+            ready = self.queue.file_grace(item) if free else None
+            if ready is None or detections.attempted(self.db, item.path):
                 return
             # Bazarr remembers an empty answer until its providers renew, within 12 hours.
             # Its uploads in grace's last 12 hours are checked at once, so the answer it
@@ -564,7 +565,10 @@ class Worker:
                 # Another check holds the lock. This queue still wants the grant.
                 self.held = True
                 return 0
-            if detections.attempted(self.db, item.path):
+            # New audio may also have restarted the file's grace.
+            if detections.attempted(self.db, item.path) or (
+                self.queue.due(ref, UNKNOWN_AUDIO, now) is None
+            ):
                 return 0
             self.queue.defer(ref, UNKNOWN_AUDIO, now)
             with self.db:

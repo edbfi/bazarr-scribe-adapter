@@ -31,14 +31,17 @@ def _identity(item: Item) -> str:
 
 
 def restart_file(db: sqlite3.Connection, path: str, ready_at: float) -> None:
-    """Start a new grace for the language checks waiting on a file whose audio changed."""
+    """Start a new grace for the searches waiting on a file whose audio changed.
+
+    Language checks and transcriptions alike, since the worker chose the latter for the
+    old audio.
+    """
     initialize(db)
     video = digest(path)
     with db:
         _ = db.execute(
-            """UPDATE automation SET ready_at=?1, grace_at=?1
-            WHERE video=?2 AND action='source' AND language=?3""",
-            (ready_at, video, UNKNOWN_AUDIO),
+            "UPDATE automation SET ready_at=?1, grace_at=?1 WHERE video=?2 AND action='source'",
+            (ready_at, video),
         )
         detections.settle_video(db, video, _file_grace(db, video))
 

@@ -288,6 +288,30 @@ class DetectionTests(GatewayCase):
         with closing(jobs.connect()) as conn:
             self.assertIsNone(queue.Queue(conn, "main").due(item.ref, UNKNOWN_AUDIO, 1))
 
+    def test_new_audio_restarts_grace_and_revokes_the_old_grant(self) -> None:
+        limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)
+        config = Settings(mode="automatic", limits=limits)
+        _ = self.enterContext(patch.object(settings, "load_settings", return_value=config))
+        item = Item(Ref("episode", 7, 3), VIDEO, (), ("tr",), (), untagged=True)
+        jobs.arm(VIDEO, 2)
+        self.answers = [Detection("tur", 0.99)]
+        self.assertEqual(self.language(), "tr")
+        with closing(jobs.connect()) as conn:
+            queue.initialize(conn)
+            waiting = queue.Queue(conn, "main")
+            # The worker queued the transcription for the old audio and granted a check.
+            _ = waiting.remember(item, "source", "tr", 1000)
+            with conn:
+                self.assertTrue(detections.authorize(conn, VIDEO, time.time()))
+        # The file is replaced in place, and Bazarr uploads the new audio.
+        self.assertEqual(self.language(bytes(64_000)), "")
+        with closing(jobs.connect()) as conn:
+            self.assertFalse(detections.active(conn, time.time()))
+            self.assertFalse(detections.granted(conn, VIDEO))
+            grace = queue.Queue(conn, "main").grace(item.ref, "tr")
+        assert grace is not None
+        self.assertGreater(grace, time.time())
+
     def test_worker_mark_waits_for_budget_room(self) -> None:
         limits = budget.Limits(max_seconds=120, daily_seconds=31, monthly_seconds=900)
         config = Settings(mode="automatic", limits=limits)

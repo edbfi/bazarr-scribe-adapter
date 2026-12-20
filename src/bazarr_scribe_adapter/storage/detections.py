@@ -148,6 +148,8 @@ def seen(conn: sqlite3.Connection, path: str, fingerprint: str, permit_keys: Ite
         if changed:
             for key in permit_keys:
                 budget.revoke(conn, key)
+            # A worker grant was meant for the old audio, once its grace had ended.
+            revoke(conn, path)
     return changed
 
 
