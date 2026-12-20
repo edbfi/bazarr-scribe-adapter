@@ -50,15 +50,16 @@ def audio_changed(db: sqlite3.Connection, path: str, fingerprint: str) -> None:
         if not detections.record(db, path, fingerprint):
             return
         # The worker chose its grants and searches for the old audio.
-        revoke_grants(db, path)
+        revoke_transcriptions(db, path)
+        detections.revoke(db, path)
         if config.mode == "automatic":
             logger.info("New audio for a checked path · its grace restarts")
         # In any mode, so a switch back to automatic mode finds no old audio's deadline.
         _restart(db, path, time.time() + config.grace_seconds)
 
 
-def revoke_grants(db: sqlite3.Connection, path: str) -> None:
-    """Revoke the worker's grants for a path. The caller owns the transaction."""
+def revoke_transcriptions(db: sqlite3.Connection, path: str) -> None:
+    """Revoke the worker's transcription grants for a path. The caller owns the transaction."""
     # A grant may predate a change to the captions default, so revoke under both.
     for key in {
         profile_for(language, captions).permit_key(path)
@@ -66,7 +67,6 @@ def revoke_grants(db: sqlite3.Connection, path: str) -> None:
         for captions in (False, True)
     }:
         budget.revoke(db, key)
-    detections.revoke(db, path)
 
 
 def _restart(db: sqlite3.Connection, path: str, ready_at: float) -> None:
@@ -145,40 +145,48 @@ class Queue:
     ) -> bool:
         """Remember a search that may run from ``ready_at``, when its grace also ends."""
         with self.db:
-            row = self.db.execute(
-                """
-                INSERT INTO automation
-                (instance, kind, media_id, series_id, video, action, language, ready_at, grace_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?8)
-                ON CONFLICT(instance,kind,media_id,action,language) DO NOTHING
-            """,
-                (
-                    self.instance,
-                    item.ref.kind,
-                    item.ref.id,
-                    item.ref.series_id,
-                    _identity(item),
-                    action,
-                    language,
-                    ready_at,
-                ),
-            )
-            return bool(row.rowcount)
+            return self._insert(item, action, language, ready_at)
 
-    def retire_searches(self, item: Item) -> None:
-        """Drop an item's transcription searches and grants, chosen without a check.
+    def _insert(self, item: Item, action: str, language: str, ready_at: float) -> bool:
+        row = self.db.execute(
+            """
+            INSERT INTO automation
+            (instance, kind, media_id, series_id, video, action, language, ready_at, grace_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?8)
+            ON CONFLICT(instance,kind,media_id,action,language) DO NOTHING
+        """,
+            (
+                self.instance,
+                item.ref.kind,
+                item.ref.id,
+                item.ref.series_id,
+                _identity(item),
+                action,
+                language,
+                ready_at,
+            ),
+        )
+        return bool(row.rowcount)
 
-        For an item whose audio newly needs a language check, as a tagged file
-        replaced by an untagged one.
+    def start_check(self, item: Item, ready_at: float) -> bool:
+        """Queue an item's language check, whose grace ends at ``ready_at``, if it has none.
+
+        A new check drops the item's transcription searches and grants, chosen without
+        one, as for a tagged file replaced by an untagged one. Both in one transaction,
+        so a check cannot outlive them half made. The path's language check grant stays,
+        since another episode of the file may still be using it.
         """
         with self.db:
+            if not self._insert(item, "source", UNKNOWN_AUDIO, ready_at):
+                return False
             done = self.db.execute(
                 """DELETE FROM automation WHERE instance=? AND kind=? AND media_id=?
                 AND action='source' AND language<>?""",
                 (self.instance, item.ref.kind, item.ref.id, UNKNOWN_AUDIO),
             )
             if done.rowcount:
-                revoke_grants(self.db, item.path)
+                revoke_transcriptions(self.db, item.path)
+            return True
 
     def forget_check(self, item: Item, grace: float | None = None) -> None:
         """Drop an item's waiting language check and fit its file's mark to those left.

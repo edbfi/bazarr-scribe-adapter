@@ -274,12 +274,9 @@ class Worker:
         if detections.attempted(self.db, item.path):
             return
         now = time.time()
-        # Grace starts on first sight, whatever else is running.
-        new = self.queue.remember(item, "source", UNKNOWN_AUDIO, now + self.config.grace_seconds)
-        if new:
-            # Searches queued while the audio needed no check, as when the file was
-            # tagged, would skip this grace.
-            self.queue.retire_searches(item)
+        # Grace starts on first sight, whatever else is running. Searches queued while
+        # the audio needed no check, as when the file was tagged, would skip it.
+        new = self.queue.start_check(item, now + self.config.grace_seconds)
         # A check in flight may have spent the mark without recording an excerpt yet. A
         # mark written now would outlive it, so wait until no check holds the lock. New
         # audio may also have restarted the file's grace meanwhile.

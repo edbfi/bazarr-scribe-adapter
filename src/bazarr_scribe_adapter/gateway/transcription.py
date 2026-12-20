@@ -77,6 +77,12 @@ def process_audio(
             with detections.soon():
                 if detections.replaced(conn, video_file, fingerprint):
                     queue.audio_changed(conn, video_file, fingerprint)
+        elif detections.changed(conn, video_file, fingerprint):
+            # The recorded audio's check found no language, so it chose nothing to revoke.
+            # Record the audio Bazarr now sends, so the worker reads its transcripts and
+            # checks it afresh.
+            with conn:
+                _ = detections.record(conn, video_file, fingerprint)
         claimed = claim(conn, fingerprint, video_file, duration, profile)
         if claimed.srt is not None:
             logger.info("Audio %s · %s · cache hit", fingerprint[:12], profile.language)

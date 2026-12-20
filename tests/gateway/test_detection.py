@@ -428,6 +428,24 @@ class DetectionTests(GatewayCase):
             # Bazarr transcribes the tagged language's stream, which no answer chose.
             self.assertEqual(jobs.claim(conn, other, VIDEO, 2.0).status, 202)
 
+    def test_asr_records_other_audio_against_an_unanswered_record_without_restart(self) -> None:
+        limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)
+        config = Settings(mode="automatic", limits=limits)
+        _ = self.enterContext(patch.object(settings, "load_settings", return_value=config))
+        item = Item(Ref("episode", 7, 3), VIDEO, (), ("tr",), (), untagged=True)
+        with closing(jobs.connect()) as conn:
+            queue.initialize(conn)
+            _ = queue.Queue(conn, "main").remember(item, "source", UNKNOWN_AUDIO, 1000)
+        # An unfunded check recorded the first stream before the file gained language tags.
+        self.assertEqual(self.language(), "")
+        _ = self.asr(bytes(64_000))
+        with closing(jobs.connect()) as conn:
+            # The worker now reads the audio Bazarr transcribes, and no grace restarted.
+            version = detections.current(conn, VIDEO)
+            assert version is not None
+            self.assertEqual(version[0], hashlib.sha256(bytes(64_000)).hexdigest())
+            self.assertEqual(queue.Queue(conn, "main").grace(item.ref, UNKNOWN_AUDIO), 1000)
+
     def test_check_skips_audio_replaced_while_it_waited(self) -> None:
         limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)
         config = Settings(mode="automatic", limits=limits)
