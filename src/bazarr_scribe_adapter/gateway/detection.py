@@ -133,6 +133,11 @@ def _check(
     label = f"Audio {fingerprint[:12]}"
     with conn:
         _ = conn.execute("BEGIN IMMEDIATE")
+        if detections.changed(conn, video_file, fingerprint):
+            # Other audio was recorded for the path while this check waited. Its grants,
+            # marks and answers are its own.
+            logger.info("%s · language check skipped · the path has newer audio", label)
+            return found
         now = time.time()
         funding = detections.fund(conn, fingerprint, video_file, duration, profiles, now)
         # Read in the same transaction, so a mark added or spent meanwhile cannot skew it.

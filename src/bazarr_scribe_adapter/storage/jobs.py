@@ -209,7 +209,8 @@ def claim(
                 return Claim(403)
             if detections.changed(conn, video_file, fingerprint):
                 # Bazarr has since sent other audio for the path. The worker chose this
-                # transcription for audio no longer current.
+                # transcription for audio no longer current, so its grant goes too.
+                budget.revoke(conn, permit_key)
                 return Claim(403)
             if not budget.consume(conn, permit_key, duration, config.limits, time.time()):
                 return Claim(403)

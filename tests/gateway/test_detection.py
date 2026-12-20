@@ -428,6 +428,8 @@ class DetectionTests(GatewayCase):
                 )
             detections.seen(conn, VIDEO, hashlib.sha256(PCM).hexdigest())
             self.assertEqual(jobs.claim(conn, stale, VIDEO, 2.0).status, 403)
+            # The worker's grant was for that audio, so it no longer holds the job slot.
+            self.assertFalse(budget.active(conn, time.time()))
 
     def test_check_of_audio_no_longer_current_spends_no_mark(self) -> None:
         limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)
