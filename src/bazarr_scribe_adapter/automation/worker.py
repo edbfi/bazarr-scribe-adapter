@@ -245,6 +245,19 @@ class Worker:
         # Another episode still waiting keeps the mark, with its own grace.
         self.queue.forget_check(item)
 
+    def plan_check(self, item: Item) -> None:
+        """Queue an untagged item's language check and mark its file."""
+        now = time.time()
+        new = self.queue.remember(item, "source", UNKNOWN_AUDIO, now + self.config.grace_seconds)
+        ready = self.queue.file_grace(item)
+        if ready is not None:
+            # Bazarr remembers an empty answer until its providers renew, within 12 hours.
+            # Its uploads in grace's last 12 hours are checked at once, so the answer it
+            # holds when grace ends is real. The file's mark follows the earliest grace of
+            # the checks waiting on it, so one left by an earlier grace is replaced.
+            with self.db:
+                detections.want(self.db, item.path, now, ready, sweep=new, video=digest(item.path))
+
     def checkable(self, item: Item) -> bool:
         """Whether learning the audio language could lead to a transcription or translation."""
         scope = self.sources()
@@ -277,6 +290,14 @@ class Worker:
                 # No check is useful, so Bazarr's next upload should not be checked.
                 self.forget_check(item)
             return 0
+        if (
+            live
+            and not known
+            and self.config.mode != "translate"
+            and not detections.attempted(self.db, item.path)
+        ):
+            # Even without allowance left this pass, so Bazarr's next upload is checked.
+            self.plan_check(item)
         if remaining <= 0:
             return 0
         # No check is needed. A waiting one would only skew the queue order, but its grace
@@ -508,15 +529,6 @@ class Worker:
             self.planned["detect", "audio language"] += 1
             return 0
 
-        new = self.queue.remember(item, "source", UNKNOWN_AUDIO, now + self.config.grace_seconds)
-        ready = self.queue.file_grace(item)
-        if ready is not None:
-            # Bazarr remembers an empty answer until its providers renew, within 12 hours.
-            # Its uploads in grace's last 12 hours are checked at once, so the answer it
-            # holds when grace ends is real. The file's mark follows the earliest grace of
-            # the checks waiting on it, so one left by an earlier grace is replaced.
-            with self.db:
-                detections.want(self.db, item.path, now, ready, sweep=new, video=digest(item.path))
         limits = self.config.limits
         if self.queue.due(ref, UNKNOWN_AUDIO, now) is None or self.busy(now):
             return 0

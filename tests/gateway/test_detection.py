@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING, cast, final, override
 from unittest.mock import patch
 
 from bazarr_scribe_adapter import settings
+from bazarr_scribe_adapter.automation import queue
+from bazarr_scribe_adapter.automation.models import UNKNOWN_AUDIO, Item, Ref
 from bazarr_scribe_adapter.gateway import detection
 from bazarr_scribe_adapter.profiles import Profile
 from bazarr_scribe_adapter.scribe import provider, speech
@@ -247,6 +249,23 @@ class DetectionTests(GatewayCase):
             detections.want(conn, VIDEO, now - 8 * 86_400, now + 6 * 3600, sweep=True, video="v")
         self.answers = [Detection("tur", 0.99)]
         self.assertEqual(self.language(), "tr")
+
+    def test_answer_puts_the_files_waiting_check_first(self) -> None:
+        limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)
+        config = Settings(mode="automatic", limits=limits)
+        _ = self.enterContext(patch.object(settings, "load_settings", return_value=config))
+        item = Item(Ref("episode", 7, 3), VIDEO, (), ("tr",), (), untagged=True)
+        with closing(jobs.connect()) as conn:
+            queue.initialize(conn)
+            waiting = queue.Queue(conn, "main")
+            _ = waiting.remember(item, "source", UNKNOWN_AUDIO, 1000)
+            # The worker's request timed out, so the check waits on its hourly retry.
+            waiting.defer(item.ref, UNKNOWN_AUDIO, time.time())
+        jobs.arm(VIDEO, 2)
+        self.answers = [Detection("tur", 0.99)]
+        self.assertEqual(self.language(), "tr")
+        with closing(jobs.connect()) as conn:
+            self.assertIsNotNone(queue.Queue(conn, "main").due(item.ref, UNKNOWN_AUDIO, 1))
 
     def test_worker_mark_waits_for_budget_room(self) -> None:
         limits = budget.Limits(max_seconds=120, daily_seconds=31, monthly_seconds=900)

@@ -645,12 +645,31 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         await self.scan("automatic", 1000, 60)
         self.missing = ()
         await self.scan("automatic", 1010, 60)
+        # A mark outlived its check, as one left by a worker stopped mid-pass.
+        with closing(jobs.connect()) as db, db:
+            detections.want(db, VIDEO, 1010, 1060, sweep=True, video=digest(VIDEO))
         self.missing = ("tr", "da")
         self.audio = ("tr",)
         await self.scan("automatic", 90_000, 60)
         self.assertEqual(self.claims, [])
+        with closing(jobs.connect()) as db:
+            self.assertFalse(detections.marked(db, VIDEO))
         await self.scan("automatic", 90_060, 60)
         self.assertEqual(self.claims, [202])
+
+    async def test_inspected_item_is_marked_without_pass_allowance(self) -> None:
+        config = Settings((INSTANCE,), mode="automatic", grace_seconds=60, limits=CHECK_LIMITS)
+        item = Item(Ref("episode", 7, 3), VIDEO, (), ("tr", "da"), (), untagged=True)
+        with (
+            closing(jobs.connect()) as db,
+            patch.dict(os.environ, SCRIBE_LANGUAGES=self.languages, SCRIBE_CAPTIONS="false"),
+        ):
+            queue.initialize(db)
+            lifecycle.initialize(db)
+            scanner = worker.Worker(config, INSTANCE, self.api, db)
+            self.assertEqual(await scanner.process(item, 0), 0)
+            self.assertTrue(detections.marked(db, VIDEO))
+            self.assertIsNotNone(scanner.check_deadline(item))
 
     def test_a_files_mark_follows_the_earliest_grace_still_waiting(self) -> None:
         first = Item(Ref("episode", 7, 3), VIDEO, (), ("tr",), (), untagged=True)

@@ -30,6 +30,16 @@ def _identity(item: Item) -> str:
     return digest(item.path)
 
 
+def promote_file(db: sqlite3.Connection, path: str) -> None:
+    """Put the language checks waiting on a file first, once its language is known."""
+    initialize(db)
+    with db:
+        _ = db.execute(
+            "UPDATE automation SET ready_at=0 WHERE video=? AND action='source' AND language=?",
+            (digest(path), UNKNOWN_AUDIO),
+        )
+
+
 @dataclass(frozen=True)
 class Queue:
     db: sqlite3.Connection
@@ -195,11 +205,11 @@ class Queue:
                 (self.instance, kind),
             ).fetchall(),
         )
-        # An item goes as early as its earliest search, as a promoted language check.
+        # A promoted language check puts its item first, whatever its other searches.
         due: dict[Ref, float] = {}
         for mid, series, ready, _, _ in rows:
             ref = Ref(kind, mid, series)
-            due[ref] = min(ready, due.get(ref, ready))
+            due[ref] = 0 if ready == 0 or due.get(ref) == 0 else ready
         gone = due.keys() - set(wanted)
         with self.db:
             _ = self.db.executemany(
