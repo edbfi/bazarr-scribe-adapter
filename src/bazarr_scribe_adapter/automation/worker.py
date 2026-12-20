@@ -238,15 +238,20 @@ class Worker:
 
         With ``grace``, only a check whose grace is still that one.
         """
-        # Another episode of the file may still wait on its mark.
-        shared = self.queue.shared(item, UNKNOWN_AUDIO)
-        # Skip the writes when nothing waits. Audio Bazarr has since tagged may still have both.
-        if self.queue.grace(item.ref, UNKNOWN_AUDIO) is None and (
-            shared or not detections.marked(self.db, item.path)
-        ):
+        if self.nothing_waits(item):
             return
         # Another episode still waiting keeps the mark, with its own grace.
         self.queue.forget_check(item, grace)
+
+    def nothing_waits(self, item: Item) -> bool:
+        """Whether the item has no check or mark of its own to drop, so writes can be skipped.
+
+        Audio Bazarr has since tagged may still have both. Another episode of the file may
+        still wait on its mark.
+        """
+        return self.queue.grace(item.ref, UNKNOWN_AUDIO) is None and (
+            self.queue.shared(item, UNKNOWN_AUDIO) or not detections.marked(self.db, item.path)
+        )
 
     def settle_unknown(self, item: Item) -> None:
         """Stop paying to check audio whose language a check left unknown.
@@ -332,7 +337,7 @@ class Worker:
             outcome = await self._translate(item, source, targets, remaining)
         elif targets and self.config.mode != "translate":
             outcome = await self._transcribe(item, deadline, version=version)
-        if settle:
+        if settle and not self.nothing_waits(item):
             # The transcription has saved the deadline, so the check can go. After an
             # error it stays for the next pass. New audio may have restarted it, so check
             # and drop it in one write transaction.
