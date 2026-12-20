@@ -139,6 +139,12 @@ def seen(conn: sqlite3.Connection, path: str, fingerprint: str) -> None:
         )
 
 
+def current(conn: sqlite3.Connection, path: str) -> str | None:
+    """Return the fingerprint of the audio Bazarr last sent for this path."""
+    latest = _latest(conn, path)
+    return None if latest is None else latest[0]
+
+
 def changed(conn: sqlite3.Connection, path: str, fingerprint: str) -> bool:
     """Whether Bazarr last sent other audio for this path."""
     latest = _latest(conn, path)

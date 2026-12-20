@@ -365,6 +365,20 @@ class DetectionTests(GatewayCase):
         with closing(jobs.connect()) as conn:
             self.assertEqual(queue.Queue(conn, "main").grace(item.ref, UNKNOWN_AUDIO), grace)
 
+    def test_new_audio_gets_a_mark_after_the_old_one_was_spent(self) -> None:
+        limits = budget.Limits(max_seconds=120, daily_seconds=900, monthly_seconds=900)
+        config = Settings(mode="automatic", limits=limits, grace_seconds=60)
+        _ = self.enterContext(patch.object(settings, "load_settings", return_value=config))
+        item = Item(Ref("episode", 7, 3), VIDEO, (), ("tr",), (), untagged=True)
+        with closing(jobs.connect()) as conn:
+            queue.initialize(conn)
+            _ = queue.Queue(conn, "main").remember(item, "source", UNKNOWN_AUDIO, 1000)
+        # The old audio's check spent its mark, so its upload finds none.
+        self.assertEqual(self.language(), "")
+        # The new audio's first upload is checked, since its grace ends within 12 hours.
+        self.answers = [Detection("tur", 0.99)]
+        self.assertEqual(self.language(bytes(64_000)), "tr")
+
     def test_worker_mark_waits_for_budget_room(self) -> None:
         limits = budget.Limits(max_seconds=120, daily_seconds=31, monthly_seconds=900)
         config = Settings(mode="automatic", limits=limits)

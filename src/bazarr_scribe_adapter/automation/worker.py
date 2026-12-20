@@ -303,8 +303,9 @@ class Worker:
     async def process(self, item: Item, remaining: int) -> int:
         if self.config.mode != "dry-run":
             self.reconcile(item)
-        # Read before the language, so new audio arriving in between shows as unknown
-        # rather than pairing the old language with the new audio's grace.
+        # The audio this pass decides for. Writes that depend on its language check it is
+        # still current, so new audio arriving meanwhile starts afresh.
+        version = detections.current(self.db, item.path)
         waiting = self.check_deadline(item)
         item = self.resolved(item)
         live = self.config.mode != "dry-run"
@@ -329,7 +330,7 @@ class Worker:
         if source:
             outcome = await self._translate(item, source, targets, remaining)
         elif targets and self.config.mode != "translate":
-            outcome = await self._transcribe(item, deadline)
+            outcome = await self._transcribe(item, deadline, version)
         if settle:
             # The transcription has saved the deadline, so the check can go. After an
             # error it stays for the next pass, and new audio may have restarted it.
@@ -476,7 +477,9 @@ class Worker:
             return False
         return True
 
-    async def _transcribe(self, item: Item, deadline: float | None = None) -> int:
+    async def _transcribe(
+        self, item: Item, deadline: float | None = None, version: str | None = None
+    ) -> int:
         if not item.audio:
             return await self._detect(item) if item.untagged else 0
         ref = item.ref
@@ -509,7 +512,12 @@ class Worker:
         if deadline is not None:
             # Grace began when the worker first saw the untagged audio.
             ready = min(ready, deadline)
-        _ = self.queue.remember(item, "source", language, ready)
+        with self.db:
+            _ = self.db.execute("BEGIN IMMEDIATE")
+            if detections.current(self.db, item.path) != version:
+                # New audio since this pass read the language.
+                return 0
+            _ = self.queue.remember(item, "source", language, ready)
         due = self.queue.due(ref, language, now)
         if due is None or self.busy(now):
             return 0
@@ -525,7 +533,7 @@ class Worker:
                 return 0
 
         try:
-            return await self._search(item, language, due[0], permit, limits)
+            return await self._search(item, language, due[0], permit, limits, version)
         except httpx.HTTPError, ValueError:
             self.queue.defer(ref, language, time.time())
             raise
@@ -623,7 +631,13 @@ class Worker:
         return 1
 
     async def _search(
-        self, item: Item, language: str, prior_score: int | None, permit: str, limits: budget.Limits
+        self,
+        item: Item,
+        language: str,
+        prior_score: int | None,
+        permit: str,
+        limits: budget.Limits,
+        version: str | None = None,
     ) -> int:
         ref = item.ref
         label = self.label(ref)
@@ -657,7 +671,7 @@ class Worker:
                 if (
                     self.queue.grace(ref, language) is None
                     # New audio at the path since the worker chose this language.
-                    or (item.untagged and self.resolved(replace(item, audio=())) != item)
+                    or detections.current(self.db, item.path) != version
                     or budget.active(self.db, now)
                     or detections.active(self.db, now)
                     or not budget.eligible(self.db, permit, limits, now)

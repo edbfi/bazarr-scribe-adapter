@@ -74,6 +74,8 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.answers: list[Detection] = []
         self.checks: int = 0
         self.bazarr_asks: bool = True
+        # The audio Bazarr uploads for the path during a provider search.
+        self.upload: bytes = PCM
         self.slow_search: bool = False
         # Bazarr's in-memory job queue and Lingarr's request history.
         self.jobs: list[dict[str, object]] = []
@@ -179,7 +181,9 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                     self.indexed = ("tr",)
                 if self.slow_search:
                     raise httpx.ReadTimeout("Bazarr is still encoding")
-                if not self.audio and (not self.bazarr_asks or self.language_check() != "tr"):
+                if not self.audio and (
+                    not self.bazarr_asks or self.language_check(self.upload) != "tr"
+                ):
                     return httpx.Response(200, json={"data": []})
                 candidate = {
                     "provider": "whisperai",
@@ -623,6 +627,38 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         with closing(jobs.connect()) as db:
             grace = queue.Queue(db, "main").grace(Ref("episode", 7, 3), UNKNOWN_AUDIO)
         self.assertEqual(grace, 1060 + 60)
+
+    async def test_replacement_with_known_audio_waits_for_its_own_grace(self) -> None:
+        self.audio = ()
+        self.limits = CHECK_LIMITS
+        await self.scan("automatic", 1000, 60)
+        self.answers = [Detection("tur", 0.97)]
+        self.assertEqual(self.check_as_bazarr(1010), "tr")
+        # The replacement audio was checked before, as at another path.
+        other = hashlib.sha256(b"\x07\x00" * 32_000).hexdigest()
+        elsewhere = "/library/elsewhere.mkv"
+        funding = detections.Funding("permit:test", metered=False)
+        with closing(jobs.connect()) as db:
+            detections.seen(db, elsewhere, other)
+            with db:
+                sequence = detections.begin(db, other, elsewhere, funding, 1, 1000)
+            assert sequence is not None
+            detections.finish(db, other, sequence, "done", Detection("tur", 0.97))
+        resolve = worker.Worker.resolved
+        replacements = [other]
+
+        def replaced(scanner: worker.Worker, item: Item) -> Item:
+            # The file is replaced in place while the pass reads the item.
+            if replacements:
+                with closing(jobs.connect()) as db:
+                    queue.audio_changed(db, VIDEO, replacements.pop())
+            return resolve(scanner, item)
+
+        # Bazarr's provider search uploads the new audio.
+        self.upload = b"\x07\x00" * 32_000
+        with patch.object(worker.Worker, "resolved", replaced):
+            await self.scan("automatic", 1060, 60)
+        self.assertEqual(self.claims, [])
 
     async def test_upload_after_grace_transcribes_at_once(self) -> None:
         self.audio = ()

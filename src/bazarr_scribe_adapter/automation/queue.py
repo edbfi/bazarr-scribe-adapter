@@ -73,7 +73,12 @@ def _restart(db: sqlite3.Connection, path: str, ready_at: float) -> None:
         WHERE video=?2 AND action='source' AND language=?3""",
         (ready_at, video, UNKNOWN_AUDIO),
     )
-    detections.settle_video(db, video, _file_grace(db, video))
+    grace = _file_grace(db, video)
+    if grace is None:
+        detections.settle_video(db, video, None)
+    else:
+        # A check of the old audio may have spent the mark. The new audio gets its own.
+        detections.want(db, path, time.time(), grace, sweep=False, video=video)
 
 
 def _file_grace(db: sqlite3.Connection, video: str) -> float | None:
