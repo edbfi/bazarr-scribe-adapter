@@ -59,9 +59,9 @@ def audio_changed(db: sqlite3.Connection, path: str, fingerprint: str) -> None:
         for key in keys:
             budget.revoke(db, key)
         detections.revoke(db, path)
-        # In any mode, so a switch back to automatic mode finds no old audio's deadline.
         if config.mode == "automatic":
             logger.info("New audio for a checked path · its grace restarts")
+        # In any mode, so a switch back to automatic mode finds no old audio's deadline.
         _restart(db, path, time.time() + config.grace_seconds)
 
 
