@@ -303,6 +303,9 @@ class Worker:
     async def process(self, item: Item, remaining: int) -> int:
         if self.config.mode != "dry-run":
             self.reconcile(item)
+        # Read before the language, so new audio arriving in between shows as unknown
+        # rather than pairing the old language with the new audio's grace.
+        waiting = self.check_deadline(item)
         item = self.resolved(item)
         live = self.config.mode != "dry-run"
         known = bool(item.audio) or not item.untagged
@@ -320,7 +323,7 @@ class Worker:
         # No check is needed. A waiting one would only skew the queue order, but its grace
         # deadline still holds for the transcription.
         settle = live and known
-        deadline = self.check_deadline(item) if settle else None
+        deadline = waiting if settle else None
         outcome = 0
         source = source_for(item, self.sources()) if targets else None
         if source:
@@ -653,6 +656,8 @@ class Worker:
                 now = time.time()
                 if (
                     self.queue.grace(ref, language) is None
+                    # New audio at the path since the worker chose this language.
+                    or (item.untagged and self.resolved(replace(item, audio=())) != item)
                     or budget.active(self.db, now)
                     or detections.active(self.db, now)
                     or not budget.eligible(self.db, permit, limits, now)
