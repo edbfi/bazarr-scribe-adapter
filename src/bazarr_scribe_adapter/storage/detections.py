@@ -9,8 +9,8 @@
 - In automatic mode the worker also marks untagged audio whose language could lead to a
   transcription or translation. Once grace has under 12 hours left, Bazarr's next upload
   of a marked path is checked at once. Bazarr remembers an empty answer for up to 12
-  hours, so the answer it holds when grace ends is the real one. A check spent after grace starts the
-  transcription at once through its row's passed deadline.
+  hours, so the answer it holds when grace ends is the real one. A check after grace
+  starts the transcription at once through its row's passed deadline.
 - One check sends at most ``MAX_ATTEMPTS`` excerpts. Each is recorded before it is sent.
 - Each path maps to the audio Bazarr last uploaded for it. The worker reads answers through
   that mapping, so a rename keeps its answer and a replaced file is checked again.
@@ -352,7 +352,7 @@ def fund(
         _ = unwant(conn, path, now)
         name = f"grant:{key}:{now!r}"
     elif _use_want(conn, path, now):
-        # During grace a mark does not end grace for the transcription.
+        # A mark only pays for the check. The transcription's deadline is its item's row.
         name = f"want:{key}:{now!r}"
     else:
         return None
