@@ -30,6 +30,31 @@ def _identity(item: Item) -> str:
     return digest(item.path)
 
 
+def restart_file(db: sqlite3.Connection, path: str, ready_at: float) -> None:
+    """Start a new grace for the language checks waiting on a file whose audio changed."""
+    initialize(db)
+    video = digest(path)
+    with db:
+        _ = db.execute(
+            """UPDATE automation SET ready_at=?1, grace_at=?1
+            WHERE video=?2 AND action='source' AND language=?3""",
+            (ready_at, video, UNKNOWN_AUDIO),
+        )
+        detections.settle_video(db, video, _file_grace(db, video))
+
+
+def _file_grace(db: sqlite3.Connection, video: str) -> float | None:
+    row = cast(
+        "tuple[float | None]",
+        db.execute(
+            """SELECT MIN(grace_at) FROM automation
+            WHERE video=? AND action='source' AND language=?""",
+            (video, UNKNOWN_AUDIO),
+        ).fetchone(),
+    )
+    return row[0]
+
+
 def promote_file(db: sqlite3.Connection, path: str, now: float) -> None:
     """Put the language checks waiting on a file first, once its language is known.
 
@@ -131,23 +156,12 @@ class Queue:
 
         Another episode of a multi-episode file may wait on the same file.
         """
-        return self._file_grace(_identity(item))
-
-    def _file_grace(self, video: str) -> float | None:
-        row = cast(
-            "tuple[float | None]",
-            self.db.execute(
-                """SELECT MIN(grace_at) FROM automation
-                WHERE video=? AND action='source' AND language=?""",
-                (video, UNKNOWN_AUDIO),
-            ).fetchone(),
-        )
-        return row[0]
+        return _file_grace(self.db, _identity(item))
 
     def _settle_marks(self, videos: set[str]) -> None:
         """Fit the marks of files whose checks were pruned to the checks still waiting."""
         for video in videos:
-            detections.settle_video(self.db, video, self._file_grace(video))
+            detections.settle_video(self.db, video, _file_grace(self.db, video))
 
     def grace(self, ref: Ref, language: str) -> float | None:
         """Return when a waiting search's grace ends. Retries do not move it."""

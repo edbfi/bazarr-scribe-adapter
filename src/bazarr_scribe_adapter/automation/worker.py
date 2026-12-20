@@ -252,8 +252,9 @@ class Worker:
         Bazarr tags the audio or an operator check finds the language. Having been
         attempted, the audio is not checked automatically again.
         """
-        with self.db:
-            _ = detections.unwant(self.db, item.path, time.time())
+        if detections.marked(self.db, item.path):
+            with self.db:
+                _ = detections.unwant(self.db, item.path, time.time())
 
     def plan_check(self, item: Item) -> None:
         """Queue an untagged item's language check and mark its file."""

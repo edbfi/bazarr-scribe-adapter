@@ -244,7 +244,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             case _:
                 self.fail(f"unexpected {request.method} {request.url}")
 
-    def language_check(self) -> str:
+    def language_check(self, audio: bytes = PCM) -> str:
         """Bazarr uploads untagged audio and reads the adapter's answer."""
 
         def identify(_excerpt: bytes) -> Detection:
@@ -253,7 +253,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(detection, "identify", identify):
             response = detection.detect_audio(
-                io.BytesIO(PCM), len(PCM), hashlib.sha256(PCM).digest(), VIDEO
+                io.BytesIO(audio), len(audio), hashlib.sha256(audio).digest(), VIDEO
             )
         return cast("dict[str, str]", json.loads(response.content))["language_code"]
 
@@ -587,6 +587,22 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         await self.scan("automatic", 1060, 60)
         self.assertEqual((self.checks, self.claims), (1, [202]))
 
+    async def test_new_audio_at_a_path_gets_a_new_grace(self) -> None:
+        self.audio = ()
+        self.limits = CHECK_LIMITS
+        await self.scan("automatic", 1000, 60)
+        self.answers = [Detection("tur", 0.4), Detection("tur", 0.5)]
+        self.assertEqual(self.check_as_bazarr(1010), "und")
+        await self.scan("automatic", 1011, 60)
+        # The file is replaced in place, and Bazarr uploads the new audio.
+        self.assertEqual(self.check_as_bazarr(5000, b"\x07\x00" * 32_000), "")
+        await self.scan("automatic", 5001, 60)
+        self.assertEqual(self.searches, 0)
+        with closing(jobs.connect()) as db:
+            grace = queue.Queue(db, "main").grace(Ref("episode", 7, 3), UNKNOWN_AUDIO)
+        assert grace is not None
+        self.assertGreater(grace, 5001)
+
     async def test_upload_after_grace_transcribes_at_once(self) -> None:
         self.audio = ()
         self.limits = CHECK_LIMITS
@@ -845,7 +861,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         fingerprint = hashlib.sha256(PCM).hexdigest()
         funding = detections.Funding("permit:test", metered=False)
         with closing(jobs.connect()) as db, detections.exclusive():
-            detections.seen(db, VIDEO, fingerprint, ())
+            _ = detections.seen(db, VIDEO, fingerprint, ())
             for answer in (Detection("tur", 0.4), Detection("tur", 0.97)):
                 with db:
                     sequence = detections.begin(db, fingerprint, VIDEO, funding, 1, 1049)
@@ -946,7 +962,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         await self.scan("automatic", 1060, 60)
         self.assertEqual(self.claims, [202])
 
-    def check_as_bazarr(self, now: float = 1000) -> str:
+    def check_as_bazarr(self, now: float = 1000, audio: bytes = PCM) -> str:
         """A language check that arrives outside a worker search."""
         config = Settings(mode="automatic", limits=self.limits)
         with (
@@ -954,7 +970,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             patch.dict(os.environ, SCRIBE_LANGUAGES=self.languages, SCRIBE_CAPTIONS="false"),
             patch("time.time", return_value=now),
         ):
-            return self.language_check()
+            return self.language_check(audio)
 
     async def test_grant_outlives_a_search_that_times_out(self) -> None:
         self.audio = ()

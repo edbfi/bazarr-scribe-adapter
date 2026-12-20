@@ -127,11 +127,11 @@ def cached(conn: sqlite3.Connection, fingerprint: str) -> Detection | None:
     return _answer(conn, "fingerprint", fingerprint)
 
 
-def seen(conn: sqlite3.Connection, path: str, fingerprint: str, permit_keys: Iterable[str]) -> None:
+def seen(conn: sqlite3.Connection, path: str, fingerprint: str, permit_keys: Iterable[str]) -> bool:
     """Remember the audio Bazarr last sent for this path, such as after a rename.
 
     If the audio changed, pending automatic transcriptions of the path are revoked: the
-    worker chose their language for the old audio.
+    worker chose their language for the old audio. Returns whether it changed.
     """
     with conn:
         _ = conn.execute("BEGIN IMMEDIATE")
@@ -144,9 +144,11 @@ def seen(conn: sqlite3.Connection, path: str, fingerprint: str, permit_keys: Ite
             """,
             (path_key(path), fingerprint),
         )
-        if latest is not None and latest[0] != fingerprint:
+        changed = latest is not None and latest[0] != fingerprint
+        if changed:
             for key in permit_keys:
                 budget.revoke(conn, key)
+    return changed
 
 
 def replaced(conn: sqlite3.Connection, path: str, fingerprint: str) -> bool:
