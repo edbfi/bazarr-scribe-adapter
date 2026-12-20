@@ -644,7 +644,9 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         other = replace(first, ref=Ref("episode", 9, 3), path="/library/other.mkv")
         with closing(jobs.connect()) as db:
             queue.initialize(db)
-            waiting = queue.Queue(db, "main")
+            lifecycle.initialize(db)
+            scanner = worker.Worker(Settings((INSTANCE,)), INSTANCE, self.api, db)
+            waiting = scanner.queue
 
             def check(item: Item, grace: float) -> None:
                 _ = waiting.remember(item, "source", UNKNOWN_AUDIO, grace)
@@ -660,11 +662,13 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             check(first, 1060)
             check(second, 2060)
             self.assertEqual(mark(), 1060)
-            self.assertEqual(waiting.grace(second.ref, UNKNOWN_AUDIO), 2060)
+            # Each episode's transcription still waits for its own grace.
+            self.assertEqual(scanner.check_deadline(second), 2060)
             _ = waiting.remember(other, "source", UNKNOWN_AUDIO, 4060)
             # A retry moves when the check runs, not when its grace ends.
-            waiting.defer(first.ref, UNKNOWN_AUDIO, 1060)
-            self.assertEqual(waiting.grace(first.ref, UNKNOWN_AUDIO), 1060)
+            for item in (first, second):
+                waiting.defer(item.ref, UNKNOWN_AUDIO, 2060)
+            self.assertEqual(scanner.check_deadline(first), 1060)
             # The first episode leaves Wanted. The second still waits, with its own grace.
             waiting.schedule("episode", [second.ref, other.ref])
             self.assertEqual(mark(), 2060)
@@ -673,6 +677,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             # Forgetting one episode's check fits the mark the same way.
             check(first, 1060)
             check(second, 2060)
+            waiting.defer(second.ref, UNKNOWN_AUDIO, 2060)
             waiting.forget_check(first)
             self.assertEqual(mark(), 2060)
             waiting.forget_check(second)
