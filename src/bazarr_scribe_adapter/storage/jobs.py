@@ -243,10 +243,16 @@ def restore(conn: sqlite3.Connection, fingerprint: str, profile: Profile) -> Non
 
 
 def delivered(conn: sqlite3.Connection, fingerprint: str, profile: Profile) -> bool:
-    """Whether a subtitle of this audio in this profile is cached."""
+    """Whether a subtitle of this audio in this profile is cached.
+
+    As for a replay, a claimed job that keeps its subtitle is an interrupted recheck retry.
+    """
     return (
         conn.execute(
-            "SELECT 1 FROM jobs WHERE fingerprint = ? AND revision = ? AND status = 'success'",
+            """
+            SELECT 1 FROM jobs WHERE fingerprint = ? AND revision = ?
+              AND (status = 'success' OR (status = 'claimed' AND srt IS NOT NULL))
+            """,
             (fingerprint, profile.revision),
         ).fetchone()
         is not None
