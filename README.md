@@ -156,6 +156,10 @@ A check needs funding:
   still waits for grace to end. A check the budget cannot pay for waits, and Bazarr may
   then keep an empty answer for up to 12 hours. A cached answer also covers a renamed
   file.
+  Keep `grace_seconds` at 12 hours or more. Bazarr usually uploads a new file before the
+  worker's first scan sees it, and that upload gets an empty answer. With a shorter grace,
+  Bazarr can still hold that answer when grace ends, and the item waits until Bazarr
+  renews its providers.
   The worker sees untagged audio only if Bazarr reads the tags from the file itself. In
   Bazarr's language settings, turn on **Deep analyze media file to get audio tracks
   language** and leave **Treat unknown language audio track as** empty.
