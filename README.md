@@ -265,6 +265,7 @@ and the operator CLI live at the package root.
 
 ```sh
 uv python install -- "$(cat .python-version)"
+# Keep Python 3.15 available for tooling even if the app moves to another minor version.
 uv python install 3.15
 uv sync --locked
 uv run --locked prek run --all-files --hook-stage manual

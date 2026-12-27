@@ -10,6 +10,7 @@ concurrency:
   group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha) || format('ci-{0}', github.sha) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
+  # Keep PR checks here or make ci-ok depend on all PR jobs. Path filters leave required checks pending.
   ci-ok:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -20,7 +21,7 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with: { version: latest-known, require-checksums: true }
       - run: uv python install -- "$(cat .python-version)"
-      # Install the shared tooling runtime independently of the app pin.
+      # Keep Python 3.15 available for tooling even if the app moves to another minor version.
       - run: uv python install 3.15
       - run: uv sync --locked
       - uses: j178/prek-action@ffc18817213fd6a7359ef0c4a8f3bcbc1590bee2 # v3.1.2
