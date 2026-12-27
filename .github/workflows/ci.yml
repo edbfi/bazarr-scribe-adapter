@@ -10,7 +10,9 @@ concurrency:
   group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha) || format('ci-{0}', github.sha) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
-  # Keep PR checks here or make ci-ok depend on all PR jobs. Path filters leave required checks pending.
+  # Add PR checks here. Workflow path filters can leave required checks pending.
+  # If split into jobs, ci-ok must list all PR jobs in needs, run with if: always(),
+  # and fail unless every required job succeeded.
   ci-ok:
     runs-on: ubuntu-latest
     timeout-minutes: 20
