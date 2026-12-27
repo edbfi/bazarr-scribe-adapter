@@ -264,7 +264,9 @@ The application entry point wires these together. Configuration, language profil
 and the operator CLI live at the package root.
 
 ```sh
-uv sync
+uv python install -- "$(cat .python-version)"
+uv python install 3.15
+uv sync --locked
 uv run --locked prek run --all-files --hook-stage manual
 uv build
 uv run --locked python scripts/smoke.py
