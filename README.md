@@ -68,7 +68,7 @@ You need the latest stable Bazarr, Docker, and an ElevenLabs API key with access
 ## Privacy and cost
 
 - **What is sent:** the audio track, its language and the transcription options. File names, paths and subtitles are not sent to ElevenLabs.
-- **What it costs:** nothing is sent until you allow a file or set an [automatic budget](docs/setup.md#automation). Retries of [badly timed parts](docs/setup.md#failed-transcriptions) can at most double a file's billed audio. Asking again for the same audio is free.
+- **What it costs:** nothing is sent until you allow a file or turn on [automatic mode](docs/setup.md#automation). Retries of [badly timed parts](docs/setup.md#failed-transcriptions) can at most double a file's billed audio. Asking again for the same audio is free.
 - **Your API key:** it is read from its file when needed, sent only to ElevenLabs and never logged.
 - **Access:** the adapter has no login. Keep port 9000 on a private network.
 

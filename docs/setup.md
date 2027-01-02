@@ -52,7 +52,7 @@ Let the adapter work through Bazarr's Wanted list by itself. Start with a dry ru
 2. Save Bazarr's API key in a private file and mount it read-only at `/run/secrets/bazarr_key`.
 3. Set `SCRIBE_CONFIG=/config/data/scribe.toml` and recreate the container.
 4. In Bazarr, under **Settings > Subtitles > Processing**, leave **Use Whisper as Fallback for Automated Searches** off.
-5. Read the log. When the plan looks right, change `mode` and restart the adapter.
+5. Read the log. It shows totals, or every file with `SCRIBE_LOG_LEVEL=DEBUG`. When the plan looks right, change `mode` and restart the adapter.
 
 | Mode | What it does |
 | --- | --- |
@@ -93,31 +93,36 @@ Set up [Lingarr](https://github.com/lingarr-translate/lingarr), latest stable re
 
 Run `scribe --status` to see every translation it tracks:
 
-- **`failed`:** it has stopped retrying. Fix the cause, then run `scribe --forget-translation INSTANCE KIND ID LANGUAGE` with the values shown. `KIND` is `episode` or `movie`.
+- **`failed`:** it has stopped retrying. Fix the cause, then run `scribe --forget-translation INSTANCE KIND ID LANGUAGE` with the values shown. `KIND` is `episode` or `movie`, and `LANGUAGE` the code after the arrow.
 - **`stalled`:** Lingarr may be stuck. Restart Lingarr. If nothing changes, forget the translation as above.
 
 ## Failed transcriptions
 
 The adapter checks the timing of every transcript and sends only the bad parts again, in slices of up to 60 seconds. If that doesn't help, it blocks the file instead of paying again.
 
+After each fix, search for the file again in Bazarr to get its subtitle.
+
 | Situation | What to do |
 | --- | --- |
-| The log says to check provider usage | Look in your ElevenLabs account. Only if nothing was charged, run `scribe --release PATH --confirm-no-charge`. |
-| The timing could not be repaired | Run `--arm` again, then search in Bazarr. Only missing parts are paid for. |
+| The log says `authorization cleared` | Nothing was billed. Fix the connection or the key, then run `--arm` again. |
+| The log says `check provider usage` or `prior submission needs review` | Look in your ElevenLabs account. Only if nothing was charged, run `scribe --release PATH --confirm-no-charge`, then `--arm` again. If it reports a saved response, continue with the next row. |
+| The timing could not be repaired | Run `--arm` again. Only missing parts are paid for. |
 | It still fails | Write or correct the subtitle yourself and run `scribe --import-srt PATH FILE`. `FILE` is a path in the container. |
 | You updated the adapter | `scribe --rerender PATH` rebuilds a failed subtitle from saved responses, free of charge. |
 | A finished subtitle has bad timing | `scribe --recheck PATH` looks for faults, free of charge. If it finds any, it prints the `--arm` options to use. |
 
+If ElevenLabs charged you but no response was saved, add a subtitle in Bazarr yourself.
+
 ## Several ElevenLabs accounts
 
-Replace the single key with one entry per account in the settings file. The adapter picks the account with the most credits left, so each key also needs permission to read the subscription.
+Mount each key file read-only and add one entry per account to the [settings file](#automation). They replace the single key, and work without automation. The adapter picks the account with the most credits left, so each key also needs permission to read the subscription.
 
 ```toml
 [[account]]
 name = "first"
 key_file = "/run/secrets/elevenlabs_first"
-credits_per_hour = 20000   # what your plan charges for an hour of audio
-reserve_credits = 5000     # never go below this
+credits_per_hour = 1200   # example: use what your plan charges for an hour of audio
+reserve_credits = 500     # never go below this
 ```
 
 ## Data and logs
