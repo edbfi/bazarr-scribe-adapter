@@ -73,7 +73,7 @@ These settings are optional. The first two go above `[budget]`, the others under
 | `max_translations` | translations waiting or running at once | `3` |
 | `lingarr_url` | Lingarr's address, if the adapter can't use the one set in Bazarr | none |
 
-The worker skips a file when it can't tell which audio track to transcribe. Each missing language must be in Bazarr's language profile, and so must the spoken one.
+The worker skips a file when it can't tell which audio track to transcribe. The file's language profile in Bazarr must include the spoken language and the languages you want.
 
 To be guided instead, run `python -m bazarr_scribe_adapter.setup` in a private terminal, with the same Docker prefix. It can also change Bazarr and Lingarr, but only after you type `APPLY`. Add `--check` to only preview.
 
@@ -115,7 +115,7 @@ If ElevenLabs charged you but no response was saved, add a subtitle in Bazarr yo
 
 ## Several ElevenLabs accounts
 
-Mount each key file read-only and add one entry per account to the [settings file](#automation). They replace the single key, and work without automation. The adapter picks the account with the most credits left, so each key also needs permission to read the subscription.
+Mount each key file read-only and add one entry per account to the [settings file](#automation). They replace the single key. Without automation, a file with only these entries is enough, with `SCRIBE_CONFIG` set to its path. The adapter picks the account with the largest share of its credits left, so each key also needs permission to read the subscription.
 
 ```toml
 [[account]]
